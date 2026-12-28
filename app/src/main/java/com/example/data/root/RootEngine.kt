@@ -452,6 +452,25 @@ class LibsuRootEngine : RootEngine {
                     if [ -n "${'$'}REV" ]; then
                       REV_NOTE=" [rev ${'$'}REV]"
                     fi
+                    STAGED_APK="${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk"
+                    APK_SRC=""
+                    for _cand in /data/app/com.aistudio.rootsmb.kqvxtr*/base.apk /data/app/~~*/com.aistudio.rootsmb.kqvxtr*/base.apk; do
+                      if [ -f "${'$'}_cand" ] && [ -s "${'$'}_cand" ]; then
+                        APK_SRC="${'$'}_cand"
+                        break
+                      fi
+                    done
+                    if [ -z "${'$'}APK_SRC" ]; then
+                      APK_SRC=$(/system/bin/pm path com.aistudio.rootsmb.kqvxtr 2>/dev/null | head -n1 | cut -d: -f2 | tr -d '[:space:]')
+                    fi
+                    if [ -n "${'$'}APK_SRC" ] && [ -f "${'$'}APK_SRC" ] && [ -s "${'$'}APK_SRC" ]; then
+                      if [ ! -f "${'$'}STAGED_APK" ] || [ "${'$'}APK_SRC" -nt "${'$'}STAGED_APK" ]; then
+                        mkdir -p "${'$'}PREFIX/var/lib/a30s-admin" 2>/dev/null || true
+                        cp -f "${'$'}APK_SRC" "${'$'}STAGED_APK.tmp" 2>/dev/null && \
+                          chmod 644 "${'$'}STAGED_APK.tmp" 2>/dev/null && \
+                          mv -f "${'$'}STAGED_APK.tmp" "${'$'}STAGED_APK" 2>/dev/null || true
+                      fi
+                    fi
                     ADMIN_NOTE=""
                     ADMIN_PID_FILE="${'$'}PREFIX/var/lib/a30s-admin/admin.pid"
                     ADMIN_ALIVE=0
@@ -876,11 +895,19 @@ class LibsuRootEngine : RootEngine {
                 echo "MEM_TOTAL=${'$'}{MEM_T:-0}"
                 echo "MEM_AVAIL=${'$'}{MEM_A:-0}"
                 echo "UPTIME_S=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
-                grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null && echo "WK_KERNEL=1" || echo "WK_KERNEL=0"
+                grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null && echo "WK_KERNEL=1" || echo "WK_KERNEL=0"
                 TUID=$(stat -c '%u' "${'$'}PREFIX" 2>/dev/null || echo "")
                 run_to() { if command -v timeout >/dev/null 2>&1; then timeout "${'$'}@"; else shift; "${'$'}@"; fi; }
                 WK_DUMPS=$(run_to 3 /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' || true)
-                echo "${'$'}WK_DUMPS" | grep -qiE "termux|uid=${'$'}{TUID:-99999}([ )]|$)" && echo "WK_TERMUX=1" || echo "WK_TERMUX=0"
+                ${if (isStandalonePrefix(termuxPrefix)) {
+                    """echo "WK_TERMUX=0""""
+                } else {
+                    """if [ -n "${'$'}TUID" ] && [ "${'$'}TUID" -gt 0 ] 2>/dev/null; then
+                  echo "${'$'}WK_DUMPS" | grep -qiE "termux|uid=${'$'}TUID([ )]|$)" && echo "WK_TERMUX=1" || echo "WK_TERMUX=0"
+                else
+                  echo "${'$'}WK_DUMPS" | grep -qi 'termux' && echo "WK_TERMUX=1" || echo "WK_TERMUX=0"
+                fi"""
+                }}
                 echo "${'$'}WK_DUMPS" | grep -qi 'RootSMB' && echo "WK_APP=1" || echo "WK_APP=0"
                 if [ -f /data/adb/service.d/rootsmb-autostart.sh ] || [ -f /data/adb/service.d/a30s-smb.sh ]; then
                   echo "AUTO_MAGISK=1"
@@ -1037,7 +1064,13 @@ class LibsuRootEngine : RootEngine {
                 val cmd = """
                     PREFIX=$safePrefix
                     if [ -w $sysFile ]; then
-                      printf 'a30s_smb' > $sysFile 2>/dev/null || true
+                      ${if (enable) {
+                          """printf 'a30s_smb\n' > $sysFile 2>/dev/null || printf 'a30s_smb' > $sysFile 2>/dev/null || true"""
+                      } else {
+                          """for _wl in a30s_smb rootsmb_server; do
+                        printf '%s\n' "${'$'}_wl" > $sysFile 2>/dev/null || printf '%s' "${'$'}_wl" > $sysFile 2>/dev/null || true
+                      done"""
+                      }}
                     fi
                     ${if (!standalone) """
                     PK=$(basename "${'$'}(dirname "${'$'}(dirname "${'$'}PREFIX")")")
@@ -1046,7 +1079,7 @@ class LibsuRootEngine : RootEngine {
                       /system/bin/am startservice --user 0 -n "${'$'}PK/com.termux.app.TermuxService" -a $act >/dev/null 2>&1 || true
                     fi
                     """ else ""}
-                    if grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null; then
+                    if grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null; then
                       echo "kernel=held"
                     else
                       echo "kernel=released"
@@ -1878,8 +1911,27 @@ SHIM
             HOME_DIR="$homeDir"
             mkdir -p "${'$'}PREFIX/bin" "${'$'}PREFIX/tmp" "${'$'}PREFIX/var/lib/a30s-admin" "${'$'}HOME_DIR" 2>/dev/null || true
 
+            BUSY_MOUNT=""
+            for _bb in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+              if [ -x "${'$'}_bb" ]; then BUSY_MOUNT="${'$'}_bb mount"; break; fi
+            done
             is_mounted() {
               awk -v p="${'$'}1" '${'$'}2 == p {found=1} END {exit !found}' /proc/mounts 2>/dev/null
+            }
+            is_shared_mount() {
+              awk -v p="${'$'}1" '${'$'}5 == p {for(i=7;i<=NF;i++){if(${'$'}i=="-"){break} if(${'$'}i~/^shared:/){f=1}}} END{exit !f}' /proc/self/mountinfo 2>/dev/null
+            }
+            isolate_mount() {
+              _mp="${'$'}1"
+              mount --make-rslave "${'$'}_mp" 2>/dev/null && return 0
+              mount --make-rprivate "${'$'}_mp" 2>/dev/null && return 0
+              mount -o rslave "${'$'}_mp" 2>/dev/null && return 0
+              mount -o rprivate "${'$'}_mp" 2>/dev/null && return 0
+              if [ -n "${'$'}BUSY_MOUNT" ]; then
+                ${'$'}BUSY_MOUNT --make-rslave "${'$'}_mp" 2>/dev/null && return 0
+                ${'$'}BUSY_MOUNT --make-rprivate "${'$'}_mp" 2>/dev/null && return 0
+              fi
+              return 1
             }
             bind_dir() {
               src="${'$'}1"; dst="${'$'}2"
@@ -1887,10 +1939,20 @@ SHIM
               mkdir -p "${'$'}dst" 2>/dev/null || return 0
               if is_mounted "${'$'}dst"; then return 0; fi
               if mount --rbind "${'$'}src" "${'$'}dst" 2>/dev/null; then
-                mount --make-rslave "${'$'}dst" 2>/dev/null || true
+                isolate_mount "${'$'}dst" || true
                 return 0
               fi
-              mount -o bind "${'$'}src" "${'$'}dst" 2>/dev/null || true
+              if mount -o rbind "${'$'}src" "${'$'}dst" 2>/dev/null; then
+                isolate_mount "${'$'}dst" || true
+                return 0
+              fi
+              if [ -n "${'$'}BUSY_MOUNT" ] && ${'$'}BUSY_MOUNT --rbind "${'$'}src" "${'$'}dst" 2>/dev/null; then
+                isolate_mount "${'$'}dst" || true
+                return 0
+              fi
+              if mount -o bind "${'$'}src" "${'$'}dst" 2>/dev/null; then
+                isolate_mount "${'$'}dst" || true
+              fi
             }
 
             if ! is_mounted "${'$'}ROOTFS/proc"; then
@@ -1926,23 +1988,64 @@ SHIM
               done
             fi
             if [ "${'$'}NEED_REBIND_STORAGE" = "1" ] && is_mounted "${'$'}ROOTFS/storage"; then
-              umount -l "${'$'}ROOTFS/storage" 2>/dev/null || true
+              isolate_mount "${'$'}ROOTFS/storage" || true
+              if ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                umount -l "${'$'}ROOTFS/storage" 2>/dev/null || true
+              fi
             fi
             bind_dir /storage "${'$'}ROOTFS/storage"
             bind_dir /mnt "${'$'}ROOTFS/mnt"
             [ -d /mnt/media_rw ] && bind_dir /mnt/media_rw "${'$'}ROOTFS/mnt/media_rw"
+            # Directly bind internal storage (/storage/emulated/0) when toybox fell back to non-recursive bind or FUSE namespace hid it.
+            INT_OK=0
+            if [ -d "${'$'}ROOTFS/storage/emulated/0/Android" ] || [ -n "${'$'}(ls -A "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null | head -n 1)" ]; then
+              INT_OK=1
+            fi
+            if [ "${'$'}INT_OK" = "0" ]; then
+              for _ih in /storage/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /mnt/pass_through/0/emulated/0 /mnt/runtime/default/emulated/0 /data/media/0; do
+                [ -d "${'$'}_ih" ] || continue
+                if [ -d "${'$'}_ih/Android" ] || [ -n "${'$'}(ls -A "${'$'}_ih" 2>/dev/null | head -n 1)" ]; then
+                  if is_mounted "${'$'}ROOTFS/storage/emulated/0" && ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                    umount -l "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
+                  fi
+                  if ! is_mounted "${'$'}ROOTFS/storage/emulated/0"; then
+                    mkdir -p "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
+                    bind_dir "${'$'}_ih" "${'$'}ROOTFS/storage/emulated/0"
+                  fi
+                  break
+                fi
+              done
+            fi
+            if [ ! -e "${'$'}ROOTFS/storage/self/primary" ] && ! is_shared_mount "${'$'}ROOTFS/storage"; then
+              mkdir -p "${'$'}ROOTFS/storage/self" 2>/dev/null || true
+              ln -sf /storage/emulated/0 "${'$'}ROOTFS/storage/self/primary" 2>/dev/null || true
+            fi
             # Directly bind any removable SD card that still isn't visible under ROOTFS/storage/<id>.
             for hsd in /storage/* /mnt/media_rw/*; do
               [ -d "${'$'}hsd" ] || continue
               base=${'$'}{hsd##*/}
               case "${'$'}base" in emulated|self|enc_emulated|obb|.*) continue ;; esac
               if [ -z "${'$'}(ls -A "${'$'}ROOTFS/storage/${'$'}base" 2>/dev/null | head -n 1)" ] && [ -n "${'$'}(ls -A "${'$'}hsd" 2>/dev/null | head -n 1)" ]; then
-                bind_dir "${'$'}hsd" "${'$'}ROOTFS/storage/${'$'}base"
+                if ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                  bind_dir "${'$'}hsd" "${'$'}ROOTFS/storage/${'$'}base"
+                fi
               fi
             done
-            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /data/app /data/local/tmp /data/adb /data/media; do
+            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /data/app /data/dalvik-cache /data/local/tmp /data/adb /data/media; do
               bind_dir "${'$'}android_dir" "${'$'}ROOTFS${'$'}android_dir"
             done
+            chmod 1777 "${'$'}ROOTFS/data/local/tmp" 2>/dev/null || true
+            # Directly bind any /apex/* submounts (com.android.art, runtime, i18n, tzdata) left empty by non-recursive bind.
+            if [ -d /apex ] && ! is_shared_mount "${'$'}ROOTFS/apex"; then
+              for _ax in /apex/*; do
+                [ -d "${'$'}_ax" ] || continue
+                _an=${'$'}{_ax##*/}
+                case "${'$'}_an" in *.*) ;; *) continue ;; esac
+                if [ -n "${'$'}(ls -A "${'$'}_ax" 2>/dev/null | head -n 1)" ] && [ -z "${'$'}(ls -A "${'$'}ROOTFS/apex/${'$'}_an" 2>/dev/null | head -n 1)" ]; then
+                  bind_dir "${'$'}_ax" "${'$'}ROOTFS/apex/${'$'}_an"
+                fi
+              done
+            fi
             bind_dir "${'$'}PREFIX" "${'$'}ROOTFS${'$'}PREFIX"
             bind_dir "${'$'}HOME_DIR" "${'$'}ROOTFS${'$'}HOME_DIR"
             [ -e "${'$'}ROOTFS/sdcard" ] || ln -sf /storage/emulated/0 "${'$'}ROOTFS/sdcard" 2>/dev/null || true
@@ -1984,6 +2087,34 @@ SHIM
                 done < "${'$'}rc"
               done
             fi
+            if [ -z "${'$'}{BOOTCLASSPATH:-}" ] && [ -r /proc/1/environ ]; then
+              for _kv in $(tr '\0' '\n' < /proc/1/environ 2>/dev/null); do
+                case "${'$'}_kv" in
+                  BOOTCLASSPATH=*|DEX2OATBOOTCLASSPATH=*|SYSTEMSERVERCLASSPATH=*|ANDROID_ROOT=*|ANDROID_ART_ROOT=*|ANDROID_I18N_ROOT=*|ANDROID_TZDATA_ROOT=*|ANDROID_RUNTIME_ROOT=*)
+                    export "${'$'}_kv" 2>/dev/null || true ;;
+                esac
+              done
+            fi
+            if [ -z "${'$'}{BOOTCLASSPATH:-}" ]; then
+              for _zp in /proc/[0-9]*; do
+                [ -r "${'$'}_zp/comm" ] || continue
+                read -r _zc < "${'$'}_zp/comm" 2>/dev/null || continue
+                case "${'$'}_zc" in zygote64|zygote|system_server) ;; *) continue ;; esac
+                if [ -r "${'$'}_zp/environ" ]; then
+                  for _kv in $(tr '\0' '\n' < "${'$'}_zp/environ" 2>/dev/null); do
+                    case "${'$'}_kv" in
+                      BOOTCLASSPATH=*|DEX2OATBOOTCLASSPATH=*|SYSTEMSERVERCLASSPATH=*|ANDROID_ROOT=*|ANDROID_ART_ROOT=*|ANDROID_I18N_ROOT=*|ANDROID_TZDATA_ROOT=*|ANDROID_RUNTIME_ROOT=*)
+                        export "${'$'}_kv" 2>/dev/null || true ;;
+                    esac
+                  done
+                fi
+                [ -n "${'$'}{BOOTCLASSPATH:-}" ] && break
+              done
+            fi
+            [ -z "${'$'}{ANDROID_ART_ROOT:-}" ] && [ -d /apex/com.android.art ] && export ANDROID_ART_ROOT="/apex/com.android.art"
+            [ -z "${'$'}{ANDROID_RUNTIME_ROOT:-}" ] && [ -d /apex/com.android.runtime ] && export ANDROID_RUNTIME_ROOT="/apex/com.android.runtime"
+            [ -z "${'$'}{ANDROID_I18N_ROOT:-}" ] && [ -d /apex/com.android.i18n ] && export ANDROID_I18N_ROOT="/apex/com.android.i18n"
+            [ -z "${'$'}{ANDROID_TZDATA_ROOT:-}" ] && [ -d /apex/com.android.tzdata ] && export ANDROID_TZDATA_ROOT="/apex/com.android.tzdata"
 
             unset LD_LIBRARY_PATH LD_PRELOAD
             export PREFIX="${'$'}PREFIX"

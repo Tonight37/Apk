@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3101
+# smb-rev: 3102
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -406,6 +406,19 @@ check_root() {
 # Make sure SHARE_PATH (the phone's main storage) exists; try the other usual names if not.
 fix_share_path() {
     local p
+    if as_root "test -d '$SHARE_PATH' && [ -n \"\$(ls -A '$SHARE_PATH' 2>/dev/null | head -n 1)\" ]" >/dev/null 2>&1; then
+        return 0
+    fi
+    for p in /storage/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /storage/self/primary /sdcard /data/media/0; do
+        if as_root "test -d '$p' && [ -n \"\$(ls -A '$p' 2>/dev/null | head -n 1)\" ]" >/dev/null 2>&1; then
+            if [ "$p" != "$SHARE_PATH" ]; then
+                echo "-> $SHARE_PATH wasn't populated -- using $p as the phone's main storage."
+                SHARE_PATH=$p
+                case "$SHARE_PATH" in "$WEB_ROOT"/*) ;; *) WEB_ROOT=$SHARE_PATH ;; esac
+            fi
+            return 0
+        fi
+    done
     as_root "test -d '$SHARE_PATH'" >/dev/null 2>&1 && return 0
     for p in /storage/emulated/0 /storage/self/primary /sdcard /data/media/0; do
         if as_root "test -d '$p'" >/dev/null 2>&1; then
@@ -439,11 +452,18 @@ android_tune() {
 }
 
 wakelock_held_raw() {
-    local tuid
-    tuid=$(stat -c '%u' "$PREFIX" 2>/dev/null)
+    local tuid pat
+    pat="a30s_smb|rootsmb_server|RootSMB"
+    if ! is_alpine; then
+        tuid=$(stat -c '%u' "$PREFIX" 2>/dev/null)
+        pat="$pat|termux"
+        if [ -n "$tuid" ] && [ "$tuid" -gt 0 ] 2>/dev/null; then
+            pat="$pat|uid=${tuid}[ )]"
+        fi
+    fi
     as_root "
-      grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null && exit 0
-      /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE \"a30s_smb|RootSMB|termux|uid=${tuid:-99999}[ )]\"
+      grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null && exit 0
+      /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE \"$pat\"
     " >/dev/null 2>&1
 }
 
@@ -454,15 +474,15 @@ cmd_wakelock() {
         on|hold|enable)
             check_root || return 1
             as_root "
-              [ -w /sys/power/wake_lock ] && printf '%s' 'a30s_smb' > /sys/power/wake_lock 2>/dev/null || true
+              [ -w /sys/power/wake_lock ] && (printf 'a30s_smb\n' > /sys/power/wake_lock 2>/dev/null || printf 'a30s_smb' > /sys/power/wake_lock 2>/dev/null || true)
             "
             if ! is_alpine; then
                 as_root "/system/bin/am startservice --user 0 -n '$pk/com.termux.app.TermuxService' -a com.termux.service_wake_lock >/dev/null 2>&1 || true"
                 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true
             fi
             sleep 1
-            kheld=$(as_root "grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null && echo 1 || echo 0" 2>/dev/null)
-            theld=$(as_root "/system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE 'termux|a30s_smb|RootSMB' && echo 1 || echo 0" 2>/dev/null)
+            kheld=$(as_root "grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null && echo 1 || echo 0" 2>/dev/null)
+            theld=$(as_root "/system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE 'termux|a30s_smb|rootsmb_server|RootSMB' && echo 1 || echo 0" 2>/dev/null)
             echo "== Wake Lock: ON =="
             echo "   Kernel partial wake lock (/sys/power/wake_lock): $([ "$kheld" = 1 ] && echo 'HELD (a30s_smb)' || echo 'unavailable')"
             echo "   Android PowerManager lock: $([ "$theld" = 1 ] && echo 'ACTIVE' || echo 'managed by RootSMB keep-alive service')"
@@ -470,14 +490,18 @@ cmd_wakelock() {
         off|release|unlock|disable)
             check_root || return 1
             as_root "
-              [ -w /sys/power/wake_unlock ] && printf '%s' 'a30s_smb' > /sys/power/wake_unlock 2>/dev/null || true
+              if [ -w /sys/power/wake_unlock ]; then
+                for _wl in a30s_smb rootsmb_server; do
+                  printf '%s\n' \"\$_wl\" > /sys/power/wake_unlock 2>/dev/null || printf '%s' \"\$_wl\" > /sys/power/wake_unlock 2>/dev/null || true
+                done
+              fi
             "
             if ! is_alpine; then
                 as_root "/system/bin/am startservice --user 0 -n '$pk/com.termux.app.TermuxService' -a com.termux.service_wake_unlock >/dev/null 2>&1 || true"
                 command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1 || true
             fi
             echo "== Wake Lock: OFF =="
-            echo "   Released a30s_smb kernel wake lock."
+            echo "   Released a30s_smb / rootsmb_server kernel wake locks."
             ;;
         status)
             echo "== Wake Lock =="
@@ -486,7 +510,7 @@ cmd_wakelock() {
             else
                 echo "   RELEASED (Android Doze may throttle transfers when screen is off)"
             fi
-            as_root "grep -oE 'a30s_smb' /sys/power/wake_lock 2>/dev/null | sed 's/^/   kernel: /'; /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -iE 'a30s_smb|RootSMB|termux' | head -5 | sed 's/^/   power: /'" 2>/dev/null || true
+            as_root "grep -oE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null | sed 's/^/   kernel: /'; /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -iE 'a30s_smb|rootsmb_server|RootSMB|termux' | head -5 | sed 's/^/   power: /'" 2>/dev/null || true
             ;;
         *)
             echo "Use: smb wakelock [on|off|status]"
@@ -1065,10 +1089,23 @@ wait_web() {
     return 1
 }
 
+effective_web_root() {
+    local r
+    r=$(web_root)
+    if [ "$r" = "/storage" ]; then
+        if ! as_root "ls -A '$r/emulated' 2>/dev/null | grep -qx '0'" >/dev/null 2>&1; then
+            echo "$SHARE_PATH"
+            return 0
+        fi
+    fi
+    echo "$r"
+}
+
 start_filebrowser() {
     local out out2 root
     install_filebrowser || return 1
-    root=$(web_root)
+    root=$(effective_web_root)
+    echo "$root" > "$WEB_DIR/effective_root" 2>/dev/null || true
 
     if [ ! -f "$FB_DB" ]; then
         out=$(fb config init 2>&1) || {
@@ -1126,8 +1163,9 @@ start_miniserve() {
         mbin=$(tool_bin miniserve 2>/dev/null || true)
         [ -x "$mbin" ] || { log "ERROR: miniserve didn't install."; return 1; }
     fi
-    root=$(web_root)
-    log "-> Starting miniserve..."
+    root=$(effective_web_root)
+    echo "$root" > "$WEB_DIR/effective_root" 2>/dev/null || true
+    log "-> Starting miniserve (root: $root)..."
     as_root "$LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth '$SMB_USER:$SMB_PASS' --title '$WEB_TITLE' --upload-files --dirs-first -- '$root' > $WEB_LOG 2>&1 < /dev/null &"
     wait_web
 }
@@ -1246,7 +1284,10 @@ test_web() {
     port_listening "$WEB_PORT" || { echo "FAIL  the web page isn't running -- run: smb start"; return 1; }
     curl_works || { echo "??    curl isn't working (run: smb web to repair it) -- can't test the web login"; return 1; }
     b=$(web_backend)
-    lp=${SHARE_PATH#"$WEB_ROOT"}; lp=${lp#/}          # e.g. emulated/0/
+    local eroot="$WEB_ROOT"
+    [ -r "$WEB_DIR/effective_root" ] && eroot=$(head -n1 "$WEB_DIR/effective_root" 2>/dev/null || echo "$WEB_ROOT")
+    lp=${SHARE_PATH#"$eroot"}; lp=${lp#/}          # e.g. emulated/0/ (or empty when served directly)
+    [ "$lp" = "$SHARE_PATH" ] && lp=""
     [ -n "$lp" ] && lp="$lp/"
 
     if [ "$b" = quantum ]; then
@@ -1706,7 +1747,7 @@ def kick(names):
 def label(path):
     if path == STORAGE:
         return "Everything"
-    if path == STORAGE + "/emulated/0":
+    if path in (STORAGE + "/emulated/0", "/mnt/user/0/emulated/0", "/mnt/runtime/full/emulated/0", "/mnt/runtime/write/emulated/0", "/data/media/0", "/sdcard"):
         return "Internal"
     base = os.path.basename(path)
     if os.path.dirname(path) in (STORAGE, "/mnt/media_rw") and SD_RE.fullmatch(base) and base not in SD_SKIP:
@@ -2798,7 +2839,8 @@ def wake_state():
     """True / False if the kernel or app wake lock is held, None if it can't be told."""
     try:
         with open("/sys/power/wake_lock") as f:
-            if "a30s_smb" in f.read().split():
+            held = set(f.read().split())
+            if "a30s_smb" in held or "rootsmb_server" in held:
                 return True
     except OSError:
         pass
@@ -2874,8 +2916,6 @@ def screen_apk(force=False):
     cached = SCREEN_STATE.get("apk") or ""
     if not force and cached and (now - SCREEN_STATE.get("apk_at", 0.0)) < 60.0 and os.path.exists(cached):
         return cached
-    if not force and not cached and (now - SCREEN_STATE.get("apk_fail_at", 0.0)) < 120.0:
-        return ""
     apk, mt = "", 0.0
     staged_apk = os.path.join(DIR, "ScreenAgent.apk")
     if os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0:
@@ -2884,6 +2924,8 @@ def screen_apk(force=False):
             mt = os.stat(staged_apk).st_mtime
         except OSError:
             mt = 0.0
+    if not apk and not force and not cached and (now - SCREEN_STATE.get("apk_fail_at", 0.0)) < 120.0:
+        return ""
     if not apk and os.path.exists("/system/bin/app_process"):
         pkg = "com.aistudio.rootsmb.kqvxtr"
         apk, mt = _find_apk_in_data_app(pkg)
@@ -3030,6 +3072,16 @@ def agent_env(apk):
         e["PATH"] = "/system/bin:/system/xbin" + (":" + path if path else "")
     e.setdefault("ANDROID_ROOT", "/system")
     e.setdefault("ANDROID_DATA", "/data")
+    for k, d in (
+        ("ANDROID_ART_ROOT", "/apex/com.android.art"),
+        ("ANDROID_RUNTIME_ROOT", "/apex/com.android.runtime"),
+        ("ANDROID_I18N_ROOT", "/apex/com.android.i18n"),
+        ("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"),
+    ):
+        if not e.get(k) and os.path.isdir(d):
+            e[k] = d
+    if os.path.isdir("/data/local/tmp") and os.access("/data/local/tmp", os.W_OK):
+        e["TMPDIR"] = "/data/local/tmp"
     return e
 
 
@@ -3461,6 +3513,9 @@ def api_screen_diag(key, force=False):
         out["tx_drops"] = int(SCREEN_STATE.get("tx_drops") or 0)
         return out
 
+    if force:
+        SCREEN_STATE["agent_unsupported"] = False
+        SCREEN_STATE["agent_unsupported_until"] = 0.0
     apk = screen_apk(force=force)
     ff = screen_ffmpeg()
     agent_info = None
@@ -3481,7 +3536,7 @@ def api_screen_diag(key, force=False):
                     probe_err = "invalid --info JSON: %s" % ve
             else:
                 probe_err = (out or "").strip()[:200]
-                if "Exec format error" in probe_err or "dlopen failed" in probe_err:
+                if any(tok in probe_err for tok in ("Exec format error", "dlopen failed", "CANNOT LINK EXECUTABLE", "library")):
                     continue
                 break
     res = {
@@ -5480,10 +5535,27 @@ def qb_env(s):
     return e
 
 
+def _has_entries(path):
+    try:
+        return os.path.isdir(path) and bool(os.listdir(path))
+    except OSError:
+        return False
+
+
 def qb_main_paths(s):
     root = os.path.normpath(s.get("root") or STORAGE)
     if root == os.path.normpath(STORAGE):
-        paths = [os.path.normpath(s.get("share_path") or STORAGE + "/emulated/0")]
+        cands = [
+            os.path.normpath(s.get("share_path") or STORAGE + "/emulated/0"),
+            STORAGE + "/emulated/0",
+            "/mnt/user/0/emulated/0",
+            "/mnt/runtime/full/emulated/0",
+            "/mnt/runtime/write/emulated/0",
+            "/data/media/0",
+            "/sdcard",
+        ]
+        chosen = next((p for p in cands if _has_entries(p)), next((p for p in cands if os.path.isdir(p)), ""))
+        paths = [chosen] if chosen else []
         try:
             paths += sd_paths()
         except OSError:
@@ -5515,7 +5587,10 @@ def qb_plan(notes):
             sources[path] = name
         return sources[path]
 
-    users.append({"name": main, "password": mainpw, "admin": True, "scopes": [(src(p), "rw") for p in qb_main_paths(s)]})
+    main_paths = qb_main_paths(s)
+    if not main_paths:
+        notes.append("WARNING: no readable internal or SD card storage folder was found inside the runtime")
+    users.append({"name": main, "password": mainpw, "admin": True, "scopes": [(src(p), "rw") for p in main_paths]})
     if not os.path.exists(WEBOFF_FILE):
         pws = load_json(QB_WEBPW, {})
         pws = pws if isinstance(pws, dict) else {}
@@ -9340,7 +9415,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3101" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3102" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -9739,7 +9814,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3101)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3102)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10340,7 +10415,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3101)"
+    echo " RootSMB Doctor  (v31 / rev 3102)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10364,7 +10439,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3101" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3102" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi

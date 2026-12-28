@@ -122,7 +122,7 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("4000000"))
         assertTrue(bundled.contains("8000000"))
         assertTrue(bundled.contains("12000000"))
-        assertTrue(bundled.contains("# smb-rev: 3101"))
+        assertTrue(bundled.contains("# smb-rev: 3102"))
         assertTrue(bundled.contains("_set_adb_tcp"))
         assertTrue(bundled.contains("/api/screen/adb"))
         assertTrue(bundled.contains("hasMoofKeyframe"))
@@ -323,7 +323,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2604).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("/api/screen/ws"))
         assertTrue(upgraded.contains("agent_unsupported"))
         assertTrue(upgraded.contains("_find_apk_in_data_app"))
@@ -355,7 +355,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2605).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("/api/screen/vstream"))
         assertTrue(upgraded.contains("_send_stream_frame"))
         assertTrue(upgraded.contains("--input"))
@@ -387,7 +387,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2607).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("RSM1"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("toggleScreenFull"))
@@ -419,7 +419,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2608).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("screen_config.json"))
         assertTrue(upgraded.contains("/api/screen/recordings"))
@@ -451,7 +451,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2609).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("/api/screen/mp4"))
         assertTrue(upgraded.contains("stream_screen_mp4"))
         assertTrue(upgraded.contains("MediaSource"))
@@ -483,7 +483,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2610).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("findFtypOffset"))
         assertTrue(upgraded.contains("addScrBytes"))
         assertFalse(upgraded.contains("c.mode='mjpeg';c.codec='mjpeg';"))
@@ -515,7 +515,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2611).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("def save_screen_cfg(raw, apply_sys=True, force_sys=False):"))
         assertTrue(upgraded.contains("if(!rotated&&S.tab==='screen'"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -546,7 +546,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2612).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("def ws_screen_video("))
         assertTrue(upgraded.contains("def ws_screen_ctrl("))
         assertTrue(upgraded.contains("12000000"))
@@ -578,7 +578,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2613).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("SCR_PRESETS"))
         assertTrue(upgraded.contains("def agent_bin():"))
         assertTrue(upgraded.contains("def _run_screenrecord_ffmpeg("))
@@ -876,8 +876,8 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2614).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertEquals(3101, RootInfo.BUNDLED_SCRIPT_REV)
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertEquals(3102, RootInfo.BUNDLED_SCRIPT_REV)
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("_adb_tcp_listening"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("MSE_AGENT_ERR:"))
@@ -910,7 +910,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2615).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3101"))
+        assertTrue(upgraded.contains("# smb-rev: 3102"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("hasMoofKeyframe"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -1025,12 +1025,12 @@ class RootSmbEngineAndViewModelTest {
         awaitState(advance = { advanceUntilIdle() }) { fakeEngine.lastDeployedScriptContent != null && !vm.uiState.value.isDeploying }
 
         val deployed = fakeEngine.lastDeployedScriptContent.orEmpty()
-        assertTrue("Expected bundled rev 3101 to be deployed", deployed.contains("# smb-rev: 3101"))
+        assertTrue("Expected bundled rev 3102 to be deployed", deployed.contains("# smb-rev: 3102"))
         assertTrue("Expected user config to be preserved", deployed.contains("SMB_USER=\"MyCustomNas\""))
         assertTrue("Expected user pass to be preserved", deployed.contains("SMB_PASS=\"Pass_2617\""))
         assertTrue("Expected custom web port to be preserved", deployed.contains("WEB_PORT=9088"))
         assertTrue("Expected custom admin port to be preserved", deployed.contains("ADMIN_PORT=9089"))
-        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 3101"))
+        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 3102"))
         assertNull(vm.uiState.value.lastDeployError)
     }
 
@@ -1102,9 +1102,9 @@ class RootSmbEngineAndViewModelTest {
         }
 
         assertFalse("isDeploying must always reset even if post-deploy probe throws", vm.uiState.value.isDeploying)
-        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 3101"))
+        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 3102"))
         assertEquals("v31", vm.uiState.value.rootInfo.termuxScriptVersion)
-        assertEquals(3101, vm.uiState.value.rootInfo.termuxScriptRev)
+        assertEquals(3102, vm.uiState.value.rootInfo.termuxScriptRev)
     }
 
     @Test
@@ -1495,6 +1495,87 @@ class RootSmbEngineAndViewModelTest {
         }
         assertTrue("Stopping movie transcode must NOT stop server keep-alive service", vm.uiState.value.keepAliveActive)
     }
+
+    @Test
+    fun chrootWrapperDirectlyBindsInternalStorageAndApexSubmountsSafely() {
+        val script = LibsuRootEngine.buildChrootWrapperScript(
+            termuxPrefix = "/data/local/rootsmb/usr",
+            runtimeRoot = "/data/local/rootsmb",
+            rootfs = "/data/local/rootsmb/rootfs",
+            homeDir = "/data/local/rootsmb/home",
+        )
+        assertTrue("Must attempt recursive rbind via -o rbind and busybox fallback", script.contains("mount -o rbind") && script.contains("BUSY_MOUNT"))
+        assertTrue("Must isolate mount propagation before unmounting", script.contains("is_shared_mount") && script.contains("isolate_mount"))
+        assertTrue("Must directly bind internal storage when empty", script.contains("/mnt/user/0/emulated/0") && script.contains("/data/media/0"))
+        assertTrue("Must bind /data/dalvik-cache for app_process64", script.contains("/data/dalvik-cache"))
+        assertTrue("Must bind /apex/* submounts left empty by non-recursive bind", script.contains("ROOTFS/apex/"))
+        assertTrue("Must export ANDROID_ART_ROOT fallback", script.contains("ANDROID_ART_ROOT=\"/apex/com.android.art\""))
+
+        val tmp = kotlin.io.path.createTempFile("rootsmb_chroot_test_", ".sh").toFile()
+        try {
+            tmp.writeText(script, Charsets.UTF_8)
+            val proc = ProcessBuilder("sh", "-n", tmp.absolutePath).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            assertEquals("Chroot wrapper sh -n failed: $out", 0, proc.waitFor())
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun bundledScriptHandlesInternalStorageScreenAgentAndWakeLockBugs() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val bundled = ctx.assets.open("smb_script.sh").bufferedReader().use { it.readText() }
+        assertTrue("Must provide effective_web_root fallback for FileBrowser/miniserve", bundled.contains("effective_web_root()"))
+        assertTrue("qb_main_paths must probe internal storage fallbacks", bundled.contains("def _has_entries(path):") && bundled.contains("/mnt/runtime/full/emulated/0"))
+        assertTrue("wakelock_held_raw must skip uid=0 matching in Alpine", bundled.contains("if ! is_alpine; then") && bundled.contains("rootsmb_server"))
+        assertTrue("cmd_wakelock must unlock both a30s_smb and rootsmb_server", bundled.contains("for _wl in a30s_smb rootsmb_server; do"))
+        assertTrue("agent_env must populate APEX ART roots when missing", bundled.contains("(\"ANDROID_ART_ROOT\", \"/apex/com.android.art\")"))
+        val screenApkStart = bundled.indexOf("def screen_apk(")
+        assertTrue("def screen_apk must exist", screenApkStart >= 0)
+        val screenApkBody = bundled.substring(screenApkStart, screenApkStart + 1200)
+        assertTrue(
+            "screen_apk must check staged APK before fail cooldown",
+            screenApkBody.indexOf("staged_apk = os.path.join(DIR, \"ScreenAgent.apk\")") < screenApkBody.indexOf("apk_fail_at"),
+        )
+    }
+
+    @Test
+    fun toggleWakeLockReleaseClearsServiceWakeLockAndStaleAppFlag() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fakeEngine = FakeRootEngine()
+        val vm = MainViewModel.createForTest(app, fakeEngine)
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.savedScript.isNotEmpty() }
+        vm.requestRootAndRefresh()
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.rootInfo.isGranted }
+
+        vm.toggleWakeLock(true)
+        awaitState(advance = { advanceUntilIdle() }) { !vm.uiState.value.isTogglingWakeLock && fakeEngine.wakeLockCalls.lastOrNull() == true }
+        assertFalse(com.example.service.RootSmbKeepAliveService.wakeLockSuppressed)
+
+        // When no services are running, releasing also stops the keep-alive service cleanly.
+        vm.toggleWakeLock(false)
+        awaitState(advance = { advanceUntilIdle() }) { !vm.uiState.value.isTogglingWakeLock && fakeEngine.wakeLockCalls.lastOrNull() == false }
+        assertFalse(vm.uiState.value.appWakeLockHeld)
+        assertFalse(vm.uiState.value.telemetry.wakeLockHeld)
+
+        // Calling releaseServiceWakeLock directly keeps wakeLockSuppressed true while services stay alive.
+        com.example.service.RootSmbKeepAliveService.releaseServiceWakeLock(app)
+        assertTrue("Keep-alive service wake lock must stay suppressed while running", com.example.service.RootSmbKeepAliveService.wakeLockSuppressed)
+        com.example.service.RootSmbKeepAliveService.stopKeepAlive(app)
+    }
+
+    @Test
+    fun githubWorkflowRestoresConsistentDebugKeystoreFromBase64() {
+        val wf = File("../.github/workflows/build-apk.yml").takeIf { it.exists() }
+            ?: File(".github/workflows/build-apk.yml")
+        assertTrue("Workflow file should exist", wf.exists())
+        val content = wf.readText(Charsets.UTF_8)
+        assertTrue("Must restore DEBUG_KEYSTORE_BASE64 secret when provided", content.contains("secrets.DEBUG_KEYSTORE_BASE64"))
+        assertTrue("Must restore committed debug.keystore.base64", content.contains("debug.keystore.base64") && content.contains("base64 -d > debug.keystore"))
+        assertTrue("Must validate restored keystore alias", content.contains("keytool -list -keystore debug.keystore"))
+    }
+
 
     private data class RecordedCall(
         val command: String,

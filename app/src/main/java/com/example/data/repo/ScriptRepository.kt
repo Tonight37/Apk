@@ -159,7 +159,7 @@ class ScriptRepository(private val context: Context) {
                     bundledChanged ||
                         currentInfo.isLikelyTruncated ||
                         !currentActive.contains("A30s file server manager (v31)") ||
-                        !currentActive.contains("smb-rev: 3101") ||
+                        !currentActive.contains("smb-rev: 3102") ||
                         !currentActive.contains("_set_adb_tcp") ||
                         !currentActive.contains("_adb_tcp_listening") ||
                         !currentActive.contains("/api/screen/ws") ||
@@ -400,7 +400,7 @@ class ScriptRepository(private val context: Context) {
         private const val KEY_AUTO_START_BOOT = "auto_start_boot"
         private const val KEY_DARK_THEME = "dark_theme"
         private const val KEY_BUNDLED_VERSION = "bundled_script_version"
-        private const val CURRENT_BUNDLED_VERSION = 3101
+        private const val CURRENT_BUNDLED_VERSION = 3102
         private const val MAX_SNAPSHOTS = 25
         private const val MAX_HISTORY = 30
     }
