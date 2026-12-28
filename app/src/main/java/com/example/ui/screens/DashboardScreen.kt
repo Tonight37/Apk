@@ -3,9 +3,12 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,30 +20,54 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryStd
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.ManageAccounts
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SdStorage
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,17 +75,27 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -66,16 +103,30 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.ActionGroup
+import com.example.data.model.LogStream
+import com.example.data.model.RootInfo
 import com.example.data.model.RootStatus
 import com.example.data.model.ServerAction
 import com.example.data.model.ServiceHealth
 import com.example.ui.ExecutionTarget
 import com.example.ui.MainUiState
+import com.example.ui.components.GlowHeroSurface
+import com.example.ui.components.PulseStatusDot
+import com.example.ui.components.SectionHeaderRow
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.TerminalBorder
+import com.example.ui.theme.TerminalCanvas
+import com.example.ui.theme.TerminalStderr
+import com.example.ui.theme.TerminalStdout
+import com.example.ui.theme.TerminalSuccess
+import com.example.ui.theme.TerminalSystem
+import com.example.ui.theme.TerminalWarn
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -83,38 +134,82 @@ fun DashboardScreen(
     state: MainUiState,
     onRequestRoot: () -> Unit,
     onRefreshTelemetry: () -> Unit,
+    onToggleWakeLock: () -> Unit,
+    onToggleAutoStartOnBoot: () -> Unit = {},
+    onSetupStandalone: (Boolean) -> Unit = {},
+    onServiceControl: (String, Boolean) -> Unit,
     onRunAction: (ServerAction) -> Unit,
+    onCancelProcess: () -> Unit,
     onSelectTarget: (ExecutionTarget) -> Unit,
+    onToggleAutoOpenConsole: () -> Unit,
     onImportScript: () -> Unit,
     onPullFromTermux: () -> Unit,
     onDeployToTermux: () -> Unit,
+    onDeployBundledUpdate: () -> Unit = onDeployToTermux,
     onOpenPrefixDialog: () -> Unit,
     onCopyMessage: (String) -> Unit,
     onGoToConsole: () -> Unit,
+    onGoToScreenMirror: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    var selectedActionGroup by remember { mutableStateOf<ActionGroup?>(null) }
+
+    val groupedRows = remember(state.actions, selectedActionGroup) {
+        val groups = selectedActionGroup?.let { listOf(it) } ?: ActionGroup.entries.toList()
+        groups.mapNotNull { group ->
+            val groupActions = state.actions.filter { it.group == group }
+            if (groupActions.isEmpty()) null else group to groupActions.chunked(2)
+        }
+    }
+    val recentPreviewLines = remember(state.consoleLogs) {
+        state.consoleLogs.takeLast(5)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Hero Root Status Card
-        item {
+        // Hero Root & Deployment Command Deck
+        item(key = "hero_card") {
             RootHeroCard(
                 state = state,
                 onRequestRoot = onRequestRoot,
+                onSetupStandalone = onSetupStandalone,
                 onOpenPrefixDialog = onOpenPrefixDialog,
-                onDeployToTermux = onDeployToTermux,
+                onDeployToTermux = {
+                    if (state.rootInfo.isTermuxOutdated) onDeployBundledUpdate() else onDeployToTermux()
+                },
                 onPullFromTermux = onPullFromTermux,
             )
         }
 
+        // Outdated runtime script upgrade banner
+        if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
+            item(key = "upgrade_v31_banner") {
+                val installedLabel = when {
+                    state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
+                        "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"
+                    state.rootInfo.termuxScriptVersion.isNotBlank() -> state.rootInfo.termuxScriptVersion
+                    state.rootInfo.termuxScriptRev > 0 -> "rev ${state.rootInfo.termuxScriptRev}"
+                    else -> "older"
+                }
+                UpgradeTermuxBanner(
+                    installedVersion = installedLabel,
+                    isStandalone = state.isStandaloneMode,
+                    isDeploying = state.isDeploying,
+                    onDeploy = onDeployBundledUpdate,
+                )
+            }
+        }
+
         // Active truncated script alert
         if (state.validation.isLikelyTruncated) {
-            item {
+            item(key = "truncated_banner") {
                 TruncatedScriptBanner(
                     detail = state.validation.truncationDetail,
+                    hasTermuxBin = state.rootInfo.termuxScriptInstalled,
+                    isStandalone = state.isStandaloneMode,
                     onImport = onImportScript,
                     onPull = onPullFromTermux,
                 )
@@ -122,7 +217,7 @@ fun DashboardScreen(
         }
 
         // Running job live strip
-        item {
+        item(key = "running_job_strip") {
             AnimatedVisibility(visible = state.activeJob?.isRunning == true) {
                 val job = state.activeJob
                 if (job != null) {
@@ -130,11 +225,11 @@ fun DashboardScreen(
                         onClick = onGoToConsole,
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.secondaryContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
-                            modifier = Modifier.padding(14.dp),
+                            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
@@ -158,26 +253,124 @@ fun DashboardScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                "VIEW",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            IconButton(
+                                onClick = onCancelProcess,
+                                colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.testTag("dashboard_stop_job_button"),
+                            ) {
+                                Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.cd_stop_process))
+                            }
                         }
                     }
                 }
             }
         }
 
+        // Live Service Status & Bento System Telemetry
+        item(key = "service_telemetry") {
+            ServiceTelemetryCard(
+                state = state,
+                onRefresh = onRefreshTelemetry,
+                onServiceControl = onServiceControl,
+                onCopy = { label, text ->
+                    copyToClipboard(context, label, text)
+                    onCopyMessage("Copied $label")
+                },
+                onOpenUrl = { url ->
+                    val opened = runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        context.startActivity(intent)
+                    }.isSuccess
+                    if (!opened) onCopyMessage("No browser found to open $url")
+                },
+            )
+        }
+
+        // Wake Lock & Keep-Alive Control
+        item(key = "wakelock_card") {
+            WakeLockCard(
+                state = state,
+                onToggle = onToggleWakeLock,
+            )
+        }
+
+        // Boot Auto-Start & Magisk/KSU Service Control
+        item(key = "autostart_card") {
+            BootAutoStartCard(
+                state = state,
+                onToggle = onToggleAutoStartOnBoot,
+            )
+        }
+
+        // scrcpy Wireless Mirroring Quick-Launch Card
+        item(key = "screen_mirror_card") {
+            GlowHeroSurface(
+                glowColor = MaterialTheme.colorScheme.secondary,
+                borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f),
+                shape = MaterialTheme.shapes.medium,
+            ) {
+                Surface(
+                    onClick = onGoToScreenMirror,
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dashboard_screen_mirror_card"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Filled.CastConnected,
+                                    contentDescription = stringResource(R.string.cd_open_screen_mirror),
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Wireless Screen Mirroring", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "${state.screenConfig.maxSize.label} • ${state.screenConfig.fps.label} • ${state.screenConfig.bitrate.label} • ${state.screenConfig.codec.label}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        StatusBadge(
+                            label = "Studio",
+                            active = true,
+                            accentColor = MaterialTheme.colorScheme.secondary,
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         // Execution Target Switcher
-        item {
+        item(key = "execution_target") {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 shape = MaterialTheme.shapes.medium,
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -185,82 +378,218 @@ fun DashboardScreen(
                     ) {
                         Text("Execution Target", style = MaterialTheme.typography.titleSmall)
                         StatusBadge(
-                            label = if (state.rootInfo.termuxScriptInstalled) {
-                                "Termux: ${formatBytes(state.rootInfo.termuxScriptSizeBytes.toInt())}"
-                            } else {
-                                "Termux bin missing"
+                            label = when {
+                                state.rootInfo.termuxScriptInstalled && state.isStandaloneMode ->
+                                    "Runtime: ${formatBytes(state.rootInfo.termuxScriptSizeBytes)}"
+                                state.rootInfo.termuxScriptInstalled ->
+                                    "Termux: ${formatBytes(state.rootInfo.termuxScriptSizeBytes)}"
+                                state.isStandaloneMode -> "Runtime bin missing"
+                                else -> "Termux bin missing"
                             },
                             active = state.rootInfo.termuxScriptInstalled,
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
                             selected = state.executionTarget == ExecutionTarget.STAGED_SCRIPT,
                             onClick = { onSelectTarget(ExecutionTarget.STAGED_SCRIPT) },
                             label = { Text("App Active Script") },
-                            modifier = Modifier.testTag("target_staged_chip"),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("target_staged_chip"),
                         )
                         FilterChip(
                             selected = state.executionTarget == ExecutionTarget.TERMUX_BIN,
                             onClick = { onSelectTarget(ExecutionTarget.TERMUX_BIN) },
-                            label = { Text("Termux /bin/smb") },
-                            modifier = Modifier.testTag("target_termux_chip"),
+                            label = { Text(if (state.isStandaloneMode) "Runtime /bin/smb" else "Termux /bin/smb") },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("target_termux_chip"),
+                        )
+                        FilterChip(
+                            selected = state.autoOpenConsole,
+                            onClick = onToggleAutoOpenConsole,
+                            label = { Text("Auto-open Console") },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("auto_open_console_chip"),
                         )
                     }
                 }
             }
         }
 
-        // Live Service Status & Telemetry
-        item {
-            ServiceTelemetryCard(
-                state = state,
-                onRefresh = onRefreshTelemetry,
-                onCopy = { label, text ->
-                    copyToClipboard(context, label, text)
-                    onCopyMessage("Copied $label")
-                },
-            )
+        // Latest Output Preview Card (so output is always visible on Dashboard too)
+        if (recentPreviewLines.isNotEmpty()) {
+            item(key = "latest_output_preview") {
+                LatestOutputCard(
+                    state = state,
+                    lines = recentPreviewLines,
+                    onGoToConsole = onGoToConsole,
+                )
+            }
         }
 
-        // Quick Actions by Group
-        ActionGroup.entries.forEach { group ->
-            val groupActions = state.actions.filter { it.group == group }
-            if (groupActions.isNotEmpty()) {
-                item(key = "group_${group.name}") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = group.title.uppercase(),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+        // Filterable Quick Actions Header Bar
+        item(key = "actions_filter_bar") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeaderRow(
+                    title = "Quick Actions",
+                    badge = "${state.actions.size} commands",
+                    accentColor = MaterialTheme.colorScheme.primary,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = selectedActionGroup == null,
+                        onClick = { selectedActionGroup = null },
+                        label = { Text("All (${state.actions.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    ActionGroup.entries.forEach { group ->
+                        val count = state.actions.count { it.group == group }
+                        FilterChip(
+                            selected = selectedActionGroup == group,
+                            onClick = {
+                                selectedActionGroup = if (selectedActionGroup == group) null else group
+                            },
+                            label = {
+                                Text(
+                                    when (group) {
+                                        ActionGroup.CORE -> "Lifecycle ($count)"
+                                        ActionGroup.MONITOR -> "Status ($count)"
+                                        ActionGroup.LOGS -> "Logs ($count)"
+                                        ActionGroup.MOVIES -> "Movies ($count)"
+                                    }
+                                )
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
                         )
-                        val rows = groupActions.chunked(2)
-                        rows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                rowItems.forEach { action ->
-                                    ActionTile(
-                                        action = action,
-                                        enabled = state.activeJob?.isRunning != true,
-                                        onClick = { onRunAction(action) },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-                                if (rowItems.size == 1) {
-                                    Spacer(Modifier.weight(1f))
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        // Quick Actions Grid
+        groupedRows.forEach { (group, rows) ->
+            item(key = "header_${group.name}") {
+                val accent = when (group) {
+                    ActionGroup.CORE -> MaterialTheme.colorScheme.primary
+                    ActionGroup.MONITOR -> MaterialTheme.colorScheme.secondary
+                    ActionGroup.LOGS -> MaterialTheme.colorScheme.secondary
+                    ActionGroup.MOVIES -> MaterialTheme.colorScheme.tertiary
+                }
+                SectionHeaderRow(
+                    title = group.title,
+                    accentColor = accent,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            itemsIndexed(
+                items = rows,
+                key = { idx, _ -> "row_${group.name}_$idx" },
+            ) { _, rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rowItems.forEach { action ->
+                        ActionTile(
+                            action = action,
+                            enabled = state.activeJob?.isRunning != true,
+                            onClick = { onRunAction(action) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (rowItems.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        item(key = "bottom_spacer") { Spacer(Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun LatestOutputCard(
+    state: MainUiState,
+    lines: List<com.example.data.model.LogLine>,
+    onGoToConsole: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = TerminalCanvas,
+        border = BorderStroke(1.dp, TerminalBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    PulseStatusDot(
+                        color = if (state.activeJob?.isRunning == true) TerminalSystem else TerminalSuccess,
+                        active = state.activeJob?.isRunning == true,
+                        size = 7.dp,
+                    )
+                    Text(
+                        text = state.activeJob?.let {
+                            if (it.isRunning) "Output • ${it.title} (running)"
+                            else "Output • ${it.title} (exit ${it.exitCode})"
+                        } ?: "Latest Console Output",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TerminalStdout.copy(alpha = 0.9f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(
+                    onClick = onGoToConsole,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("dashboard_full_console_button"),
+                ) {
+                    Text("Full Console", fontSize = 12.sp)
+                }
+            }
+            HorizontalDivider(color = TerminalBorder.copy(alpha = 0.8f), modifier = Modifier.padding(bottom = 6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                lines.forEach { line ->
+                    val color = when (line.stream) {
+                        LogStream.STDOUT -> TerminalStdout
+                        LogStream.STDERR -> TerminalStderr
+                        LogStream.SYSTEM -> TerminalSystem
+                        LogStream.EXIT -> if (line.text.startsWith("✓")) TerminalSuccess else TerminalWarn
+                    }
+                    Text(
+                        text = line.text.ifEmpty { " " },
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = color,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -268,178 +597,270 @@ fun DashboardScreen(
 private fun RootHeroCard(
     state: MainUiState,
     onRequestRoot: () -> Unit,
+    onSetupStandalone: (Boolean) -> Unit,
     onOpenPrefixDialog: () -> Unit,
     onDeployToTermux: () -> Unit,
     onPullFromTermux: () -> Unit,
 ) {
     val info = state.rootInfo
-    val gradientColors = when (info.status) {
-        RootStatus.GRANTED -> listOf(
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-            MaterialTheme.colorScheme.surface,
-        )
-        RootStatus.DENIED, RootStatus.UNAVAILABLE -> listOf(
-            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
-            MaterialTheme.colorScheme.surface,
-        )
-        else -> listOf(
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.surface,
-        )
+    val accent = when (info.status) {
+        RootStatus.GRANTED -> MaterialTheme.colorScheme.primary
+        RootStatus.DENIED, RootStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.secondary
     }
 
-    Card(
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(
-            1.dp,
-            when (info.status) {
-                RootStatus.GRANTED -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                RootStatus.DENIED, RootStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
-                else -> MaterialTheme.colorScheme.outline
-            },
-        ),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    GlowHeroSurface(
+        glowColor = accent,
+        borderColor = accent.copy(alpha = if (info.isGranted) 0.45f else 0.35f),
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Brush.linearGradient(gradientColors))
                 .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = accent.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.32f)),
+                    modifier = Modifier.size(48.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = when (info.status) {
-                            RootStatus.GRANTED -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-                            RootStatus.DENIED, RootStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
-                            else -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
-                        },
-                        modifier = Modifier.size(46.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (info.status == RootStatus.CHECKING) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(22.dp),
-                                    strokeWidth = 2.5.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (info.isGranted) Icons.Filled.CheckCircle else Icons.Filled.Security,
-                                    contentDescription = null,
-                                    tint = when (info.status) {
-                                        RootStatus.GRANTED -> MaterialTheme.colorScheme.primary
-                                        RootStatus.DENIED, RootStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.secondary
-                                    },
-                                    modifier = Modifier.size(24.dp),
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = when (info.status) {
-                                RootStatus.GRANTED -> "Root Shell Active"
-                                RootStatus.CHECKING -> "Requesting Superuser…"
-                                RootStatus.DENIED -> "Root Access Denied"
-                                RootStatus.UNAVAILABLE -> "No su Binary Found"
-                                RootStatus.UNKNOWN -> "libsu Root Engine"
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                        Text(
-                            text = when (info.status) {
-                                RootStatus.GRANTED -> "${info.suManager} • SELinux ${info.selinux}"
-                                RootStatus.CHECKING -> "Tap Grant in Magisk / KernelSU / APatch"
-                                RootStatus.DENIED, RootStatus.UNAVAILABLE -> info.errorMessage.ifEmpty { "Grant root to run Termux script" }
-                                RootStatus.UNKNOWN -> "Tap below to request superuser via libsu"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenPrefixDialog,
-                        modifier = Modifier.testTag("termux_prefix_button"),
-                    ) {
-                        Icon(Icons.Filled.Settings, contentDescription = "Termux prefix settings")
-                    }
-                }
-
-                if (info.isGranted) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        StatusBadge(
-                            label = if (info.termuxInstalled) "Termux OK" else "No Termux",
-                            active = info.termuxInstalled,
-                        )
-                        StatusBadge(
-                            label = if (info.termuxBashAvailable) "bash OK" else "sh fallback",
-                            active = info.termuxBashAvailable,
-                            accentColor = MaterialTheme.colorScheme.secondary,
-                        )
-                        if (info.kernel.isNotBlank()) {
-                            StatusBadge(
-                                label = "Linux ${info.kernel.substringBefore("-")}",
-                                active = true,
-                                accentColor = MaterialTheme.colorScheme.tertiary,
+                    Box(contentAlignment = Alignment.Center) {
+                        if (info.status == RootStatus.CHECKING) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (info.isGranted) Icons.Filled.CheckCircle else Icons.Filled.Security,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(24.dp),
                             )
                         }
                     }
                 }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = when (info.status) {
+                            RootStatus.GRANTED -> "Root Engine Active"
+                            RootStatus.CHECKING -> "Requesting Superuser…"
+                            RootStatus.DENIED -> "Root Access Denied"
+                            RootStatus.UNAVAILABLE -> "No su Binary Found"
+                            RootStatus.UNKNOWN -> "libsu Root Engine"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = when (info.status) {
+                            RootStatus.GRANTED -> "${info.suManager} • SELinux ${info.selinux}"
+                            RootStatus.CHECKING -> "Tap Grant in Magisk / KernelSU / APatch"
+                            RootStatus.DENIED, RootStatus.UNAVAILABLE -> info.errorMessage.ifEmpty { "Grant root to run server" }
+                            RootStatus.UNKNOWN -> "Tap below to request superuser via libsu"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(
+                    onClick = onOpenPrefixDialog,
+                    modifier = Modifier.testTag("termux_prefix_button"),
+                ) {
+                    Icon(Icons.Filled.Settings, contentDescription = "Runtime mode & prefix settings")
+                }
+            }
 
+            if (info.isGranted) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(
-                        onClick = onRequestRoot,
-                        enabled = info.status != RootStatus.CHECKING,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("grant_root_button"),
-                    ) {
-                        Icon(
-                            if (info.isGranted) Icons.Filled.Refresh else Icons.Filled.Security,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                    StatusBadge(
+                        label = if (state.isStandaloneMode) "Standalone Engine" else "Termux Mode",
+                        active = true,
+                        accentColor = MaterialTheme.colorScheme.secondary,
+                    )
+                    StatusBadge(
+                        label = if (state.isStandaloneMode) {
+                            if (info.isStandaloneReady) "Alpine + Samba OK" else "Setup Needed"
+                        } else {
+                            if (info.termuxInstalled) "Termux OK" else "No Termux"
+                        },
+                        active = if (state.isStandaloneMode) info.isStandaloneReady else info.termuxInstalled,
+                    )
+                    StatusBadge(
+                        label = if (info.termuxBashAvailable) "bash OK" else "sh fallback",
+                        active = info.termuxBashAvailable,
+                        accentColor = MaterialTheme.colorScheme.secondary,
+                    )
+                    if (info.termuxScriptVersion.isNotBlank()) {
+                        val upToDate = !info.isTermuxOutdated
+                        val verLabel = if (info.termuxScriptRev > 0) {
+                            "smb ${info.termuxScriptVersion} (${info.termuxScriptRev})"
+                        } else {
+                            "smb ${info.termuxScriptVersion}"
+                        }
+                        StatusBadge(
+                            label = verLabel,
+                            active = upToDate,
+                            accentColor = if (upToDate) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (info.isGranted) "Re-check Root" else "Grant Root Access")
+                    } else if (info.kernel.isNotBlank()) {
+                        StatusBadge(
+                            label = "Linux ${info.kernel.substringBefore("-")}",
+                            active = true,
+                            accentColor = MaterialTheme.colorScheme.tertiary,
+                        )
                     }
-                    if (info.isGranted) {
-                        OutlinedButton(
-                            onClick = onDeployToTermux,
-                            enabled = !state.isDeploying,
-                            modifier = Modifier.testTag("hero_deploy_button"),
-                        ) {
-                            Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            if (state.isBootstrappingRuntime) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = state.runtimeSetupStatus.ifBlank { "Installing Standalone Alpine runtime…" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            if (info.isGranted && state.isStandaloneMode && (!info.isStandaloneReady || !info.termuxScriptInstalled)) {
+                Button(
+                    onClick = { onSetupStandalone(true) },
+                    enabled = !state.isBootstrappingRuntime && !state.isDeploying,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("hero_setup_standalone_button"),
+                ) {
+                    if (state.isBootstrappingRuntime) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSecondary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Setting Up Standalone Runtime…")
+                    } else {
+                        Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (!info.isStandaloneReady) "Setup Standalone Engine & Start Server" else "Deploy Script & Start Server")
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onRequestRoot,
+                    enabled = info.status != RootStatus.CHECKING && !state.isBootstrappingRuntime,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("grant_root_button"),
+                ) {
+                    Icon(
+                        if (info.isGranted) Icons.Filled.Refresh else Icons.Filled.Security,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (info.isGranted) "Re-check Root" else "Grant Root Access")
+                }
+                if (info.isGranted) {
+                    OutlinedButton(
+                        onClick = onDeployToTermux,
+                        enabled = !state.isDeploying && !state.isBootstrappingRuntime,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("hero_deploy_button"),
+                    ) {
+                        if (state.isDeploying) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(6.dp))
-                            Text(if (state.isDeploying) "…" else "Deploy")
+                            Text("Updating…")
+                        } else {
+                            Icon(
+                                if (info.isTermuxOutdated) Icons.Filled.SystemUpdateAlt else Icons.Filled.UploadFile,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (info.isTermuxOutdated) "Update" else "Deploy")
                         }
                     }
                 }
+            }
 
-                if (info.isGranted && info.termuxScriptInstalled) {
-                    OutlinedButton(
-                        onClick = onPullFromTermux,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pull_termux_button"),
-                    ) {
+            if (info.isGranted && info.termuxScriptInstalled) {
+                OutlinedButton(
+                    onClick = onPullFromTermux,
+                    enabled = !state.isPullingScript && !state.isDeploying && !state.isBootstrappingRuntime,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("pull_termux_button"),
+                ) {
+                    if (state.isPullingScript) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (state.isStandaloneMode) "Syncing from Runtime…" else "Syncing from Termux…")
+                    } else {
                         Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Load Installed Script from Termux")
+                        Text(if (state.isStandaloneMode) "Sync Installed Script" else "Sync Installed Script from Termux")
+                    }
+                }
+            }
+            if (state.isSavingScript || state.isImportingScript) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = if (state.isImportingScript) "Importing script file…" else "Saving script changes…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
                     }
                 }
             }
@@ -450,12 +871,14 @@ private fun RootHeroCard(
 @Composable
 private fun TruncatedScriptBanner(
     detail: String,
+    hasTermuxBin: Boolean,
+    isStandalone: Boolean,
     onImport: () -> Unit,
     onPull: () -> Unit,
 ) {
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -472,13 +895,17 @@ private fun TruncatedScriptBanner(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "Attached Script Cut Off at 100 KB",
+                    "App Staged Script Cut Off at 100 KB",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                 )
             }
             Text(
-                detail,
+                if (hasTermuxBin) {
+                    "$detail\nYour ${if (isStandalone) "Standalone" else "Termux"} /bin/smb is installed — tap Pull Script to sync the full script into the app."
+                } else {
+                    detail
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
             )
@@ -489,14 +916,300 @@ private fun TruncatedScriptBanner(
                         containerColor = MaterialTheme.colorScheme.tertiary,
                         contentColor = MaterialTheme.colorScheme.onTertiary,
                     ),
-                    modifier = Modifier.testTag("banner_import_script_button"),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("banner_import_script_button"),
                 ) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Import Full .sh")
                 }
-                OutlinedButton(onClick = onPull, modifier = Modifier.testTag("banner_pull_termux_button")) {
-                    Text("Pull Termux")
+                OutlinedButton(
+                    onClick = onPull,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("banner_pull_termux_button"),
+                ) {
+                    Text(if (isStandalone) "Pull Script" else "Pull Termux")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpgradeTermuxBanner(
+    installedVersion: String,
+    isStandalone: Boolean,
+    isDeploying: Boolean,
+    onDeploy: () -> Unit,
+) {
+    GlowHeroSurface(
+        glowColor = MaterialTheme.colorScheme.primary,
+        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        val targetVerLabel = "${RootInfo.BUNDLED_SCRIPT_VERSION} (rev ${RootInfo.BUNDLED_SCRIPT_REV})"
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Filled.SystemUpdateAlt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Script Update Ready — $targetVerLabel",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Installed: $installedVersion  →  Bundled: $targetVerLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            Text(
+                "Upgrades ${if (isStandalone) "Standalone runtime" else "Termux"} to $targetVerLabel while keeping your SMB login, shares, and ports. Supports zero-Termux Alpine chroot, Magisk/KSU service.d autostart, and 'smb doctor'.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onDeploy,
+                enabled = !isDeploying,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("deploy_v26_banner_button"),
+            ) {
+                if (isDeploying) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Updating to ${RootInfo.BUNDLED_SCRIPT_VERSION}…")
+                } else {
+                    Icon(Icons.Filled.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Update to $targetVerLabel")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WakeLockCard(
+    state: MainUiState,
+    onToggle: () -> Unit,
+) {
+    val t = state.telemetry
+    val isHeld = state.appWakeLockHeld || t.wakeLockHeld
+    val accent = if (isHeld) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+
+    GlowHeroSurface(
+        glowColor = if (isHeld) MaterialTheme.colorScheme.primary else Color.Transparent,
+        borderColor = if (isHeld) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.testTag("wakelock_card"),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = (if (isHeld) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                        .copy(alpha = if (isHeld) 0.16f else 1f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isHeld) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                            contentDescription = null,
+                            tint = if (isHeld) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("CPU Wake Lock", style = MaterialTheme.typography.titleSmall)
+                        StatusBadge(
+                            label = if (isHeld) "HELD" else "RELEASED",
+                            active = isHeld,
+                        )
+                    }
+                    Text(
+                        if (isHeld) "CPU stays awake with screen off for uninterrupted NAS & Web transfers."
+                        else "Android Doze may pause background transfers when the screen turns off.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (state.appWakeLockHeld || t.wakeLockKernelHeld || t.wakeLockTermuxHeld) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusBadge("App Partial Lock", active = state.appWakeLockHeld)
+                    StatusBadge("Kernel (a30s_smb)", active = t.wakeLockKernelHeld, accentColor = MaterialTheme.colorScheme.secondary)
+                    StatusBadge(
+                        if (state.isStandaloneMode) "Runtime Lock" else "Termux Lock",
+                        active = t.wakeLockTermuxHeld,
+                        accentColor = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
+
+            Button(
+                onClick = onToggle,
+                enabled = !state.isTogglingWakeLock,
+                colors = if (isHeld) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("wakelock_toggle_button"),
+            ) {
+                if (state.isTogglingWakeLock) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Updating Wake Lock…")
+                } else {
+                    Icon(
+                        imageVector = if (isHeld) Icons.Filled.LockOpen else Icons.Filled.Bolt,
+                        contentDescription = stringResource(R.string.cd_toggle_wakelock),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isHeld) "Release Wake Lock" else "Hold Wake Lock (App + Kernel)")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BootAutoStartCard(
+    state: MainUiState,
+    onToggle: () -> Unit,
+) {
+    val t = state.telemetry
+    val enabled = state.autoStartOnBoot
+    val accent = if (enabled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline
+
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            1.dp,
+            if (enabled) accent.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("autostart_card"),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = (if (enabled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant)
+                        .copy(alpha = if (enabled) 0.16f else 1f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = if (enabled) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Boot Auto-Start & Keep-Alive", style = MaterialTheme.typography.titleSmall)
+                        StatusBadge(
+                            label = if (enabled) "ENABLED" else "OFF",
+                            active = enabled,
+                            accentColor = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    Text(
+                        if (enabled) {
+                            "Automatically launches SMB, Web, Admin, and foreground keep-alive when your device boots."
+                        } else {
+                            "Server stays stopped on reboot until started manually from RootSMB."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusBadge("App Boot Receiver", active = enabled)
+                StatusBadge(
+                    "Magisk/KSU service.d",
+                    active = t.autostartMagisk,
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                )
+                StatusBadge(
+                    "Keep-Alive Service",
+                    active = state.keepAliveActive,
+                    accentColor = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onToggle,
+                enabled = !state.isSyncingAutostart,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("autostart_toggle_button"),
+            ) {
+                if (state.isSyncingAutostart) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Updating Auto-Start…")
+                } else {
+                    Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (enabled) "Disable Boot Auto-Start" else "Enable Boot Auto-Start")
                 }
             }
         }
@@ -507,7 +1220,9 @@ private fun TruncatedScriptBanner(
 private fun ServiceTelemetryCard(
     state: MainUiState,
     onRefresh: () -> Unit,
+    onServiceControl: (String, Boolean) -> Unit,
     onCopy: (String, String) -> Unit,
+    onOpenUrl: (String) -> Unit,
 ) {
     val t = state.telemetry
     val ip = t.ipAddress.ifEmpty { "—" }
@@ -522,6 +1237,8 @@ private fun ServiceTelemetryCard(
             ServiceHealth("admin", "Admin Console", false, "port ${state.savedConfig.adminPort}"),
         )
     }
+    val controllableIds = remember { setOf("smb", "web", "admin") }
+    val jobBusy = state.activeJob?.isRunning == true
 
     Card(
         shape = MaterialTheme.shapes.medium,
@@ -533,9 +1250,27 @@ private fun ServiceTelemetryCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Services & Endpoints", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Services & Telemetry", style = MaterialTheme.typography.titleSmall)
+                    if (t.ipAddress.isNotEmpty()) {
+                        Text(
+                            "LAN $ip",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                }
                 if (state.isRefreshingTelemetry) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
@@ -548,62 +1283,129 @@ private fun ServiceTelemetryCard(
                 }
             }
 
-            // 2x2 service status grid
-            services.chunked(2).forEach { pair ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    pair.forEach { svc ->
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            modifier = Modifier.weight(1f),
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                services.forEach { svc ->
+                    val controllable = svc.id in controllableIds
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (svc.running) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (svc.running) MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                svc.running -> MaterialTheme.colorScheme.primary
-                                                svc.optional -> MaterialTheme.colorScheme.outline
-                                                else -> MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
-                                            }
-                                        )
+                            PulseStatusDot(
+                                color = when {
+                                    svc.running -> MaterialTheme.colorScheme.primary
+                                    svc.optional -> MaterialTheme.colorScheme.outline
+                                    else -> MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
+                                },
+                                active = svc.running,
+                                size = 9.dp,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    svc.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text(svc.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(
-                                        svc.detail,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
+                                Text(
+                                    svc.detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (controllable) {
+                                IconButton(
+                                    onClick = { onServiceControl(svc.id, false) },
+                                    enabled = !jobBusy,
+                                    modifier = Modifier.testTag("svc_restart_${svc.id}"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (svc.running) Icons.Filled.Refresh else Icons.Filled.PlayArrow,
+                                        contentDescription = stringResource(if (svc.running) R.string.cd_restart_service else R.string.cd_start_service),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(19.dp),
                                     )
                                 }
+                                IconButton(
+                                    onClick = { onServiceControl(svc.id, true) },
+                                    enabled = !jobBusy && svc.running,
+                                    modifier = Modifier.testTag("svc_stop_${svc.id}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.StopCircle,
+                                        contentDescription = stringResource(R.string.cd_stop_service),
+                                        tint = if (svc.running) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            } else {
+                                Spacer(Modifier.height(40.dp))
                             }
                         }
                     }
                 }
             }
 
-            // Hardware metrics strip
+            val storageUsedFraction = remember(t.internalFreeGb, t.internalTotalGb) {
+                val free = t.internalFreeGb.toFloatOrNull()
+                val total = t.internalTotalGb.toFloatOrNull()
+                if (free != null && total != null && total > 0f) ((total - free) / total).coerceIn(0f, 1f) else null
+            }
+            val ramUsedFraction = remember(t.memFreeGb, t.memTotalGb) {
+                val free = t.memFreeGb.toFloatOrNull()
+                val total = t.memTotalGb.toFloatOrNull()
+                if (free != null && total != null && total > 0f) ((total - free) / total).coerceIn(0f, 1f) else null
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BentoMetricCard(
+                    icon = Icons.Filled.Storage,
+                    title = "Storage",
+                    value = if (t.internalFreeGb.isNotEmpty()) "${t.internalFreeGb} GB free" else "—",
+                    subtitle = if (t.internalTotalGb.isNotEmpty()) "of ${t.internalTotalGb} GB" else if (t.sdCardPath.isNotEmpty()) "SD mounted" else "Internal",
+                    progress = storageUsedFraction,
+                    modifier = Modifier.weight(1f),
+                )
+                BentoMetricCard(
+                    icon = Icons.Filled.Memory,
+                    title = "Memory",
+                    value = if (t.memFreeGb.isNotEmpty()) "${t.memFreeGb} GB free" else "—",
+                    subtitle = if (t.memTotalGb.isNotEmpty()) "of ${t.memTotalGb} GB RAM" else "RAM usage",
+                    progress = ramUsedFraction,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MetricMini(
-                    icon = Icons.Filled.Storage,
-                    label = if (t.internalFreeGb.isNotEmpty()) "${t.internalFreeGb}/${t.internalTotalGb} GB" else "Internal",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricMini(
                     icon = if (t.batteryCharging) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryStd,
-                    label = t.batteryPercent?.let { "$it%" } ?: "Battery —",
+                    label = t.batteryPercent?.let {
+                        if (t.batteryTempC.isNotEmpty()) "$it% • ${t.batteryTempC}" else "$it%"
+                    } ?: "Battery —",
                     modifier = Modifier.weight(1f),
                 )
                 MetricMini(
-                    icon = Icons.Filled.SdStorage,
-                    label = if (t.sdCardPath.isNotEmpty()) "SD Mounted" else "No SD",
+                    icon = Icons.Filled.Schedule,
+                    label = t.uptimeFormatted.ifEmpty { "Up —" },
+                    modifier = Modifier.weight(1f),
+                )
+                MetricMini(
+                    icon = Icons.Filled.Group,
+                    label = "${t.activeSmbClients ?: 0} client${if (t.activeSmbClients == 1) "" else "s"}",
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -613,13 +1415,13 @@ private fun ServiceTelemetryCard(
                 val adminUrl = "http://$ip:${state.savedConfig.adminPort}"
                 val smbUrl = if (smbPort == 445) "smb://$ip/${state.savedConfig.shareName}" else "smb://$ip:$smbPort/${state.savedConfig.shareName}"
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    EndpointRow("SMB", smbUrl, onCopy)
-                    EndpointRow("Web", webUrl, onCopy)
-                    EndpointRow("Admin", adminUrl, onCopy)
+                    EndpointRow("SMB", smbUrl, onCopy = onCopy, onOpen = null)
+                    EndpointRow("Web", webUrl, onCopy = onCopy, onOpen = { onOpenUrl(webUrl) })
+                    EndpointRow("Admin", adminUrl, onCopy = onCopy, onOpen = { onOpenUrl(adminUrl) })
                 }
             } else {
                 Text(
-                    "Grant root and tap refresh to detect live Wi-Fi IP, running daemons, battery, and storage.",
+                    "Grant root and tap refresh to detect live Wi-Fi IP, running daemons, wake lock, battery, and storage.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -629,28 +1431,113 @@ private fun ServiceTelemetryCard(
 }
 
 @Composable
-private fun MetricMini(icon: ImageVector, label: String, modifier: Modifier = Modifier) {
+private fun BentoMetricCard(
+    icon: ImageVector,
+    title: String,
+    value: String,
+    subtitle: String,
+    progress: Float?,
+    modifier: Modifier = Modifier,
+) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)),
         modifier = modifier,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.secondary)
-            Spacer(Modifier.width(5.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = title.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                if (progress != null) {
+                    Text(
+                        text = "${(progress * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (progress > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = if (progress > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun EndpointRow(label: String, value: String, onCopy: (String, String) -> Unit) {
+private fun MetricMini(icon: ImageVector, label: String, modifier: Modifier = Modifier) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.secondary)
+            Spacer(Modifier.width(5.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EndpointRow(
+    label: String,
+    value: String,
+    onCopy: (String, String) -> Unit,
+    onOpen: (() -> Unit)?,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
@@ -659,12 +1546,19 @@ private fun EndpointRow(label: String, value: String, onCopy: (String, String) -
             modifier = Modifier.padding(start = 10.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.width(46.dp),
-            )
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
             Text(
                 value,
                 style = MaterialTheme.typography.labelMedium,
@@ -672,6 +1566,15 @@ private fun EndpointRow(label: String, value: String, onCopy: (String, String) -
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (onOpen != null) {
+                IconButton(onClick = onOpen) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = "Open $label",
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
             IconButton(onClick = { onCopy(label, value) }) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = stringResource(R.string.cd_copy), modifier = Modifier.size(16.dp))
             }
@@ -688,13 +1591,33 @@ private fun ActionTile(
 ) {
     val icon = when (action.id) {
         "start" -> Icons.Filled.PlayArrow
-        "stop" -> Icons.Filled.Stop
-        "movies_check", "movies_status" -> Icons.Filled.Movie
+        "stop", "smb_stop", "web_stop", "admin_stop" -> Icons.Filled.StopCircle
+        "smb_restart" -> Icons.Filled.Dns
+        "web" -> Icons.Filled.Language
+        "admin" -> Icons.Filled.AdminPanelSettings
+        "status" -> Icons.Filled.MonitorHeart
+        "doctor" -> Icons.Filled.HealthAndSafety
+        "test" -> Icons.Filled.VerifiedUser
+        "who" -> Icons.Filled.Group
+        "users" -> Icons.Filled.ManageAccounts
+        "conf" -> Icons.Filled.Tune
+        "autostart_status", "autostart_on", "autostart_off" -> Icons.Filled.PowerSettingsNew
+        "wakelock_status" -> Icons.Filled.Bolt
+        "wakelock_on" -> Icons.Filled.Lock
+        "wakelock_off" -> Icons.Filled.LockOpen
+        "logs_smb", "logs_install" -> Icons.Filled.Description
+        "logs_web", "logs_admin" -> Icons.AutoMirrored.Filled.Article
+        "webupdate" -> Icons.Filled.SystemUpdateAlt
+        "movies_setup" -> Icons.Filled.Build
+        "movies_check", "movies_convert", "movies_status" -> Icons.Filled.Movie
+        "movies_stop" -> Icons.Filled.StopCircle
+        "version" -> Icons.Filled.Info
         else -> Icons.Filled.Terminal
     }
     val tint = when {
         action.destructive -> MaterialTheme.colorScheme.error
-        action.id == "start" -> MaterialTheme.colorScheme.primary
+        action.id == "start" || action.id == "smb_restart" -> MaterialTheme.colorScheme.primary
+        action.id == "admin" || action.id == "doctor" -> MaterialTheme.colorScheme.tertiary
         action.group == ActionGroup.MOVIES -> MaterialTheme.colorScheme.tertiary
         action.group == ActionGroup.LOGS -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.primary
@@ -705,17 +1628,21 @@ private fun ActionTile(
         enabled = enabled,
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.35f else 0.14f)),
-        modifier = modifier.testTag("action_${action.id}"),
+        tonalElevation = 1.dp,
+        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.36f else 0.14f)),
+        modifier = modifier
+            .heightIn(min = 60.dp)
+            .alpha(if (enabled) 1f else 0.55f)
+            .testTag("action_${action.id}"),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(10.dp),
                 color = tint.copy(alpha = 0.14f),
-                modifier = Modifier.size(34.dp),
+                modifier = Modifier.size(36.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
@@ -731,7 +1658,8 @@ private fun ActionTile(
                 )
                 Text(
                     action.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFontFamily,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

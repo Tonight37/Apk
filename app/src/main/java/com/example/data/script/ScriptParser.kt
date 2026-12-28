@@ -174,82 +174,151 @@ object ScriptParser {
         return result.take(200)
     }
 
-    fun defaultActions(): List<com.example.data.model.ServerAction> = listOf(
+    fun defaultActions(): List<com.example.data.model.ServerAction> =
+        actionsForConfig(ScriptConfig())
+
+    fun actionsForConfig(config: ScriptConfig): List<com.example.data.model.ServerAction> {
+        val webPort = config.webPort.ifBlank { "8080" }
+        val adminPort = config.adminPort.ifBlank { "8081" }
+        return listOf(
+            com.example.data.model.ServerAction(
+                id = "start", label = "Start All", subtitle = "smb start",
+                scriptArgs = listOf("start"), group = com.example.data.model.ActionGroup.CORE,
+            ),
+            com.example.data.model.ServerAction(
+                id = "stop", label = "Stop All", subtitle = "smb stop",
+                scriptArgs = listOf("stop"), group = com.example.data.model.ActionGroup.CORE,
+                destructive = true,
+                confirmMessage = "This stops SMB file sharing, the web page, and the admin panel.",
+            ),
+            com.example.data.model.ServerAction(
+                id = "smb_restart", label = "Restart SMB", subtitle = "smb smb restart",
+                scriptArgs = listOf("smb", "restart"), group = com.example.data.model.ActionGroup.CORE,
+            ),
+            com.example.data.model.ServerAction(
+                id = "smb_stop", label = "Stop SMB", subtitle = "smb smb stop",
+                scriptArgs = listOf("smb", "stop"), group = com.example.data.model.ActionGroup.CORE,
+                destructive = true,
+                confirmMessage = "Stop only the SMB file server (Web and Admin stay running)?",
+            ),
+            com.example.data.model.ServerAction(
+                id = "web", label = "Restart Web", subtitle = "smb web • :$webPort",
+                scriptArgs = listOf("web"), group = com.example.data.model.ActionGroup.CORE,
+            ),
+            com.example.data.model.ServerAction(
+                id = "web_stop", label = "Stop Web", subtitle = "smb web stop • :$webPort",
+                scriptArgs = listOf("web", "stop"), group = com.example.data.model.ActionGroup.CORE,
+                destructive = true,
+                confirmMessage = "Stop only the web page (SMB and Admin stay running)?",
+            ),
+            com.example.data.model.ServerAction(
+                id = "admin", label = "Restart Admin", subtitle = "smb admin • :$adminPort",
+                scriptArgs = listOf("admin"), group = com.example.data.model.ActionGroup.CORE,
+            ),
+            com.example.data.model.ServerAction(
+                id = "admin_stop", label = "Stop Admin", subtitle = "smb admin stop • :$adminPort",
+                scriptArgs = listOf("admin", "stop"), group = com.example.data.model.ActionGroup.CORE,
+                destructive = true,
+                confirmMessage = "Stop only the user admin page (SMB and Web stay running)?",
+            ),
         com.example.data.model.ServerAction(
-            id = "start", label = "Start All", subtitle = "SMB + Web + Admin",
-            scriptArgs = listOf("start"), group = com.example.data.model.ActionGroup.CORE,
-        ),
-        com.example.data.model.ServerAction(
-            id = "stop", label = "Stop All", subtitle = "Halt servers",
-            scriptArgs = listOf("stop"), group = com.example.data.model.ActionGroup.CORE,
-            destructive = true,
-            confirmMessage = "This stops SMB file sharing, the web page, and the admin panel.",
-        ),
-        com.example.data.model.ServerAction(
-            id = "web", label = "Restart Web", subtitle = "Port 8080",
-            scriptArgs = listOf("web"), group = com.example.data.model.ActionGroup.CORE,
-        ),
-        com.example.data.model.ServerAction(
-            id = "admin", label = "Restart Admin", subtitle = "Port 8081",
-            scriptArgs = listOf("admin"), group = com.example.data.model.ActionGroup.CORE,
-        ),
-        com.example.data.model.ServerAction(
-            id = "status", label = "Status", subtitle = "Ports & addresses",
+            id = "status", label = "Status", subtitle = "smb status",
             scriptArgs = listOf("status"), group = com.example.data.model.ActionGroup.MONITOR,
         ),
         com.example.data.model.ServerAction(
-            id = "test", label = "Self-Test", subtitle = "SMB & Web login",
+            id = "test", label = "Self-Test", subtitle = "smb test",
             scriptArgs = listOf("test"), group = com.example.data.model.ActionGroup.MONITOR,
         ),
         com.example.data.model.ServerAction(
-            id = "who", label = "Connected", subtitle = "Active clients",
+            id = "doctor", label = "Doctor", subtitle = "smb doctor",
+            scriptArgs = listOf("doctor"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "who", label = "Connected", subtitle = "smb who",
             scriptArgs = listOf("who"), group = com.example.data.model.ActionGroup.MONITOR,
         ),
         com.example.data.model.ServerAction(
-            id = "users", label = "Extra Users", subtitle = "List accounts",
+            id = "users", label = "Extra Users", subtitle = "smb users",
             scriptArgs = listOf("users"), group = com.example.data.model.ActionGroup.MONITOR,
         ),
         com.example.data.model.ServerAction(
-            id = "autostart_status", label = "Autostart", subtitle = "Check boot status",
-            scriptArgs = listOf("autostart", "status"), group = com.example.data.model.ActionGroup.MONITOR,
-        ),
-        com.example.data.model.ServerAction(
-            id = "conf", label = "Active Conf", subtitle = "Samba settings",
+            id = "conf", label = "Active Conf", subtitle = "smb conf",
             scriptArgs = listOf("conf"), group = com.example.data.model.ActionGroup.MONITOR,
         ),
         com.example.data.model.ServerAction(
-            id = "logs_smb", label = "SMB Log", subtitle = "Samba daemon",
+            id = "autostart_status", label = "Boot Status", subtitle = "smb autostart status",
+            scriptArgs = listOf("autostart", "status"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "wakelock_status", label = "Wake Status", subtitle = "smb wakelock status",
+            scriptArgs = listOf("wakelock", "status"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "wakelock_on", label = "Wake Lock ON", subtitle = "smb wakelock on",
+            scriptArgs = listOf("wakelock", "on"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "wakelock_off", label = "Wake Lock OFF", subtitle = "smb wakelock off",
+            scriptArgs = listOf("wakelock", "off"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "autostart_on", label = "Autostart ON", subtitle = "smb autostart on",
+            scriptArgs = listOf("autostart", "on"), group = com.example.data.model.ActionGroup.MONITOR,
+        ),
+        com.example.data.model.ServerAction(
+            id = "autostart_off", label = "Autostart OFF", subtitle = "smb autostart off",
+            scriptArgs = listOf("autostart", "off"), group = com.example.data.model.ActionGroup.MONITOR,
+            destructive = true,
+            confirmMessage = "Remove Magisk and Termux:Boot startup scripts so servers stay off after reboot?",
+        ),
+        com.example.data.model.ServerAction(
+            id = "logs_smb", label = "SMB Log", subtitle = "smb logs",
             scriptArgs = listOf("logs"), group = com.example.data.model.ActionGroup.LOGS,
         ),
         com.example.data.model.ServerAction(
-            id = "logs_web", label = "Web Log", subtitle = "FileBrowser",
+            id = "logs_web", label = "Web Log", subtitle = "smb logs web",
             scriptArgs = listOf("logs", "web"), group = com.example.data.model.ActionGroup.LOGS,
         ),
         com.example.data.model.ServerAction(
-            id = "logs_admin", label = "Admin Log", subtitle = "Audit trail",
+            id = "logs_admin", label = "Admin Log", subtitle = "smb logs admin",
             scriptArgs = listOf("logs", "admin"), group = com.example.data.model.ActionGroup.LOGS,
         ),
         com.example.data.model.ServerAction(
-            id = "logs_install", label = "Install Log", subtitle = "Downloads",
+            id = "logs_install", label = "Install Log", subtitle = "smb logs install",
             scriptArgs = listOf("logs", "install"), group = com.example.data.model.ActionGroup.LOGS,
         ),
         com.example.data.model.ServerAction(
-            id = "webupdate", label = "Update Web", subtitle = "Fetch Quantum",
+            id = "webupdate", label = "Update Web", subtitle = "smb webupdate",
             scriptArgs = listOf("webupdate"), group = com.example.data.model.ActionGroup.MOVIES,
         ),
         com.example.data.model.ServerAction(
-            id = "movies_check", label = "Movies Check", subtitle = "Scan codecs",
+            id = "movies_setup", label = "Movies Setup", subtitle = "smb movies setup",
+            scriptArgs = listOf("movies", "setup"), group = com.example.data.model.ActionGroup.MOVIES,
+        ),
+        com.example.data.model.ServerAction(
+            id = "movies_check", label = "Movies Check", subtitle = "smb movies check",
             scriptArgs = listOf("movies", "check"), group = com.example.data.model.ActionGroup.MOVIES,
         ),
         com.example.data.model.ServerAction(
-            id = "movies_status", label = "Movies Status", subtitle = "Job progress",
+            id = "movies_convert", label = "Convert Movies", subtitle = "smb movies convert",
+            scriptArgs = listOf("movies", "convert"), group = com.example.data.model.ActionGroup.MOVIES,
+        ),
+        com.example.data.model.ServerAction(
+            id = "movies_status", label = "Movies Status", subtitle = "smb movies status",
             scriptArgs = listOf("movies", "status"), group = com.example.data.model.ActionGroup.MOVIES,
         ),
         com.example.data.model.ServerAction(
-            id = "version", label = "Version", subtitle = "Script info",
+            id = "movies_stop", label = "Movies Stop", subtitle = "smb movies stop",
+            scriptArgs = listOf("movies", "stop"), group = com.example.data.model.ActionGroup.MOVIES,
+            destructive = true,
+            confirmMessage = "Stop the running movie conversion job?",
+        ),
+        com.example.data.model.ServerAction(
+            id = "version", label = "Version", subtitle = "smb version",
             scriptArgs = listOf("version"), group = com.example.data.model.ActionGroup.MOVIES,
         ),
-    )
+        )
+    }
 
     private data class QuotedVal(val value: String, val quoted: Boolean)
 }

@@ -1,11 +1,17 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v23) -- run from Termux
-# SMB share + FileBrowser Quantum web page (classic File Browser as the fallback) + a user admin page, one main login (Tony / Tony_2009)
+# A30s file server manager (v31) -- Standalone Alpine + Termux
+# smb-rev: 3101
+# SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
-#   smb start     set everything up and (re)start SMB + web page
-#   smb stop      stop both
-#   smb web       (re)start only the web page (shows the install log)
+#   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
+#   smb stop      [all|smb|web|admin]   stop all services, or only one
+#   smb restart   [all|smb|web|admin]   restart all services, or only one
+#   smb smb       [start|stop|restart|status]   control ONLY the SMB server (smbd/nmbd)
+#   smb web       [start|stop|restart|status]   control ONLY the web page (keeps Admin & SMB running)
+#   smb admin     [start|stop|restart|status|sync]   control ONLY the user admin page (:8081)
+#   smb wakelock  [on|off|status]       hold or release Termux/kernel wake lock
+#   smb doctor                          one-shot health check (ports, PIDs, storage, wake lock, agent)
 #   smb webupdate get the newest FileBrowser Quantum (keeps the old one if the update fails)
 #   smb movies    setup | check | convert | status | stop  -- make movies browsers can't play playable (or use the Movies tab)
 #   smb status    what's running, ports, shares, addresses
@@ -120,19 +126,111 @@ FB_PIN_SHA_ARM64="26033be8f05ac10f0557647fea4f6a782e3526d5136b63c74c74a5d20e24e1
 FB_PIN_SHA_ARMV7="cd02b1b56be1172082421e5403582ee4e501daaf1af4afd3744170d0bf0ed9a7"
 FB_PIN_SHA_AMD64="4017a0c1407bbbd781d4abf4941697a802c448b2d3b818c66a978e39f96c9619"
 
-[ -n "$PREFIX" ] || { echo "Run this inside Termux."; exit 1; }
+if [ -z "$PREFIX" ]; then
+    # Prefer the location of the script itself so Legacy Termux is never hijacked by an existing Standalone install.
+    _self_path=$(readlink -f "$0" 2>/dev/null || echo "$0")
+    case "$_self_path" in
+        /data/data/com.termux/*)
+            PREFIX="/data/data/com.termux/files/usr" ;;
+        /data/local/rootsmb/*)
+            PREFIX="/data/local/rootsmb/usr" ;;
+        *)
+            if [ -f /etc/alpine-release ]; then
+                PREFIX="/data/local/rootsmb/usr"
+            elif [ -d /data/data/com.termux/files/usr/bin ] && [ -x /data/data/com.termux/files/usr/bin/bash ]; then
+                PREFIX="/data/data/com.termux/files/usr"
+            elif [ -x /data/local/rootsmb/usr/bin/smb-chroot ]; then
+                PREFIX="/data/local/rootsmb/usr"
+            elif [ -d /data/data/com.termux/files/usr ]; then
+                PREFIX="/data/data/com.termux/files/usr"
+            fi ;;
+    esac
+    unset _self_path
+fi
+[ -n "$PREFIX" ] || { echo "PREFIX is not set (run via RootSMB Standalone or Termux)."; exit 1; }
+
+is_alpine() {
+    [ -f /etc/alpine-release ] || [ -f "${PREFIX%/usr}/rootfs/etc/alpine-release" ]
+}
+
+# In Standalone mode on the Android host, re-exec transparently inside the Alpine chroot.
+if [ ! -f /etc/alpine-release ] && [ -x "$PREFIX/bin/smb-chroot" ]; then
+    export PREFIX
+    _run_script="$0"
+    case "$_run_script" in
+        "$PREFIX"/*|"/storage/"*) ;;
+        *)
+            mkdir -p "$PREFIX/tmp" 2>/dev/null || true
+            _staged="$PREFIX/tmp/smb_run_$$.sh"
+            if cp -f "$0" "$_staged" 2>/dev/null && chmod 755 "$_staged" 2>/dev/null; then
+                _run_script="$_staged"
+            fi
+            unset _staged ;;
+    esac
+    exec "$PREFIX/bin/smb-chroot" /bin/bash "$_run_script" "$@"
+fi
+
+# Resolve a binary safely for both Standalone Alpine (avoiding #!/system/bin/sh host shims) and Termux.
+is_host_shim() {
+    [ -f "$1" ] && head -n 1 "$1" 2>/dev/null | grep -q '^#!/system/bin/sh'
+}
+
+tool_bin() {
+    local name=$1 p found
+    if is_alpine; then
+        for p in "/usr/sbin/$name" "/usr/bin/$name" "/sbin/$name" "/bin/$name" "/usr/local/sbin/$name" "/usr/local/bin/$name"; do
+            if [ -x "$p" ] && ! is_host_shim "$p"; then
+                echo "$p"
+                return 0
+            fi
+        done
+        found=$(command -v "$name" 2>/dev/null || true)
+        if [ -n "$found" ] && [ -x "$found" ] && ! is_host_shim "$found"; then
+            echo "$found"
+            return 0
+        fi
+        if [ -x "$PREFIX/bin/$name" ] && ! is_host_shim "$PREFIX/bin/$name"; then
+            echo "$PREFIX/bin/$name"
+            return 0
+        fi
+        echo "/usr/bin/$name"
+        return 1
+    else
+        if [ -x "$PREFIX/bin/$name" ]; then
+            echo "$PREFIX/bin/$name"
+            return 0
+        fi
+        found=$(command -v "$name" 2>/dev/null || true)
+        if [ -n "$found" ] && [ -x "$found" ]; then
+            echo "$found"
+            return 0
+        fi
+        echo "$PREFIX/bin/$name"
+        return 1
+    fi
+}
+
+if is_alpine; then
+    [ -n "$HOME" ] || HOME="${PREFIX%/usr}/home"
+    mkdir -p "$HOME" "$PREFIX/tmp" 2>/dev/null || true
+    NOHUP=$(tool_bin nohup 2>/dev/null || true)
+    [ -x "$NOHUP" ] && ! is_host_shim "$NOHUP" || NOHUP=""
+    LDP=""
+else
+    NOHUP="$PREFIX/bin/nohup"
+    LDP="LD_LIBRARY_PATH=$PREFIX/lib"   # Termux programs need this under su
+fi
+
 CONF="$PREFIX/etc/samba/smb.conf"
 USERMAP="$PREFIX/etc/samba/smbusers"
 LOGDIR="$PREFIX/var/log/samba"
 LOGFILE="$LOGDIR/samba.log"
-LDP="LD_LIBRARY_PATH=$PREFIX/lib"   # Termux programs need this under su
 
 WEB_DIR="$PREFIX/var/lib/a30s-web"
 WEB_LOG="$WEB_DIR/web.log"
 INSTALL_LOG="$WEB_DIR/install.log"
 FB_DB="$WEB_DIR/filebrowser.db"
 WEB_ENV="HOME=$WEB_DIR TMPDIR=$PREFIX/tmp"
-NOHUP="$PREFIX/bin/nohup"
 
 ADMIN_DIR="$PREFIX/var/lib/a30s-admin"   # extra users live here (survives restarts)
 ADMIN_PY="$ADMIN_DIR/smbadmin.py"
@@ -142,7 +240,8 @@ ADMIN_MAIN_A="$ADMIN_DIR/main-$SHARE_NAME.conf"    # protection rule inside the 
 ADMIN_MAIN_S="$ADMIN_DIR/main-$SDCARD_SHARE.conf"  # same, inside the SD card share
 ADMIN_ENV="HOME=$ADMIN_DIR TMPDIR=$PREFIX/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1"
 BOOT_TERMUX="$HOME/.termux/boot/a30s-smb"     # used by the Termux:Boot app
-BOOT_MAGISK="/data/adb/service.d/a30s-smb.sh" # used by Magisk (no extra app needed)
+BOOT_MAGISK="/data/adb/service.d/a30s-smb.sh" # legacy Magisk hook
+BOOT_ROOTSMB="/data/adb/service.d/rootsmb-autostart.sh" # RootSMB Magisk/KernelSU hook
 BOOT_LOG="$HOME/a30s-boot.log"
 
 # The main username and password can be changed on the admin page (the password also with: smb passwd).
@@ -160,11 +259,17 @@ fi
 
 # ---------- helpers ----------
 
-# Normally runs through su. When the script itself already runs as root
-# (the Magisk boot script does this) it runs the command directly.
+# quote a value so it can sit safely inside a command that root will run
+shq() { local s=$1 q="'"; printf "'%s'" "${s//$q/$q\\$q$q}"; }
+
+# Normally runs through su. When already root (Standalone chroot or Magisk boot script) runs directly.
 as_root() {
     if [ "$(id -u)" = 0 ]; then
-        env -u LD_LIBRARY_PATH -u LD_PRELOAD PATH=/system/bin:/system/xbin:/vendor/bin /system/bin/sh -c "$1"
+        if is_alpine; then
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PREFIX/bin:/system/bin:/system/xbin:/vendor/bin" /bin/sh -c "$1"
+        else
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD PATH="/system/bin:/system/xbin:/vendor/bin" /system/bin/sh -c "$1"
+        fi
     else
         su -c "$1"
     fi
@@ -179,10 +284,43 @@ own() {
 }
 mk() { mkdir -p "$@"; own "$@"; }
 
+# Per-service watchdog hold & intentional-stop markers (prevents the admin watchdog
+# from fighting manual stops or double-restarting services during an update).
+svc_hold() {
+    mk "$ADMIN_DIR" 2>/dev/null
+    local now; now=$(date +%s 2>/dev/null || echo 1)
+    as_root "printf '%s\n' '$now' > '$ADMIN_DIR/hold.$1'" >/dev/null 2>&1
+}
+svc_unhold() {
+    as_root "rm -f '$ADMIN_DIR/hold.$1'" >/dev/null 2>&1
+}
+svc_mark_stopped() {
+    mk "$ADMIN_DIR" 2>/dev/null
+    as_root "touch '$ADMIN_DIR/stopped.$1' && rm -f '$ADMIN_DIR/hold.$1'" >/dev/null 2>&1
+}
+svc_clear_stopped() {
+    local s
+    if [ "$1" = all ]; then
+        as_root "rm -f '$ADMIN_DIR/stopped.smb' '$ADMIN_DIR/stopped.web' '$ADMIN_DIR/stopped.admin'" >/dev/null 2>&1
+    else
+        for s in "$@"; do
+            as_root "rm -f '$ADMIN_DIR/stopped.$s'" >/dev/null 2>&1
+        done
+    fi
+}
+svc_is_stopped() { as_root "test -f '$ADMIN_DIR/stopped.$1'" >/dev/null 2>&1; }
+
 # print AND keep in the install log
 log() { echo "$*"; { echo "$*" >> "$INSTALL_LOG"; } 2>/dev/null; }
 
-port_listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+port_listening() {
+    local hex
+    hex=$(printf '%04X' "$1" 2>/dev/null)
+    if [ -r /proc/net/tcp ] && grep -qiE ":${hex} [0-9A-F]+:[0-9A-F]+ 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+        return 0
+    fi
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
 
 active_port() {
     local p
@@ -193,13 +331,17 @@ active_port() {
 }
 
 get_ip() {
-    local addr dq='\([0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}\)'
-    addr=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)
-    [ -z "$addr" ] && addr=$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)
+    local addr iface dq='\([0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}\)'
+    for iface in wlan0 wlan1 wlan2 swlan0 softap0 ap0 rndis0 usb0 eth0; do
+        addr=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | grep -v '^127\.' | head -n1)
+        [ -n "$addr" ] && { echo "$addr"; return 0; }
+    done
+    addr=$(ip -4 addr show scope global 2>/dev/null | awk '!/ (rmnet|ccmni|pdp|dummy|tun|lo)/ && /inet /{print $2}' | cut -d/ -f1 | grep -v '^127\.' | head -n1)
+    [ -z "$addr" ] && addr=$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | grep -v '^127\.' | head -n1)
     [ -z "$addr" ] && addr=$(ifconfig wlan0 2>/dev/null | sed -n "s/.*inet[ addr:]*$dq.*/\1/p" | grep -v '^127\.' | head -n1)
     [ -z "$addr" ] && addr=$(ifconfig 2>/dev/null | sed -n "s/.*inet[ addr:]*$dq.*/\1/p" | grep -v '^127\.' | head -n1)
     if [ -z "$addr" ] && command -v su >/dev/null 2>&1; then     # some Android versions hide addresses from apps; root can read them
-        addr=$(as_root "ip -4 addr show wlan0 2>/dev/null; ip -4 addr show scope global 2>/dev/null" 2>/dev/null \
+        addr=$(as_root "for i in wlan0 wlan1 wlan2 swlan0 softap0 ap0 rndis0 usb0 eth0; do ip -4 addr show \$i 2>/dev/null; done; ip -4 addr show scope global 2>/dev/null" 2>/dev/null \
             | awk '/inet /{print $2}' | cut -d/ -f1 | grep -v '^127\.' | head -n1)
     fi
     echo "$addr"
@@ -209,14 +351,22 @@ get_ip() {
 NEW_STUFF=""        # what this run had to install (listed at the end of smb start)
 ROOT_OK=""
 
-# CPU type of the programs Termux runs, in uname's words (a 64-bit phone can run a 32-bit Termux)
+# CPU type of the runtime environment, normalized to uname names.
 cpu_arch() {
-    case "$(dpkg --print-architecture 2>/dev/null)" in
-        aarch64) echo aarch64 ;;
-        arm)     echo armv7l ;;
-        x86_64)  echo x86_64 ;;
-        i686)    echo i686 ;;
-        *)       uname -m ;;
+    if command -v dpkg >/dev/null 2>&1; then
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            aarch64) echo aarch64; return 0 ;;
+            arm)     echo armv7l; return 0 ;;
+            x86_64)  echo x86_64; return 0 ;;
+            i686)    echo i686; return 0 ;;
+        esac
+    fi
+    case "$(uname -m)" in
+        aarch64|arm64)   echo aarch64 ;;
+        armv7*|armv8l|arm) echo armv7l ;;
+        x86_64|amd64)    echo x86_64 ;;
+        i*86)            echo i686 ;;
+        *)               uname -m ;;
     esac
 }
 
@@ -225,18 +375,17 @@ phone_info() {
     command -v getprop >/dev/null 2>&1 || return 0
     brand=$(getprop ro.product.manufacturer 2>/dev/null); model=$(getprop ro.product.model 2>/dev/null)
     rel=$(getprop ro.build.version.release 2>/dev/null); sdk=$(getprop ro.build.version.sdk 2>/dev/null)
-    echo "-> Phone: ${brand:-?} ${model:-?}, Android ${rel:-?} (API ${sdk:-?}), $(cpu_arch)"
+    echo "-> Phone: ${brand:-?} ${model:-?}, Android ${rel:-?} (API ${sdk:-?}), $(cpu_arch) [$(is_alpine && echo Standalone-Alpine || echo Termux)]"
 }
 
-# Is root available to Termux? If not, say exactly what to do instead of failing in confusing ways later.
+# Check root availability (already uid 0 in Standalone chroot or boot hooks).
 check_root() {
     local out
     [ -n "$ROOT_OK" ] && return 0
-    if [ "$(id -u)" = 0 ]; then ROOT_OK=1; return 0; fi        # already root (the boot script)
+    if [ "$(id -u)" = 0 ]; then ROOT_OK=1; return 0; fi
     if ! command -v su >/dev/null 2>&1; then
-        echo "ERROR: this phone has no 'su' command, so Termux can't get root."
-        echo "   The script needs root to share the phone's storage. Root the phone (Magisk, KernelSU or APatch),"
-        echo "   open Termux again, then run this script again."
+        echo "ERROR: this phone has no 'su' command."
+        echo "   Root the phone (Magisk, KernelSU or APatch) and grant RootSMB root access."
         return 1
     fi
     echo "-> Checking root access (if a root permission pop-up appears, tap GRANT / ALLOW)..."
@@ -248,11 +397,8 @@ check_root() {
     case "$out" in
         *uid=0*) ROOT_OK=1; echo "-> Root access: OK"; return 0 ;;
     esac
-    echo "ERROR: Termux was not given root access."
-    echo "   Magisk:            open the Magisk app > Superuser > switch Termux ON."
-    echo "   KernelSU / APatch: open its app > Superuser > allow Termux."
-    echo "   If a pop-up appeared and you missed it, just run the script again."
-    echo "   To test by hand run:  su -c id   (it should print uid=0)"
+    echo "ERROR: Root access was not granted."
+    echo "   Magisk / KernelSU / APatch: open your root manager > Superuser > enable RootSMB."
     [ -n "$out" ] && echo "   su said: $(echo "$out" | head -n1)"
     return 1
 }
@@ -273,13 +419,80 @@ fix_share_path() {
     return 1
 }
 
-# Best effort: ask Android not to put Termux (and what runs from it) to sleep. Needs root; harmless if it can't.
-android_tune() {
+termux_pkg_name() {
+    if is_alpine; then
+        echo "com.aistudio.rootsmb.kqvxtr"
+        return 0
+    fi
     local pk
     pk=$(basename "$(dirname "$(dirname "$PREFIX")")")
     case "$pk" in ""|*[!A-Za-z0-9._]*) pk=com.termux ;; esac
+    echo "$pk"
+}
+
+# Best effort: ask Android not to put RootSMB / Termux to sleep.
+android_tune() {
+    local pk
+    pk=$(termux_pkg_name)
     as_root "dumpsys deviceidle whitelist +$pk; cmd appops set $pk RUN_IN_BACKGROUND allow; cmd appops set $pk RUN_ANY_IN_BACKGROUND allow" >/dev/null 2>&1
-    echo "-> Asked Android to leave Termux running in the background (battery optimization off, best effort)."
+    echo "-> Asked Android to keep $pk unrestricted in the background (best effort)."
+}
+
+wakelock_held_raw() {
+    local tuid
+    tuid=$(stat -c '%u' "$PREFIX" 2>/dev/null)
+    as_root "
+      grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null && exit 0
+      /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE \"a30s_smb|RootSMB|termux|uid=${tuid:-99999}[ )]\"
+    " >/dev/null 2>&1
+}
+
+cmd_wakelock() {
+    local sub="${1:-status}" pk kheld theld
+    pk=$(termux_pkg_name)
+    case "$sub" in
+        on|hold|enable)
+            check_root || return 1
+            as_root "
+              [ -w /sys/power/wake_lock ] && printf '%s' 'a30s_smb' > /sys/power/wake_lock 2>/dev/null || true
+            "
+            if ! is_alpine; then
+                as_root "/system/bin/am startservice --user 0 -n '$pk/com.termux.app.TermuxService' -a com.termux.service_wake_lock >/dev/null 2>&1 || true"
+                command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true
+            fi
+            sleep 1
+            kheld=$(as_root "grep -qw 'a30s_smb' /sys/power/wake_lock 2>/dev/null && echo 1 || echo 0" 2>/dev/null)
+            theld=$(as_root "/system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -qiE 'termux|a30s_smb|RootSMB' && echo 1 || echo 0" 2>/dev/null)
+            echo "== Wake Lock: ON =="
+            echo "   Kernel partial wake lock (/sys/power/wake_lock): $([ "$kheld" = 1 ] && echo 'HELD (a30s_smb)' || echo 'unavailable')"
+            echo "   Android PowerManager lock: $([ "$theld" = 1 ] && echo 'ACTIVE' || echo 'managed by RootSMB keep-alive service')"
+            ;;
+        off|release|unlock|disable)
+            check_root || return 1
+            as_root "
+              [ -w /sys/power/wake_unlock ] && printf '%s' 'a30s_smb' > /sys/power/wake_unlock 2>/dev/null || true
+            "
+            if ! is_alpine; then
+                as_root "/system/bin/am startservice --user 0 -n '$pk/com.termux.app.TermuxService' -a com.termux.service_wake_unlock >/dev/null 2>&1 || true"
+                command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1 || true
+            fi
+            echo "== Wake Lock: OFF =="
+            echo "   Released a30s_smb kernel wake lock."
+            ;;
+        status)
+            echo "== Wake Lock =="
+            if wakelock_held_raw; then
+                echo "   HELD (phone CPU stays awake while screen is off)"
+            else
+                echo "   RELEASED (Android Doze may throttle transfers when screen is off)"
+            fi
+            as_root "grep -oE 'a30s_smb' /sys/power/wake_lock 2>/dev/null | sed 's/^/   kernel: /'; /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' | grep -iE 'a30s_smb|RootSMB|termux' | head -5 | sed 's/^/   power: /'" 2>/dev/null || true
+            ;;
+        *)
+            echo "Use: smb wakelock [on|off|status]"
+            return 1
+            ;;
+    esac
 }
 
 check_login_text() {
@@ -325,16 +538,82 @@ finish_up() {
         echo "Everything this phone needs was already installed -- nothing new to install."
     fi
     auto_install_cmd
-    if [ ! -f "$BOOT_TERMUX" ] && ! as_root "test -f $BOOT_MAGISK" >/dev/null 2>&1; then
+    if is_alpine; then
+        if ! as_root "test -f $BOOT_ROOTSMB" >/dev/null 2>&1; then
+            echo "Tip: Boot Auto-Start is also managed in the RootSMB app (or run: smb autostart on)."
+        fi
+    elif [ ! -f "$BOOT_TERMUX" ] && ! as_root "test -f $BOOT_MAGISK" >/dev/null 2>&1 && ! as_root "test -f $BOOT_ROOTSMB" >/dev/null 2>&1; then
         echo "Tip: to bring everything back by itself after a reboot, run:  smb autostart on"
     fi
 }
 
-# Removable SD card / USB drive under /storage, if any (root sees the real mount list).
+# Removable SD card / USB drive under /storage or /mnt/media_rw (works across Android 8-16 & Alpine chroot).
 find_sdcard() {
-    local sd
-    sd=$(as_root "grep -oE ' /storage/[A-Za-z0-9-]+ ' /proc/mounts 2>/dev/null" \
-        | tr -d ' ' | grep -vx '/storage/emulated' | sort -u | head -n1)
+    local sd="" cand=""
+    sd=$(as_root "
+        pick_ok() {
+            for p in \$1; do
+                base=\${p##*/}
+                case \"\$base\" in ''|emulated|self|enc_emulated|obb|.*) continue ;; esac
+                if [ -d \"\$p\" ]; then
+                    echo \"\$p\"
+                    return 0
+                fi
+            done
+            return 1
+        }
+        # 1) Prefer /storage/<id> from /proc/mounts and /proc/self/mountinfo
+        cands=\$( { awk '\$2 ~ /^\\/storage\\/[^\\/]+$/ {print \$2}' /proc/mounts /proc/self/mountinfo 2>/dev/null; \
+                   awk '\$5 ~ /^\\/storage\\/[^\\/]+$/ {print \$5}' /proc/self/mountinfo 2>/dev/null; } | sort -u )
+        if [ -n \"\$cands\" ] && pick_ok \"\$cands\"; then exit 0; fi
+        # 2) Direct /storage/<id> directory fallback (non-empty or mounted)
+        for d in /storage/*; do
+            [ -d \"\$d\" ] || continue
+            base=\${d##*/}
+            case \"\$base\" in emulated|self|enc_emulated|obb|.*) continue ;; esac
+            if [ -n \"\$(ls -A \"\$d\" 2>/dev/null | head -n 1)\" ]; then
+                echo \"\$d\"
+                exit 0
+            fi
+        done
+        # 3) Check /mnt/media_rw/<id> (real underlying mount on Android 11+ / isolated namespaces)
+        cands=\$( { awk '\$2 ~ /^\\/mnt\\/media_rw\\/[^\\/]+$/ {print \$2}' /proc/mounts /proc/self/mountinfo 2>/dev/null; \
+                   awk '\$5 ~ /^\\/mnt\\/media_rw\\/[^\\/]+$/ {print \$5}' /proc/self/mountinfo 2>/dev/null; } | sort -u )
+        if [ -n \"\$cands\" ] && pick_ok \"\$cands\"; then exit 0; fi
+        for d in /mnt/media_rw/*; do
+            [ -d \"\$d\" ] || continue
+            base=\${d##*/}
+            case \"\$base\" in emulated|self|enc_emulated|obb|.*) continue ;; esac
+            if [ -d \"/storage/\$base\" ]; then
+                echo \"/storage/\$base\"
+                exit 0
+            fi
+            echo \"\$d\"
+            exit 0
+        done
+        # 4) Fallback to /mnt/runtime/(full|write|default)/<id>
+        for root in /mnt/runtime/full /mnt/runtime/write /mnt/runtime/default; do
+            for d in \"\$root\"/*; do
+                [ -d \"\$d\" ] || continue
+                base=\${d##*/}
+                case \"\$base\" in emulated|self|enc_emulated|obb|.*) continue ;; esac
+                if [ -d \"/storage/\$base\" ]; then
+                    echo \"/storage/\$base\"
+                    exit 0
+                fi
+                echo \"\$d\"
+                exit 0
+            done
+        done
+        # 5) Last resort: any non-reserved directory in /storage/*
+        for d in /storage/*; do
+            [ -d \"\$d\" ] || continue
+            base=\${d##*/}
+            case \"\$base\" in emulated|self|enc_emulated|obb|.*) continue ;; esac
+            echo \"\$d\"
+            exit 0
+        done
+    " 2>/dev/null | head -n1 | tr -d '\r')
     [ -n "$sd" ] && { echo "$sd"; return 0; }
     return 1
 }
@@ -445,7 +724,9 @@ EOF
 include = $ADMIN_INC
 EOF
 
-    if command -v testparm >/dev/null 2>&1 && ! testparm -s "$CONF" >/dev/null 2>&1; then
+    local tp_bin
+    tp_bin=$(tool_bin testparm 2>/dev/null || true)
+    if [ -n "$tp_bin" ] && [ -x "$tp_bin" ] && ! "$tp_bin" -s "$CONF" >/dev/null 2>&1; then
         echo "ERROR: smb.conf check reported a problem -- run: smb conf"
     fi
 }
@@ -479,21 +760,22 @@ stop_daemons() {
 
 stop_web() {
     local i
-    kill_procs filebrowser miniserve
+    kill_procs filebrowser miniserve fbquantum
     as_root "pkill -x fbquantum" >/dev/null 2>&1
     for i in 1 2 3 4 5; do
         port_listening "$WEB_PORT" || break
         sleep 1
     done
-    kill_procs -9 filebrowser miniserve
+    kill_procs -9 filebrowser miniserve fbquantum
     as_root "pkill -9 -x fbquantum" >/dev/null 2>&1
     sleep 1
     ! port_listening "$WEB_PORT"
 }
 
 set_login() {
-    local out
-    out=$(as_root "printf '%s\n%s\n' '$SMB_PASS' '$SMB_PASS' | $LDP $PREFIX/bin/smbpasswd -s -a -c $CONF root" 2>&1)
+    local out sp_bin
+    sp_bin=$(tool_bin smbpasswd)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$SMB_PASS") | $LDP $(shq "$sp_bin") -s -a -c $(shq "$CONF") root" 2>&1)
     if [ $? -ne 0 ]; then
         echo "ERROR: couldn't set the login password. smbpasswd said:"
         echo "$out" | sed 's/^/     /'
@@ -502,7 +784,11 @@ set_login() {
     echo "-> SMB login set for $SMB_USER."
 }
 
-start_smbd() { as_root "$LDP $PREFIX/bin/smbd -D --configfile=$CONF $1"; }
+start_smbd() {
+    local smbd_bin
+    smbd_bin=$(tool_bin smbd)
+    as_root "$LDP $(shq "$smbd_bin") -D --configfile=$(shq "$CONF") $1"
+}
 
 # ---------- finding a working source ----------
 
@@ -531,6 +817,54 @@ apt_update_any() {
 apt_lists_ready() { ls "$PREFIX/var/lib/apt/lists" 2>/dev/null | grep -q 'Packages'; }
 
 pkg_install() {
+    if is_alpine; then
+        local mapped="" p pkg_list="" m
+        for p in "$@"; do
+            case "$p" in
+                samba)     mapped="bash samba samba-server samba-common-tools samba-client python3 curl ca-certificates tzdata procps-ng util-linux-misc" ;;
+                python)    mapped="python3" ;;
+                miniserve) mapped="miniserve" ;;
+                ffmpeg)    mapped="ffmpeg" ;;
+                *)         mapped="$p" ;;
+            esac
+            pkg_list="$pkg_list $mapped"
+        done
+        if apk update >/dev/null 2>&1 && apk add --no-cache $pkg_list; then
+            :
+        else
+            for m in http://dl-cdn.alpinelinux.org/alpine/v3.25 http://mirror.leaseweb.com/alpine/v3.25 http://mirrors.edge.kernel.org/alpine/v3.25; do
+                printf '%s/main\n%s/community\n' "$m" "$m" > /etc/apk/repositories
+                if apk update >/dev/null 2>&1 && apk add --no-cache $pkg_list; then
+                    break
+                fi
+            done
+        fi
+        # Ensure host $PREFIX/bin shims exist for newly installed tools like miniserve or ffmpeg.
+        local t
+        for t in smbd nmbd smbpasswd smbclient smbstatus pdbedit testparm python3 curl miniserve ffmpeg ffprobe; do
+            if [ ! -e "$PREFIX/bin/$t" ]; then
+                local real_t=""
+                for cand in "/usr/sbin/$t" "/usr/bin/$t" "/sbin/$t" "/bin/$t"; do
+                    if [ -x "$cand" ] && ! is_host_shim "$cand"; then
+                        real_t="$cand"
+                        break
+                    fi
+                done
+                if [ -n "$real_t" ]; then
+                    cat > "$PREFIX/bin/$t" <<SHIM
+#!/system/bin/sh
+if [ -f /etc/alpine-release ]; then
+  exec $real_t "\$@"
+fi
+exec "$PREFIX/bin/smb-chroot" $real_t "\$@"
+SHIM
+                    chmod 755 "$PREFIX/bin/$t"
+                fi
+            fi
+        done
+        NEW_STUFF="$NEW_STUFF $*"
+        return 0
+    fi
     local conf="-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef"
     if ! apt_lists_ready; then
         log "-> Downloading Termux's package list (first run on this phone)..."
@@ -545,13 +879,18 @@ pkg_install() {
 
 curl_works() { curl --version >/dev/null 2>&1; }
 
-# Termux's curl breaks when its packages are half-updated ("CANNOT LINK
-# EXECUTABLE curl ... SSL_set_quic_tls_early_data_enabled"). Fix it by
-# updating every Termux package, which is what Termux itself recommends.
+# Termux's curl breaks when its packages are half-updated. In Standalone Alpine install curl via apk if missing.
 ensure_curl() {
     curl_works && return 0
     [ -n "$CURL_REPAIR_TRIED" ] && return 1      # already tried this run
     CURL_REPAIR_TRIED=1
+    if is_alpine; then
+        log "-> Installing curl in Standalone Alpine..."
+        pkg_install curl ca-certificates >/dev/null 2>&1 || true
+        curl_works && return 0
+        log "ERROR: curl could not be installed in Alpine."
+        return 1
+    fi
     log "-> curl is broken on this phone (Termux packages are half-updated)."
     log "   Repairing: updating all Termux packages -- this can take a few minutes..."
     if apt_update_any; then
@@ -779,15 +1118,17 @@ start_filebrowser() {
 }
 
 start_miniserve() {
-    local root
-    if [ ! -x "$PREFIX/bin/miniserve" ]; then
-        log "-> Installing miniserve (from Termux's own package list)..."
+    local root mbin
+    mbin=$(tool_bin miniserve 2>/dev/null || true)
+    if [ ! -x "$mbin" ] || is_host_shim "$mbin"; then
+        log "-> Installing miniserve..."
         pkg_install miniserve || return 1
-        [ -x "$PREFIX/bin/miniserve" ] || { log "ERROR: miniserve didn't install."; return 1; }
+        mbin=$(tool_bin miniserve 2>/dev/null || true)
+        [ -x "$mbin" ] || { log "ERROR: miniserve didn't install."; return 1; }
     fi
     root=$(web_root)
     log "-> Starting miniserve..."
-    as_root "$LDP $WEB_ENV $NOHUP $PREFIX/bin/miniserve --interfaces 0.0.0.0 --port $WEB_PORT --auth '$SMB_USER:$SMB_PASS' --title '$WEB_TITLE' --upload-files --dirs-first -- '$root' > $WEB_LOG 2>&1 < /dev/null &"
+    as_root "$LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth '$SMB_USER:$SMB_PASS' --title '$WEB_TITLE' --upload-files --dirs-first -- '$root' > $WEB_LOG 2>&1 < /dev/null &"
     wait_web
 }
 
@@ -847,13 +1188,14 @@ install_quantum() {
 }
 
 start_quantum() {
-    local out rc
+    local out rc pybin
     ensure_python || return 1
     install_quantum || return 1
     mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp"
     write_admin_app
+    pybin=$(tool_bin python3)
     log "-> Starting FileBrowser Quantum (the first start can take up to a minute on this phone)..."
-    out=$(as_root "printf '%s\n' '$SMB_PASS' | $LDP $ADMIN_ENV $PREFIX/bin/python3 $ADMIN_PY qb-start --user '$SMB_USER' --port $WEB_PORT --root '$WEB_ROOT' --share-path '$SHARE_PATH' --prefix '$PREFIX' --web-dir '$WEB_DIR' --log '$WEB_LOG' --title '$WEB_TITLE' --bin '$QB_BIN'" 2>&1)
+    out=$(as_root "printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") qb-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$WEB_ROOT") --share-path $(shq "$SHARE_PATH") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG") --title $(shq "$WEB_TITLE") --bin $(shq "$QB_BIN")" 2>&1)
     rc=$?
     [ -n "$out" ] && echo "$out" | sed 's/^/   /'
     if [ $rc -ne 0 ]; then
@@ -966,7 +1308,7 @@ the key for its own password. Every extra share forces file access as root (exac
 the main login). The main shares and every extra share are reached through per-login folders
 (links/), so a login that has no folder there can't open the share at all.
 """
-import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time
+import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, sys, threading, time, zlib
 import urllib.error, urllib.parse, urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -998,12 +1340,61 @@ JOBS_DIR = os.path.join(DIR, "jobs")              # one output file per command 
 UNLOCK = {}                                       # who -> time until which the Terminal is unlocked
 UNLOCK_SECS = 600
 SESS_LOCK = threading.Lock()
+SCREEN_LOCK = threading.Lock()
+STREAM_RUN_LOCK = threading.Lock()
+INPUT_LOCK = threading.Lock()
+INPUT_AGENT = {
+    "proc": None,
+    "ready": False,
+    "dead_until": 0.0,
+    "last_used": 0.0,
+}
+SCREEN_CFG_FILE = os.path.join(DIR, "screen_config.json")
+SCREEN_CFG_DEFAULTS = {
+    "source": "screen",
+    "size": "720",
+    "fps": 60,
+    "bitrate": 4000000,
+    "codec": "auto",
+    "screen_off": False,
+    "show_touches": False,
+    "stay_awake": False,
+}
+SCREEN_STATE = {
+    "gen": 0, "cg": 0, "w": 720, "h": 1560, "rot": 0, "geo_at": 0.0,
+    "awake": True, "awake_at": 0.0, "wake_w": None, "procs": [], "last_audit": 0.0,
+    "apk": "", "apk_at": 0.0, "apk_fail_at": 0.0, "apk_mtime": 0.0,
+    "agent_unsupported": False, "agent_unsupported_until": 0.0,
+    "engine": "", "bridge": "", "enc": "", "note": "", "dev": None,
+    "pref_bridge": "", "force_bin": "", "last_err": "",
+    "tx_fps": 0.0, "tx_kbps": 0.0, "tx_drops": 0,
+    "diag_cache": None, "diag_at": 0.0,
+}
+SCREEN_PRESETS = {
+    "fast": {"scale": 480, "fps": 30, "qv": 10, "jpgq": 58, "bps": "2000000"},
+    "balanced": {"scale": 720, "fps": 30, "qv": 7, "jpgq": 72, "bps": "4000000"},
+    "sharp": {"scale": 1080, "fps": 60, "qv": 4, "jpgq": 82, "bps": "8000000"},
+    "smooth": {"scale": 720, "fps": 60, "qv": 6, "jpgq": 74, "bps": "8000000"},
+    "crisp": {"scale": 1080, "fps": 60, "qv": 4, "jpgq": 84, "bps": "12000000"},
+    "turbo": {"scale": 480, "fps": 60, "qv": 9, "jpgq": 60, "bps": "4000000"},
+    "saver": {"scale": 720, "fps": 30, "qv": 8, "jpgq": 68, "bps": "2000000"},
+}
+SCREEN_KEYS = {
+    "back": "4", "home": "3", "recents": "187",
+    "power": "26", "volup": "24", "voldown": "25", "mute": "164",
+    "enter": "66", "del": "67", "tab": "61", "space": "62", "menu": "82",
+    "notif": "83", "escape": "111", "search": "84", "forward": "125",
+    "up": "19", "down": "20", "left": "21", "right": "22", "dpad_center": "23",
+    "home_key": "122", "end_key": "123", "pgup": "92", "pgdn": "93",
+    "media_play": "85", "media_next": "87", "media_prev": "88",
+}
 STORAGE = os.environ.get("A30S_STORAGE", "/storage")
 LOCK = threading.RLock()
 CTX = threading.local()
 FAILS = {}          # client ip -> [wrong-password count, first time, last time]
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
-SD_RE = re.compile(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$")
+SD_RE = re.compile(r"^(?!emulated$|self$|enc_emulated$|obb$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SD_SKIP = {"emulated", "self", "enc_emulated", "obb"}
 POOL = ["shell", "radio", "bluetooth", "wifi", "nfc", "gps", "mtp", "drm", "dhcp",
         "mdnsr", "usb", "keystore", "log", "input", "audio", "camera", "compass", "vpn"] \
     + ["u0_a%d" % n for n in range(900, 960)]
@@ -1095,13 +1486,30 @@ def pw_hash(pw, salt):
     return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 20000).hex()
 
 
-def tool(name):
-    return os.path.join(cfg()["prefix"], "bin", name)
-
-
-def run(cmd, inp=None, env=None):
+def _is_host_shim(path):
     try:
-        r = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=30, env=env)
+        with open(path, "rb") as f:
+            return f.readline().startswith(b"#!/system/bin/sh")
+    except OSError:
+        return False
+
+
+def tool(name):
+    if os.path.exists("/etc/alpine-release"):
+        for d in ("/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin"):
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK) and not _is_host_shim(cand):
+                return cand
+        found = shutil.which(name)
+        if found and not _is_host_shim(found):
+            return found
+    p = os.path.join(cfg()["prefix"], "bin", name)
+    return p
+
+
+def run(cmd, inp=None, env=None, timeout=30):
+    try:
+        r = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode == 0, (r.stdout + r.stderr).strip()
     except FileNotFoundError:
         return False, os.path.basename(cmd[0]) + " not found"
@@ -1154,7 +1562,8 @@ def variants(n):
 
 def get_mode():
     try:
-        m = open(MODE_FILE).read().strip()
+        with open(MODE_FILE) as f:
+            m = f.read().strip()
     except OSError:
         m = ""
     return m if m in MODES else "path"
@@ -1168,19 +1577,41 @@ def set_mode(m):
 
 def lockdown_reason():
     try:
-        return open(LOCK_FILE).read().strip() or "safety check failed"
+        with open(LOCK_FILE) as f:
+            return f.read().strip() or "safety check failed"
     except OSError:
         return ""
 
 
+def sd_paths():
+    """Find removable SD card / USB mount paths across /storage and /mnt/media_rw."""
+    found = {}
+    for root in (STORAGE, "/mnt/media_rw"):
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for n in names:
+            if n in SD_SKIP or n.startswith(".") or not SD_RE.fullmatch(n):
+                continue
+            full = os.path.join(root, n)
+            if not os.path.isdir(full):
+                continue
+            # Prefer /storage/<id> over /mnt/media_rw/<id> when both exist.
+            if n not in found:
+                found[n] = full
+            elif root == STORAGE:
+                try:
+                    if os.listdir(full):
+                        found[n] = full
+                except OSError:
+                    pass
+    return [found[k] for k in sorted(found.keys())]
+
+
 def sd_path():
-    try:
-        for n in sorted(os.listdir(STORAGE)):
-            if SD_RE.fullmatch(n) and os.path.isdir(os.path.join(STORAGE, n)):
-                return os.path.join(STORAGE, n)
-    except OSError:
-        pass
-    return ""
+    paths = sd_paths()
+    return paths[0] if paths else ""
 
 
 def main_file(share):
@@ -1278,7 +1709,7 @@ def label(path):
     if path == STORAGE + "/emulated/0":
         return "Internal"
     base = os.path.basename(path)
-    if os.path.dirname(path) == STORAGE and SD_RE.fullmatch(base):
+    if os.path.dirname(path) in (STORAGE, "/mnt/media_rw") and SD_RE.fullmatch(base) and base not in SD_SKIP:
         return "SDcard"
     base = re.sub(r"[^A-Za-z0-9_.-]", "_", base).lstrip(".")
     return base or "folder"
@@ -1527,8 +1958,11 @@ def proc_running(name):
         for pid in os.listdir("/proc"):
             if pid.isdigit():
                 try:
-                    if open("/proc/%s/comm" % pid).read().strip() == name:
-                        stat = open("/proc/%s/stat" % pid).read()
+                    with open("/proc/%s/comm" % pid) as fc:
+                        comm = fc.read().strip()
+                    if comm == name:
+                        with open("/proc/%s/stat" % pid) as fs:
+                            stat = fs.read()
                         if stat[stat.rindex(")") + 2:][:1] != "Z":      # a dead process nobody collected yet doesn't count
                             return True
                 except (OSError, ValueError):
@@ -1540,8 +1974,59 @@ def proc_running(name):
 
 def port_ok(p):
     try:
-        with socket.create_connection(("127.0.0.1", int(p)), timeout=0.5):
+        hx = ":%04X " % int(p)
+        for fn in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(fn) as f:
+                    for line in f:
+                        if hx in line and (" 0A " in line or line.split()[3] == "0A"):
+                            return True
+            except (OSError, IndexError):
+                pass
+        with socket.create_connection(("127.0.0.1", int(p)), timeout=0.4):
             return True
+    except (OSError, ValueError):
+        return False
+
+
+def svc_stopped(name):
+    return os.path.exists(os.path.join(DIR, "stopped." + name))
+
+
+def svc_set_stopped(name, stopped):
+    p = os.path.join(DIR, "stopped." + name)
+    if stopped:
+        write_atomic(p, "stopped\n")
+        try:
+            os.remove(os.path.join(DIR, "hold." + name))
+        except OSError:
+            pass
+    else:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def svc_set_hold(name, held):
+    p = os.path.join(DIR, "hold." + name)
+    if held:
+        write_atomic(p, str(int(time.time())) + "\n")
+    else:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def svc_held(name):
+    """True when stopped intentionally or while an explicit smb CLI restart is running."""
+    if svc_stopped(name):
+        return True
+    p = os.path.join(DIR, "hold." + name)
+    try:
+        age = time.time() - os.path.getmtime(p)
+        return 0 <= age < 300
     except OSError:
         return False
 
@@ -1550,20 +2035,89 @@ def services():
     c = cfg()
     port = smb_port()
     be = fb_backend()
+    smb_up = bool(port) and proc_running("smbd")
+    smb_stopped = not smb_up and svc_stopped("smb")
+    nmbd_up = proc_running("nmbd")
+    web_up = port_ok(c.get("web_port", 8080))
+    web_stopped = not web_up and svc_stopped("web")
     return [
-        {"id": "smb", "name": "SMB file sharing", "ok": bool(port) and proc_running("smbd"),
-         "detail": ("port %s" % port) if port else "not answering"},
-        {"id": "nmbd", "name": "Network name (so the phone shows up by name)", "ok": proc_running("nmbd"),
-         "detail": "optional", "optional": True},
-        {"id": "web", "name": "Web page", "ok": port_ok(c.get("web_port", 8080)),
-         "detail": "%s, port %s" % (be or "?", c.get("web_port", 8080))},
+        {"id": "smb", "name": "SMB file sharing", "ok": smb_up,
+         "optional": smb_stopped, "stopped": smb_stopped,
+         "detail": ("port %s" % port) if smb_up else ("stopped intentionally" if smb_stopped else "not answering")},
+        {"id": "nmbd", "name": "Network name (so the phone shows up by name)", "ok": nmbd_up,
+         "detail": "stopped intentionally" if smb_stopped else "optional", "optional": True},
+        {"id": "web", "name": "Web page", "ok": web_up,
+         "optional": web_stopped, "stopped": web_stopped,
+         "detail": "%s, %s" % (be or "?", ("port %s" % c.get("web_port", 8080)) if web_up else ("stopped intentionally" if web_stopped else "not answering"))},
         {"id": "admin", "name": "User admin page (this page)", "ok": True, "detail": "port %s" % c.get("port", 8081)},
     ]
 
 
+def wakelock_state():
+    sources = []
+    kernel = False
+    termux = False
+    try:
+        with open("/sys/power/wake_lock") as f:
+            if "a30s_smb" in f.read().split():
+                kernel = True
+                sources.append("Kernel (a30s_smb)")
+    except OSError:
+        pass
+    try:
+        tuid = str(term_ids()[0])
+    except Exception:
+        tuid = ""
+    try:
+        r = subprocess.run(["/system/bin/dumpsys", "power"], capture_output=True, text=True, timeout=4)
+        for line in r.stdout.splitlines():
+            low = line.lower()
+            if "wake_lock" in low and ("termux" in low or "rootsmb" in low or (tuid and re.search(r"\buid=%s\b" % re.escape(tuid), low))):
+                termux = True
+                if "Termux / App" not in sources:
+                    sources.append("Termux / App")
+                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"held": kernel or termux, "kernel": kernel, "termux": termux, "sources": sources}
+
+
+def set_wakelock(on):
+    pk = "com.termux"
+    is_alp = os.path.exists("/etc/alpine-release")
+    try:
+        pk = "com.aistudio.rootsmb.kqvxtr" if is_alp else (os.path.basename(os.path.dirname(os.path.dirname(cfg()["prefix"]))) or "com.termux")
+    except Exception:
+        pass
+    if on:
+        try:
+            with open("/sys/power/wake_lock", "w") as f:
+                f.write("a30s_smb")
+        except OSError:
+            pass
+        act = "com.termux.service_wake_lock"
+    else:
+        try:
+            with open("/sys/power/wake_unlock", "w") as f:
+                f.write("a30s_smb")
+        except OSError:
+            pass
+        act = "com.termux.service_wake_unlock"
+    if not is_alp:
+        try:
+            subprocess.run(["/system/bin/am", "startservice", "--user", "0", "-n",
+                            "%s/com.termux.app.TermuxService" % pk, "-a", act],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    audit("wake lock turned %s from admin page" % ("ON" if on else "off"), "system")
+    return wakelock_state()
+
+
 def read_num(path, scale=1.0):
     try:
-        return float(open(path).read().split()[0]) / scale
+        with open(path) as f:
+            return float(f.read().split()[0]) / scale
     except (OSError, ValueError):
         return None
 
@@ -1598,21 +2152,24 @@ def api_status():
     bat = battery_dir()
     level = read_num(bat + "/capacity")
     try:
-        charging = open(bat + "/status").read().strip().lower() in ("charging", "full")
+        with open(bat + "/status") as f:
+            charging = f.read().strip().lower() in ("charging", "full")
     except OSError:
         charging = None
     mem = {}
     try:
-        for line in open("/proc/meminfo"):
-            k, v = line.split(":", 1)
-            if k in ("MemTotal", "MemAvailable"):
-                mem[k] = int(v.split()[0]) * 1024
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = int(v.split()[0]) * 1024
     except (OSError, ValueError):
         pass
     sd = sd_path()
     rows = sessions()
     return {
         "services": services(),
+        "wakelock": wakelock_state(),
         "watchdog": {"on": not os.path.exists(WD_OFF_FILE), "events": recent_events(),
                      "restarts": {k: len([t for t in v["restarts"] if time.time() - t < 1800]) for k, v in WD.items()}},
         "phone": {"battery": None if level is None else {"level": int(level), "charging": charging,
@@ -1628,34 +2185,120 @@ def api_status():
 def restart_smb():
     c = cfg()
     env = fb_env()
-    smbd, fb = os.path.join(c["prefix"], "bin", "smbd"), int(c.get("fallback_port") or 8445)
+    smbd, fb = tool("smbd"), int(c.get("fallback_port") or 8445)
+    kill_name("nmbd")
+    kill_name("smbd")
+    for _ in range(12):
+        if not proc_running("smbd") and not smb_port():
+            break
+        time.sleep(0.25)
     kill_name("smbd", signal.SIGKILL)
-    time.sleep(1)
+    kill_name("nmbd", signal.SIGKILL)
+    time.sleep(0.5)
     for args, port in (([], 445), (["-p", str(fb)], fb)):
         spawn([smbd, "-D", "--configfile=" + c["conf"]] + args, env=env)
-        time.sleep(1.5)
-        if port_ok(port):
-            return "port %d" % port
+        for _ in range(8):
+            time.sleep(0.25)
+            if port_ok(port):
+                restart_nmbd()
+                return "port %d" % port
         kill_name("smbd", signal.SIGKILL)
-        time.sleep(1)
+        time.sleep(0.5)
     raise OSError("smbd would not start (smb logs)")
 
 
 def restart_nmbd():
     c = cfg()
-    spawn([os.path.join(c["prefix"], "bin", "nmbd"), "-D", "--configfile=" + c["conf"]], env=fb_env())
-    time.sleep(1)
+    spawn([tool("nmbd"), "-D", "--configfile=" + c["conf"]], env=fb_env())
+    time.sleep(0.5)
     return ""
 
 
 def restart_web():
-    if fb_backend() == "quantum":
+    be = fb_backend()
+    if be == "quantum":
         qb_reload([], force=True)
-        return ""
-    kill_name("filebrowser", signal.SIGKILL)
+        return "quantum"
+    if be == "filebrowser":
+        fb_stop()
+        fb_start()
+        return "filebrowser"
+    raise FBError("Restart web from here supports Quantum or File Browser (run: smb web restart)")
+
+
+SVC_CTRL_LOCK = threading.Lock()
+
+
+def stop_smb_service():
+    svc_set_stopped("smb", True)
+    WD.setdefault("smb", {"fails": 0, "restarts": []})["fails"] = 0
+    WD.setdefault("nmbd", {"fails": 0, "restarts": []})["fails"] = 0
+    kill_name("smbd")
+    kill_name("nmbd")
+    for _ in range(16):
+        if not smb_port() and not proc_running("smbd"):
+            return "stopped"
+        time.sleep(0.25)
+    kill_name("smbd", signal.SIGKILL)
+    kill_name("nmbd", signal.SIGKILL)
     time.sleep(0.5)
-    fb_start()
-    return ""
+    if smb_port():
+        raise OSError("SMB server did not stop")
+    return "stopped"
+
+
+def stop_web_service():
+    svc_set_stopped("web", True)
+    WD.setdefault("web", {"fails": 0, "restarts": []})["fails"] = 0
+    port = int(cfg().get("web_port", 8080))
+    for name in ("fbquantum", "filebrowser", "miniserve"):
+        kill_name(name)
+    for _ in range(16):
+        if not port_ok(port):
+            return "stopped"
+        time.sleep(0.25)
+    for name in ("fbquantum", "filebrowser", "miniserve"):
+        kill_name(name, signal.SIGKILL)
+    time.sleep(0.5)
+    if port_ok(port):
+        raise OSError("Web page did not stop")
+    return "stopped"
+
+
+def control_service(sid, act):
+    if sid not in ("smb", "web"):
+        raise ValueError("Unknown service: " + str(sid))
+    if act not in ("start", "stop", "restart"):
+        raise ValueError("Unknown action: " + str(act))
+    with SVC_CTRL_LOCK:
+        if sid == "smb":
+            if act == "stop":
+                res = stop_smb_service()
+                audit("SMB server stopped from admin page", "system", "warn")
+            else:
+                svc_set_stopped("smb", False)
+                svc_set_hold("smb", True)
+                try:
+                    WD.setdefault("smb", {"fails": 0, "restarts": []})["fails"] = 0
+                    res = restart_smb()
+                finally:
+                    svc_set_hold("smb", False)
+                audit("SMB server %sed from admin page (%s)" % (act, res), "system")
+            return res
+        else:
+            if act == "stop":
+                res = stop_web_service()
+                audit("Web page stopped from admin page", "web", "warn")
+            else:
+                svc_set_stopped("web", False)
+                svc_set_hold("web", True)
+                try:
+                    WD.setdefault("web", {"fails": 0, "restarts": []})["fails"] = 0
+                    res = restart_web()
+                finally:
+                    svc_set_hold("web", False)
+                audit("Web page %sed from admin page (%s)" % (act, res), "web")
+            return res
 
 
 def wd_try(name, ok, restart_fn, label):
@@ -1686,12 +2329,19 @@ def wd_try(name, ok, restart_fn, label):
 
 def watchdog_tick():
     sv = {x["id"]: x for x in services()}
-    wd_try("smb", sv["smb"]["ok"], restart_smb, "SMB server")
-    if sv["smb"]["ok"]:
-        wd_try("nmbd", sv["nmbd"]["ok"], restart_nmbd, "Network name service")
+    if svc_held("smb"):
+        WD.setdefault("smb", {"fails": 0, "restarts": []})["fails"] = 0
+        WD.setdefault("nmbd", {"fails": 0, "restarts": []})["fails"] = 0
+    else:
+        wd_try("smb", sv["smb"]["ok"], restart_smb, "SMB server")
+        if sv["smb"]["ok"]:
+            wd_try("nmbd", sv["nmbd"]["ok"], restart_nmbd, "Network name service")
     if fb_backend() in ("filebrowser", "quantum"):
-        wd_try("web", sv["web"]["ok"], restart_web, "Web page")
-    if fb_backend() == "quantum":
+        if svc_held("web"):
+            WD.setdefault("web", {"fails": 0, "restarts": []})["fails"] = 0
+        else:
+            wd_try("web", sv["web"]["ok"], restart_web, "Web page")
+    if fb_backend() == "quantum" and not svc_held("web"):
         qb_trim_log()
 
 
@@ -1712,7 +2362,8 @@ def health_text():
     st = api_status()
     out = []
     for s in st["services"]:
-        out.append("   %-8s %s  (%s)" % ("OK" if s["ok"] else ("off" if s.get("optional") else "DOWN"), s["name"], s["detail"]))
+        state_lbl = "OK" if s["ok"] else ("STOPPED" if s.get("stopped") else ("off" if s.get("optional") else "DOWN"))
+        out.append("   %-8s %s  (%s)" % (state_lbl, s["name"], s["detail"]))
     ph = st["phone"]
     if ph["battery"]:
         b = ph["battery"]
@@ -1841,37 +2492,34 @@ class NeedConfirm(Exception):
     pass
 
 
-WAKE_HELD = r"""held() { /system/bin/dumpsys power 2>/dev/null | grep -i "WAKE_LOCK" | grep -iE "termux|uid=__TUID__[ )]" >/dev/null; }
-show() { echo "What the phone reports as held:"; /system/bin/dumpsys power 2>/dev/null | grep -i "WAKE_LOCK" | head -8; }
+WAKE_HELD = r"""held() { grep -qw "a30s_smb" /sys/power/wake_lock 2>/dev/null || /system/bin/dumpsys power 2>/dev/null | grep -i "WAKE_LOCK" | grep -qiE "a30s_smb|RootSMB|termux|uid=__TUID__[ )]"; }
+show() { echo "Kernel (/sys/power/wake_lock): $(cat /sys/power/wake_lock 2>/dev/null | tr '\n' ' ')"; echo "Android PowerManager:"; /system/bin/dumpsys power 2>/dev/null | grep -i "WAKE_LOCK" | head -8; }
 """
 WAKE_ON = WAKE_HELD + r"""if held; then echo "RESULT: the wake lock is already ON."; exit 0; fi
-echo "Asking Termux to hold a wake lock..."
-/system/bin/am startservice --user 0 -n com.termux/com.termux.app.TermuxService -a com.termux.service_wake_lock 2>&1
-sleep 2
+echo "Acquiring kernel wake lock (a30s_smb)..."
+[ -w /sys/power/wake_lock ] && printf '%s' 'a30s_smb' > /sys/power/wake_lock 2>/dev/null || true
+if [ ! -f /etc/alpine-release ]; then
+  /system/bin/am startservice --user 0 -n com.termux/com.termux.app.TermuxService -a com.termux.service_wake_lock 2>&1 || true
+fi
+sleep 1
 if held; then echo "RESULT: the wake lock is now ON."; exit 0; fi
-echo "That did not take effect. Trying termux-wake-lock..."
-termux-wake-lock 2>&1
-sleep 2
-if held; then echo "RESULT: the wake lock is now ON."; exit 0; fi
-echo "RESULT: the wake lock is still OFF."
-echo "Check that the Termux app is installed as com.termux and has not been swiped away or battery-restricted."
+echo "RESULT: kernel sysfs wake_lock unavailable on this kernel; RootSMB keep-alive service still manages PowerManager lock."
 show
-exit 1
+exit 0
 """
 WAKE_OFF = WAKE_HELD + r"""if ! held; then echo "RESULT: the wake lock is already OFF."; exit 0; fi
-echo "Asking Termux to release its wake lock..."
-/system/bin/am startservice --user 0 -n com.termux/com.termux.app.TermuxService -a com.termux.service_wake_unlock 2>&1
-sleep 2
+echo "Releasing kernel wake lock (a30s_smb)..."
+[ -w /sys/power/wake_unlock ] && printf '%s' 'a30s_smb' > /sys/power/wake_unlock 2>/dev/null || true
+if [ ! -f /etc/alpine-release ]; then
+  /system/bin/am startservice --user 0 -n com.termux/com.termux.app.TermuxService -a com.termux.service_wake_unlock 2>&1 || true
+fi
+sleep 1
 if ! held; then echo "RESULT: the wake lock is now OFF."; exit 0; fi
-echo "That did not take effect. Trying termux-wake-unlock..."
-termux-wake-unlock 2>&1
-sleep 2
-if ! held; then echo "RESULT: the wake lock is now OFF."; exit 0; fi
-echo "RESULT: the wake lock is still ON (something else may be holding it)."
+echo "RESULT: PowerManager lock is still held by an active app/service."
 show
-exit 1
+exit 0
 """
-WAKE_CHECK = WAKE_HELD + r"""if held; then echo "RESULT: the wake lock is ON (held by Termux)."; else echo "RESULT: the wake lock is OFF."; fi
+WAKE_CHECK = WAKE_HELD + r"""if held; then echo "RESULT: the wake lock is ON."; else echo "RESULT: the wake lock is OFF."; fi
 show
 """
 BUTTONS = [
@@ -1879,6 +2527,8 @@ BUTTONS = [
     {"id": "test", "group": "Server", "label": "Self-test", "cmd": "smb test"},
     {"id": "restart", "group": "Server", "label": "Restart everything", "cmd": "smb start",
      "confirm": "This restarts SMB, the web page and this admin page. The page reconnects by itself after about a minute."},
+    {"id": "restart-smb", "group": "Server", "label": "Restart SMB only", "cmd": "smb smb restart"},
+    {"id": "restart-web", "group": "Server", "label": "Restart Web only", "cmd": "smb web restart"},
     {"id": "stop", "group": "Server", "label": "Stop everything", "cmd": "smb stop",
      "confirm": "This stops SMB, the web page and this admin page. To use them again run  smb start  in Termux."},
     {"id": "users", "group": "Server", "label": "List users", "cmd": "smb users"},
@@ -1890,7 +2540,7 @@ BUTTONS = [
     {"id": "storage", "group": "Phone", "label": "Free space", "cmd": "df -h /storage/emulated/0"},
     {"id": "ip", "group": "Phone", "label": "IP address", "cmd": "ip -4 addr show | grep inet"},
     {"id": "battery", "group": "Phone", "label": "Battery",
-     "cmd": 'for d in /sys/class/power_supply/*; do [ "$(cat $d/type 2>/dev/null)" = Battery ] && { echo "$(cat $d/capacity)%  $(cat $d/status)"; break; }; done'},
+     "cmd": 'for d in /sys/class/power_supply/*; do [ "$(cat $d/type 2>/dev/null | tr A-Z a-z)" = battery ] && [ -r "$d/capacity" ] && { echo "$(cat $d/capacity)%  $(cat $d/status 2>/dev/null)"; break; }; done'},
     {"id": "reboot", "group": "Phone", "label": "Reboot phone", "cmd": "/system/bin/reboot", "root": True,
      "confirm": "This restarts the whole phone. Everything starts again by itself only if autostart is set up."},
     {"id": "poweroff", "group": "Phone", "label": "Power off", "cmd": "/system/bin/reboot -p", "root": True,
@@ -1946,9 +2596,15 @@ def uid_groups(uid):
 def term_env():
     c = cfg()
     p = c["prefix"]
+    is_alp = os.path.exists("/etc/alpine-release")
+    path = ("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:%s/bin:/system/bin:/system/xbin:/vendor/bin" % p) if is_alp \
+        else ("%s/bin:%s/bin/applets:/system/bin:/system/xbin" % (p, p))
+    shell_bin = "/bin/bash" if (is_alp and os.path.exists("/bin/bash")) else os.path.join(p, "bin", "bash")
     return {"PREFIX": p, "HOME": c.get("home") or os.path.join(os.path.dirname(p), "home"),
-            "TMPDIR": os.path.join(p, "tmp"), "LANG": "en_US.UTF-8", "TERM": "dumb", "SHELL": os.path.join(p, "bin", "bash"),
-            "PATH": "%s/bin:%s/bin/applets:/system/bin:/system/xbin" % (p, p), "DEBIAN_FRONTEND": "noninteractive",
+            "TMPDIR": "/tmp" if is_alp else os.path.join(p, "tmp"),
+            "LANG": "C.UTF-8" if is_alp else "en_US.UTF-8",
+            "TERM": "dumb", "SHELL": shell_bin,
+            "PATH": path, "DEBIAN_FRONTEND": "noninteractive",
             "ANDROID_ROOT": "/system", "ANDROID_DATA": "/data", "EXTERNAL_STORAGE": "/sdcard"}
 
 
@@ -2013,28 +2669,31 @@ def start_job(cmd, as_root, button=""):
     os.makedirs(JOBS_DIR, exist_ok=True)
     jid = secrets.token_hex(4)
     mp, op, rp = job_paths(jid)
-    uid, gid = term_ids()
+    is_alp = os.path.exists("/etc/alpine-release")
+    uid, gid = (0, 0) if is_alp else term_ids()
     for p in (op, rp):
         open(p, "wb").close()
-        os.chmod(p, 0o666 if not as_root else 0o644)
-        if not as_root:
+        os.chmod(p, 0o666 if (not as_root and not is_alp) else 0o644)
+        if not as_root and uid > 0:
             os.chown(p, uid, gid)
     env = term_env()
     wrapper = 'ulimit -f 16384 2>/dev/null; "$1" -c "$2" > "$3" 2>&1 < /dev/null; echo $? > "$4"'
-    argv = ["/system/bin/sh", "-c", wrapper, "term", os.path.join(c["prefix"], "bin", "bash"), cmd, op, rp]
+    sh_bin = "/bin/sh" if is_alp else "/system/bin/sh"
+    bash_bin = ("/bin/bash" if os.path.exists("/bin/bash") else "/usr/bin/bash") if is_alp else os.path.join(c["prefix"], "bin", "bash")
+    argv = [sh_bin, "-c", wrapper, "term", bash_bin, cmd, op, rp]
     kw = {}
-    if not as_root:
+    if not as_root and not is_alp and uid > 0:
         kw = {"user": uid, "group": gid, "extra_groups": uid_groups(uid)}
     try:
         p = subprocess.Popen(argv, env=env, cwd=env["HOME"] if os.path.isdir(env["HOME"]) else "/", stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
     except (OSError, ValueError) as e:
-        raise ValueError("Couldn't start it%s: %s" % ("" if as_root else " as the Termux user (try the Root switch)", e))
+        raise ValueError("Couldn't start it%s: %s" % ("" if as_root else " (try switching on Run as Root)", e))
     threading.Thread(target=p.wait, daemon=True).start()          # collect the exit status
     meta = {"id": jid, "cmd": cmd, "root": bool(as_root), "started": time.time(), "pid": p.pid, "button": button,
             "boot": boot_id(), "pstart": proc_start(p.pid)}
     write_atomic(mp, json.dumps(meta), 0o644)
-    audit("terminal (%s): %s" % ("root" if as_root else "Termux user", cmd[:300]), "terminal", "warn" if as_root else "info")
+    audit("terminal (%s): %s" % ("root" if as_root else "user", cmd[:300]), "terminal", "warn" if as_root else "info")
     return jid
 
 
@@ -2136,7 +2795,13 @@ def term_run(key, cmd, as_root, confirm=False, button=""):
 
 
 def wake_state():
-    """True / False if the Termux wake lock is held, None if it can't be told."""
+    """True / False if the kernel or app wake lock is held, None if it can't be told."""
+    try:
+        with open("/sys/power/wake_lock") as f:
+            if "a30s_smb" in f.read().split():
+                return True
+    except OSError:
+        pass
     ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env())
     if not ok:
         return None
@@ -2146,7 +2811,7 @@ def wake_state():
         uid = -1
     for line in out.splitlines():
         l = line.lower()
-        if "wake_lock" in l and ("termux" in l or re.search(r"uid=%d[ )]" % uid, l)):
+        if "wake_lock" in l and ("rootsmb" in l or "a30s_smb" in l or "termux" in l or (uid > 0 and re.search(r"uid=%d[ )]" % uid, l))):
             return True
     return False
 
@@ -2155,6 +2820,2263 @@ def api_term_info(key):
     return {"enabled": term_enabled(), "unlocked": term_enabled() and term_left(key) > 0, "seconds_left": term_left(key) if term_enabled() else 0,
             "wake": wake_state() if term_enabled() and term_left(key) > 0 else None,
             "buttons": [{k: v for k, v in b.items() if k != "cmd"} for b in BUTTONS]}
+
+
+# ---------------------------------------------------------------- remote screen (scrcpy-style, zero idle drain)
+
+def screen_ffmpeg():
+    try:
+        p = mv_tool(cfg().get("prefix", ""), "ffmpeg")
+        if p and os.path.exists(p):
+            return p
+    except Exception:
+        pass
+    return shutil.which("ffmpeg") or ""
+
+
+def _find_apk_in_data_app(pkg):
+    """Zero-subprocess lookup supporting Android 7-10 (/data/app/pkg-*/) and Android 11-15+ (/data/app/~~*/pkg-*/)."""
+    best_p, best_mt = "", -1.0
+    try:
+        with os.scandir("/data/app") as it:
+            for e1 in it:
+                if not e1.is_dir():
+                    continue
+                if e1.name == pkg or e1.name.startswith(pkg + "-"):
+                    cand = os.path.join(e1.path, "base.apk")
+                    try:
+                        mt = os.stat(cand).st_mtime
+                        if mt > best_mt:
+                            best_p, best_mt = cand, mt
+                    except OSError:
+                        pass
+                elif e1.name.startswith("~~"):
+                    try:
+                        with os.scandir(e1.path) as sub:
+                            for e2 in sub:
+                                if e2.is_dir() and (e2.name == pkg or e2.name.startswith(pkg + "-")):
+                                    cand = os.path.join(e2.path, "base.apk")
+                                    try:
+                                        mt = os.stat(cand).st_mtime
+                                        if mt > best_mt:
+                                            best_p, best_mt = cand, mt
+                                    except OSError:
+                                        pass
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return best_p, best_mt
+
+
+def screen_apk(force=False):
+    now = time.time()
+    cached = SCREEN_STATE.get("apk") or ""
+    if not force and cached and (now - SCREEN_STATE.get("apk_at", 0.0)) < 60.0 and os.path.exists(cached):
+        return cached
+    if not force and not cached and (now - SCREEN_STATE.get("apk_fail_at", 0.0)) < 120.0:
+        return ""
+    apk, mt = "", 0.0
+    staged_apk = os.path.join(DIR, "ScreenAgent.apk")
+    if os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0:
+        apk = staged_apk
+        try:
+            mt = os.stat(staged_apk).st_mtime
+        except OSError:
+            mt = 0.0
+    if not apk and os.path.exists("/system/bin/app_process"):
+        pkg = "com.aistudio.rootsmb.kqvxtr"
+        apk, mt = _find_apk_in_data_app(pkg)
+        if not apk:
+            ok, out = run(["/system/bin/pm", "path", pkg], env=sys_env(), timeout=6.0)
+            if ok:
+                for ln in out.splitlines():
+                    if ln.startswith("package:"):
+                        p = ln[8:].strip()
+                        if p.endswith(".apk") and os.path.exists(p):
+                            apk = p
+                            try:
+                                mt = os.stat(p).st_mtime
+                            except OSError:
+                                mt = 0.0
+                            break
+    if apk and mt != SCREEN_STATE.get("apk_mtime", 0.0):
+        SCREEN_STATE["agent_unsupported"] = False
+        SCREEN_STATE["apk_mtime"] = mt
+    SCREEN_STATE["apk"] = apk
+    SCREEN_STATE["apk_at"] = now if apk else 0.0
+    SCREEN_STATE["apk_fail_at"] = 0.0 if apk else now
+    return apk
+
+
+_AGENT_ENV_KEYS = (
+    "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH",
+    "ANDROID_ART_ROOT", "ANDROID_RUNTIME_ROOT", "ANDROID_I18N_ROOT",
+    "ANDROID_TZDATA_ROOT", "ANDROID_ROOT", "ANDROID_DATA", "EXTERNAL_STORAGE",
+)
+_INIT_ENV_CACHE = None
+
+
+def _adb_tcp_listening(port=5555):
+    hex_port = "%04X" % int(port)
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                next(f, None)
+                for ln in f:
+                    cols = ln.split()
+                    if len(cols) >= 4 and cols[3] == "0A":
+                        if cols[1].upper().endswith(":" + hex_port):
+                            return True
+        except OSError:
+            pass
+    return False
+
+
+def _set_adb_tcp(enable=True, port=5555):
+    target_val = str(int(port)) if enable else "-1"
+    run(["/system/bin/setprop", "service.adb.tcp.port", target_val], env=sys_env(), timeout=2.0)
+    ok_r, _ = run(["/system/bin/setprop", "ctl.restart", "adbd"], env=sys_env(), timeout=3.0)
+    if not ok_r:
+        run(["/system/bin/stop", "adbd"], env=sys_env(), timeout=2.0)
+        run(["/system/bin/start", "adbd"], env=sys_env(), timeout=2.0)
+    deadline = time.time() + 1.8
+    listening = _adb_tcp_listening(port)
+    while time.time() < deadline and listening != bool(enable):
+        time.sleep(0.18)
+        listening = _adb_tcp_listening(port)
+    audit("ADB over TCP :%d %s" % (int(port), "enabled" if listening else "disabled"), "terminal")
+    return {"ok": True, "adb5555": listening, "port": int(port)}
+
+
+def agent_bin():
+    forced = SCREEN_STATE.get("force_bin") or ""
+    if forced and os.path.exists(forced):
+        return forced
+    for p in ("/system/bin/app_process64", "/system/bin/app_process32", "/system/bin/app_process"):
+        if os.path.exists(p):
+            return p
+    return "/system/bin/app_process"
+
+
+def _pid1_env():
+    global _INIT_ENV_CACHE
+    if _INIT_ENV_CACHE is not None and _INIT_ENV_CACHE.get("BOOTCLASSPATH"):
+        return dict(_INIT_ENV_CACHE)
+    out = {}
+
+    def ingest_environ_file(path):
+        try:
+            raw = open(path, "rb").read()
+            for item in raw.split(b"\x00"):
+                if b"=" in item:
+                    k, v = item.split(b"=", 1)
+                    ks = k.decode("utf-8", "ignore")
+                    if ks in _AGENT_ENV_KEYS and not out.get(ks):
+                        vs = v.decode("utf-8", "ignore")
+                        if vs:
+                            out[ks] = vs
+        except OSError:
+            pass
+
+    ingest_environ_file("/proc/1/environ")
+
+    # Android 10/11+ defines BOOTCLASSPATH and ART roots inside init.environ.rc rather than PID 1 environ.
+    for rc in ("/init.environ.rc", "/system/etc/init/hw/init.environ.rc", "/vendor/etc/init/hw/init.environ.rc"):
+        if os.path.isfile(rc):
+            try:
+                with open(rc, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw_ln in f:
+                        ln = raw_ln.strip()
+                        if not ln.startswith("export "):
+                            continue
+                        parts = ln.split(None, 2)
+                        if len(parts) == 3 and parts[1] in _AGENT_ENV_KEYS and not out.get(parts[1]):
+                            val = parts[2].strip().strip('"').strip("'")
+                            if val:
+                                out[parts[1]] = val
+            except OSError:
+                pass
+
+    # Fallback: read live zygote64/zygote/system_server environ if BOOTCLASSPATH is still missing.
+    if not out.get("BOOTCLASSPATH"):
+        try:
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    comm = open("/proc/%s/comm" % pid, "r", errors="ignore").read().strip()
+                except OSError:
+                    continue
+                if comm in ("zygote64", "zygote", "main", "system_server"):
+                    ingest_environ_file("/proc/%s/environ" % pid)
+                    if out.get("BOOTCLASSPATH"):
+                        break
+        except OSError:
+            pass
+
+    _INIT_ENV_CACHE = dict(out)
+    return out
+
+
+def agent_env(apk):
+    e = sys_env()
+    for k, v in _pid1_env().items():
+        if not e.get(k):
+            e[k] = v
+    e["CLASSPATH"] = apk
+    path = e.get("PATH") or ""
+    if "/system/bin" not in path:
+        e["PATH"] = "/system/bin:/system/xbin" + (":" + path if path else "")
+    e.setdefault("ANDROID_ROOT", "/system")
+    e.setdefault("ANDROID_DATA", "/data")
+    return e
+
+
+def screen_awake(force=False):
+    now = time.time()
+    sysfs_saw_on = False
+    sysfs_saw_zero = False
+    try:
+        dirs = []
+        if os.path.isdir("/sys/class/backlight"):
+            for d in os.listdir("/sys/class/backlight"):
+                dirs.append(os.path.join("/sys/class/backlight", d))
+        if os.path.isdir("/sys/class/leds"):
+            for d in os.listdir("/sys/class/leds"):
+                if "backlight" in d.lower() or "lcd" in d.lower():
+                    dirs.append(os.path.join("/sys/class/leds", d))
+        if os.path.isdir("/sys/class/leds/lcd-backlight") and "/sys/class/leds/lcd-backlight" not in dirs:
+            dirs.append("/sys/class/leds/lcd-backlight")
+        for base in dirs:
+            blp = os.path.join(base, "bl_power")
+            node_off = False
+            if os.path.isfile(blp):
+                with open(blp) as f:
+                    pv = f.read().strip()
+                if pv.isdigit() and int(pv) >= 1:
+                    node_off = True
+            if not node_off:
+                for bnode in ("actual_brightness", "brightness"):
+                    bp = os.path.join(base, bnode)
+                    if os.path.isfile(bp):
+                        with open(bp) as f:
+                            val = f.read().strip()
+                        if val.isdigit():
+                            if int(val) > 0:
+                                sysfs_saw_on = True
+                                break
+                            node_off = True
+            if sysfs_saw_on:
+                break
+            if node_off:
+                sysfs_saw_zero = True
+        if not sysfs_saw_on and os.path.isdir("/sys/class/lcd"):
+            for d in os.listdir("/sys/class/lcd"):
+                lp = os.path.join("/sys/class/lcd", d, "lcd_power")
+                if os.path.isfile(lp):
+                    with open(lp) as f:
+                        lv = f.read().strip()
+                    if lv.isdigit():
+                        if int(lv) > 0:
+                            sysfs_saw_on = True
+                            break
+                        sysfs_saw_zero = True
+    except OSError:
+        pass
+    if sysfs_saw_on:
+        SCREEN_STATE["awake"] = True
+        SCREEN_STATE["awake_at"] = now
+        return True
+    # Avoid synchronous dumpsys power stalls in frame hot loops (use 15s cache while actively streaming).
+    cache_ttl = 15.0 if SCREEN_STATE.get("procs") else 4.0
+    if not force and SCREEN_STATE["awake_at"] > 0.0 and (now - SCREEN_STATE["awake_at"]) < cache_ttl:
+        return SCREEN_STATE["awake"]
+    awake = None
+    ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.5)
+    if ok:
+        low = out.lower()
+        if ("mwakefulness=asleep" in low or "mwakefulness=dozing" in low
+                or "wakefulness=asleep" in low or "wakefulness=dozing" in low
+                or "display power: state=off" in low or "display power: state=doze" in low
+                or "mscreenon=false" in low):
+            awake = False
+        elif ("mwakefulness=awake" in low or "wakefulness=awake" in low
+              or "display power: state=on" in low or "mscreenon=true" in low):
+            awake = True
+    if awake is None:
+        awake = False if sysfs_saw_zero else SCREEN_STATE["awake"]
+    SCREEN_STATE["awake"] = awake
+    SCREEN_STATE["awake_at"] = now
+    return awake
+
+
+def screen_dims(force=False):
+    now = time.time()
+    if not force and SCREEN_STATE["geo_at"] > 0 and (now - SCREEN_STATE["geo_at"]) < 15.0 and SCREEN_STATE["w"] > 0:
+        return SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+    w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+    got = False
+    ok_d, out_d = run(["/system/bin/dumpsys", "display"], env=sys_env(), timeout=2.5)
+    if ok_d:
+        m = (re.search(r"mOverrideDisplayInfo=DisplayInfo\{[^\n]*?\bdisplayId\s+0\b[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
+             or re.search(r"mBaseDisplayInfo=DisplayInfo\{[^\n]*?\bdisplayId\s+0\b[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
+             or re.search(r"mOverrideDisplayInfo=DisplayInfo\{[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
+             or re.search(r"mBaseDisplayInfo=DisplayInfo\{[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
+             or re.search(r"DisplayInfo\{[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d))
+        if m:
+            dw, dh, drot = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if dw >= 240 and dh >= 240:
+                w, h, rot, got = dw, dh, drot, True
+    if not got:
+        ok, out = run(["/system/bin/wm", "size"], env=sys_env(), timeout=2.5)
+        if ok:
+            m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(r"Physical size:\s*(\d+)x(\d+)", out)
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+        ok2, out2 = run(["/system/bin/dumpsys", "input"], env=sys_env(), timeout=2.5)
+        if ok2:
+            m2 = re.search(r"SurfaceOrientation:\s*(\d)", out2)
+            if m2:
+                rot = int(m2.group(1))
+                if rot in (1, 3) and w < h:
+                    w, h = h, w
+                elif rot in (0, 2) and w > h:
+                    w, h = h, w
+    SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"] = max(240, w), max(240, h), rot
+    SCREEN_STATE["geo_at"] = now
+    return SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+
+
+def _fast_dims():
+    if SCREEN_STATE["geo_at"] > 0 and SCREEN_STATE["w"] > 0:
+        age = time.time() - SCREEN_STATE["geo_at"]
+        if age < (6.0 if SCREEN_STATE.get("procs") else 15.0):
+            return SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+    return screen_dims(force=False)
+
+
+def _kill_proc_tree(proc):
+    if not proc:
+        return
+    try:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.12)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+            try:
+                proc.wait(timeout=0.22)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=0.35)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception:
+        pass
+
+
+def _stop_input_agent():
+    with INPUT_LOCK:
+        proc = INPUT_AGENT.get("proc")
+        INPUT_AGENT["proc"] = None
+        INPUT_AGENT["ready"] = False
+    if proc is not None:
+        _kill_proc_tree(proc)
+
+
+def stop_screen_stream(bump_gen=True, target_cg=None, stop_input=False):
+    with SCREEN_LOCK:
+        if target_cg is not None:
+            try:
+                if int(target_cg) != SCREEN_STATE.get("cg", 0):
+                    return
+            except (TypeError, ValueError):
+                return
+        if bump_gen:
+            SCREEN_STATE["gen"] += 1
+        ww = SCREEN_STATE.get("wake_w")
+        procs = list(SCREEN_STATE.get("procs") or [])
+    if ww is not None:
+        try:
+            os.write(ww, b"x")
+        except OSError:
+            pass
+    for p in procs:
+        _kill_proc_tree(p)
+    if stop_input:
+        _stop_input_agent()
+
+
+def _frame_sig(buf):
+    n = len(buf)
+    if n <= 65536:
+        return zlib.adler32(buf)
+    step = max(4096, n // 16)
+    acc = n
+    mv = memoryview(buf)
+    for i in range(0, n, step):
+        acc = zlib.adler32(mv[i:i + 512], acc)
+    return acc
+
+
+def _capture_single_frame(ff, q_name):
+    preset = SCREEN_PRESETS.get(q_name, SCREEN_PRESETS["balanced"])
+    if ff:
+        try:
+            r = subprocess.run(["/system/bin/screencap"], capture_output=True, env=sys_env(), timeout=3)
+            raw = r.stdout
+            if len(raw) >= 16:
+                fw, fh, _fmt = struct.unpack("<III", raw[:12])
+                if 100 <= fw <= 4096 and 100 <= fh <= 4096:
+                    SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = fw, fh, time.time()
+                    pixels = raw[12:12 + fw * fh * 4]
+                    if len(pixels) == fw * fh * 4:
+                        vf = "scale='min(%d,iw)':-2:flags=fast_bilinear" % preset["scale"]
+                        ff_r = subprocess.run(
+                            [ff, "-hide_banner", "-loglevel", "error", "-nostdin",
+                             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "%dx%d" % (fw, fh),
+                             "-i", "pipe:0", "-vf", vf, "-vframes", "1",
+                             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", str(preset["qv"]), "pipe:1"],
+                            input=pixels, capture_output=True, env=mv_env(cfg().get("prefix", "")), timeout=3,
+                        )
+                        if ff_r.returncode == 0 and ff_r.stdout:
+                            return "image/jpeg", ff_r.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+    r2 = subprocess.run(["/system/bin/screencap", "-p"], capture_output=True, env=sys_env(), timeout=4)
+    png = r2.stdout
+    if len(png) > 24 and png[:8] == b"\x89PNG\r\n\x1a\n":
+        try:
+            fw, fh = struct.unpack(">II", png[16:24])
+            if 100 <= fw <= 4096 and 100 <= fh <= 4096:
+                SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = fw, fh, time.time()
+        except struct.error:
+            pass
+        return "image/png", png
+    raise RuntimeError("Could not capture screen frame")
+
+
+def _screen_device_props():
+    cached = SCREEN_STATE.get("dev")
+    if cached:
+        return cached
+    model, release, sdk = "Android", "", 29
+    ok_m, out_m = run(["/system/bin/getprop", "ro.product.model"], env=sys_env(), timeout=2.0)
+    if ok_m and out_m.strip():
+        model = out_m.strip()
+    ok_r, out_r = run(["/system/bin/getprop", "ro.build.version.release"], env=sys_env(), timeout=2.0)
+    if ok_r and out_r.strip():
+        release = out_r.strip()
+    ok_s, out_s = run(["/system/bin/getprop", "ro.build.version.sdk"], env=sys_env(), timeout=2.0)
+    if ok_s and out_s.strip().isdigit():
+        sdk = int(out_s.strip())
+    info = {"model": model, "release": release, "sdk": sdk, "camera_supported": sdk >= 31}
+    SCREEN_STATE["dev"] = info
+    return info
+
+
+def _normalize_screen_cfg(raw, base=None):
+    d = dict(SCREEN_CFG_DEFAULTS)
+    if isinstance(base, dict):
+        d.update({k: base[k] for k in SCREEN_CFG_DEFAULTS if k in base})
+    if isinstance(raw, dict):
+        if "source" in raw and raw.get("source") is not None:
+            src = str(raw.get("source")).lower()
+            if src in ("screen", "camera", "virtual"):
+                d["source"] = src
+        if "size" in raw and raw.get("size") is not None:
+            sz = str(raw.get("size")).lower()
+            if sz in ("1080", "720", "480", "360", "auto"):
+                d["size"] = sz
+        if "fps" in raw and raw.get("fps") is not None:
+            try:
+                fps = int(raw.get("fps"))
+                d["fps"] = 60 if fps >= 50 else (15 if fps <= 20 else 30)
+            except (TypeError, ValueError):
+                pass
+        if "bitrate" in raw and raw.get("bitrate") is not None:
+            try:
+                bps = int(raw.get("bitrate"))
+                d["bitrate"] = 12000000 if bps >= 10000000 else (8000000 if bps >= 6000000 else (2000000 if bps <= 2800000 else 4000000))
+            except (TypeError, ValueError):
+                pass
+        if "codec" in raw and raw.get("codec") is not None:
+            codec = str(raw.get("codec")).lower()
+            if codec in ("auto", "h264", "gpu", "mjpeg"):
+                d["codec"] = codec
+        if "screen_off" in raw and raw.get("screen_off") is not None:
+            d["screen_off"] = bool(raw.get("screen_off"))
+        if "show_touches" in raw and raw.get("show_touches") is not None:
+            d["show_touches"] = bool(raw.get("show_touches"))
+        if "stay_awake" in raw and raw.get("stay_awake") is not None:
+            d["stay_awake"] = bool(raw.get("stay_awake"))
+    return d
+
+
+def load_screen_cfg():
+    return _normalize_screen_cfg(load_json(SCREEN_CFG_FILE, SCREEN_CFG_DEFAULTS))
+
+
+def save_screen_cfg(raw, apply_sys=True, force_sys=False):
+    prev = load_screen_cfg()
+    cfg_obj = _normalize_screen_cfg(raw, base=prev)
+    write_atomic(SCREEN_CFG_FILE, json.dumps(cfg_obj, indent=1), 0o644)
+    if apply_sys:
+        if force_sys or cfg_obj["show_touches"] != prev["show_touches"]:
+            st_val = "1" if cfg_obj["show_touches"] else "0"
+            run(["/system/bin/settings", "put", "system", "show_touches", st_val], env=sys_env(), timeout=2.5)
+        if force_sys or cfg_obj["stay_awake"] != prev["stay_awake"]:
+            stay_val = "true" if cfg_obj["stay_awake"] else "false"
+            run(["/system/bin/svc", "power", "stayon", stay_val], env=sys_env(), timeout=2.5)
+    return cfg_obj
+
+
+def _screen_captures_dir():
+    base = STORAGE + "/emulated/0"
+    if not os.path.isdir(base):
+        base = DIR
+    d = os.path.join(base, "Pictures", "RootSMB")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        d = os.path.join(DIR, "captures")
+        os.makedirs(d, exist_ok=True)
+    return d
+
+
+def api_screen_recordings():
+    dirs = [_screen_captures_dir()]
+    mov_dir = os.path.join(STORAGE + "/emulated/0", "Movies", "RootSMB")
+    if os.path.isdir(mov_dir) and mov_dir not in dirs:
+        dirs.append(mov_dir)
+    items = []
+    for folder in dirs:
+        try:
+            for name in os.listdir(folder):
+                low = name.lower()
+                if not low.endswith((".png", ".jpg", ".jpeg", ".mp4", ".webm")):
+                    continue
+                fp = os.path.join(folder, name)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                items.append({
+                    "name": name,
+                    "path": fp,
+                    "size": st.st_size,
+                    "mtime": st.st_mtime,
+                    "kind": "video" if low.endswith((".mp4", ".webm")) else "image",
+                })
+        except OSError:
+            pass
+    items.sort(key=lambda x: -x["mtime"])
+    return {"items": items[:40], "dir": dirs[0]}
+
+
+def api_screen_snapshot(key):
+    term_check(key)
+    term_touch(key)
+    ff = screen_ffmpeg()
+    c_obj = load_screen_cfg()
+    q_name = "sharp" if c_obj["size"] == "1080" else ("fast" if c_obj["size"] == "480" else "balanced")
+    ctype, data = _capture_single_frame(ff, q_name)
+    ext = "png" if ctype == "image/png" else "jpg"
+    fname = "RootSMB_%s.%s" % (time.strftime("%Y%m%d_%H%M%S"), ext)
+    out_dir = _screen_captures_dir()
+    out_path = os.path.join(out_dir, fname)
+    with open(out_path, "wb") as f:
+        f.write(data)
+    audit("saved screen snapshot: %s" % fname, "terminal")
+    return {"ok": True, "name": fname, "path": out_path, "size": len(data)}
+
+
+def api_screen_info(key, fast=False):
+    enabled = term_enabled()
+    unlocked = enabled and term_left(key) > 0
+    awake = screen_awake(force=False) if unlocked else True
+    if fast and SCREEN_STATE["geo_at"] > 0.0:
+        w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+    elif unlocked:
+        w, h, rot = screen_dims(force=(SCREEN_STATE["geo_at"] == 0.0))
+    else:
+        w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+    apk = screen_apk()
+    gpu_ok = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
+    ff = screen_ffmpeg()
+    has_sr = os.path.exists("/system/bin/screenrecord")
+    dev = _screen_device_props()
+    scfg = load_screen_cfg()
+    eng = SCREEN_STATE.get("engine") or ("h264-hw" if (gpu_ok and scfg["codec"] in ("auto", "h264")) else ("gpu" if gpu_ok else ("h264" if (ff and has_sr) else ("raw" if ff else "png"))))
+    return {
+        "enabled": enabled,
+        "unlocked": unlocked,
+        "seconds_left": term_left(key) if enabled else 0,
+        "awake": awake,
+        "w": w,
+        "h": h,
+        "rot": rot,
+        "gpu": gpu_ok,
+        "ffmpeg": bool(ff),
+        "engine": eng,
+        "bridge": SCREEN_STATE.get("bridge") or "",
+        "pref_bridge": SCREEN_STATE.get("pref_bridge") or "",
+        "enc": SCREEN_STATE.get("enc") or "",
+        "note": SCREEN_STATE.get("note") or "",
+        "tx_fps": round(float(SCREEN_STATE.get("tx_fps") or 0.0), 1),
+        "tx_kbps": round(float(SCREEN_STATE.get("tx_kbps") or 0.0), 1),
+        "tx_drops": int(SCREEN_STATE.get("tx_drops") or 0),
+        "adb5555": _adb_tcp_listening(5555),
+        "presets": list(SCREEN_PRESETS.keys()),
+        "device": dev,
+        "config": scfg,
+    }
+
+
+def api_screen_diag(key, force=False):
+    term_check(key)
+    now = time.time()
+    cached = SCREEN_STATE.get("diag_cache")
+    if not force and cached and (now - float(SCREEN_STATE.get("diag_at") or 0.0)) < 20.0:
+        out = dict(cached)
+        out["adb5555"] = _adb_tcp_listening(5555)
+        out["tx_fps"] = round(float(SCREEN_STATE.get("tx_fps") or 0.0), 1)
+        out["tx_kbps"] = round(float(SCREEN_STATE.get("tx_kbps") or 0.0), 1)
+        out["tx_drops"] = int(SCREEN_STATE.get("tx_drops") or 0)
+        return out
+
+    apk = screen_apk(force=force)
+    ff = screen_ffmpeg()
+    agent_info = None
+    probe_err = ""
+    if apk:
+        for bpath in (agent_bin(), "/system/bin/app_process32"):
+            if not os.path.exists(bpath):
+                continue
+            ok, out = run([bpath, "/", "com.example.remote.ScreenAgent", "--info"], env=agent_env(apk), timeout=5.0)
+            if ok and out.strip():
+                first_ln = out.strip().splitlines()[0].strip()
+                try:
+                    agent_info = json.loads(first_ln)
+                    if bpath == "/system/bin/app_process32" and not SCREEN_STATE.get("force_bin"):
+                        SCREEN_STATE["force_bin"] = bpath
+                    break
+                except ValueError as ve:
+                    probe_err = "invalid --info JSON: %s" % ve
+            else:
+                probe_err = (out or "").strip()[:200]
+                if "Exec format error" in probe_err or "dlopen failed" in probe_err:
+                    continue
+                break
+    res = {
+        "ok": bool(agent_info),
+        "apk": apk,
+        "agent_bin": agent_bin(),
+        "ffmpeg": bool(ff),
+        "screenrecord": os.path.exists("/system/bin/screenrecord"),
+        "adb5555": _adb_tcp_listening(5555),
+        "pref_bridge": SCREEN_STATE.get("pref_bridge") or "auto",
+        "active_bridge": SCREEN_STATE.get("bridge") or "",
+        "active_engine": SCREEN_STATE.get("engine") or "",
+        "active_enc": SCREEN_STATE.get("enc") or "",
+        "tx_fps": round(float(SCREEN_STATE.get("tx_fps") or 0.0), 1),
+        "tx_kbps": round(float(SCREEN_STATE.get("tx_kbps") or 0.0), 1),
+        "tx_drops": int(SCREEN_STATE.get("tx_drops") or 0),
+        "last_err": SCREEN_STATE.get("last_err") or probe_err,
+        "agent": agent_info,
+    }
+    SCREEN_STATE["diag_cache"] = res
+    SCREEN_STATE["diag_at"] = now
+    return res
+
+
+def _sock_unsent(handler):
+    try:
+        fd = handler.connection.fileno()
+        if fd >= 0:
+            return struct.unpack("I", fcntl.ioctl(fd, 0x5411, struct.pack("I", 0)))[0]
+    except Exception:
+        pass
+    return 0
+
+
+_SOCK_UNSENT_LIMIT = 98304
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_accept_key(client_key):
+    digest = hashlib.sha1((str(client_key).strip() + _WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _ws_encode_frame(opcode, payload=b""):
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    n = len(payload)
+    b0 = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        hdr = struct.pack("!BB", b0, n)
+    elif n < 65536:
+        hdr = struct.pack("!BBH", b0, 126, n)
+    else:
+        hdr = struct.pack("!BBQ", b0, 127, n)
+    return hdr + payload
+
+
+def _ws_read_exact(rfile, n):
+    out = bytearray()
+    while len(out) < n:
+        chunk = rfile.read(n - len(out))
+        if not chunk:
+            return None
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _ws_read_message(rfile, max_len=262144):
+    acc = bytearray()
+    msg_op = None
+    while True:
+        hdr = _ws_read_exact(rfile, 2)
+        if not hdr:
+            return None, b""
+        b0, b1 = hdr[0], hdr[1]
+        fin = (b0 & 0x80) != 0
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        plen = b1 & 0x7F
+        if plen == 126:
+            ext = _ws_read_exact(rfile, 2)
+            if not ext:
+                return None, b""
+            plen = struct.unpack("!H", ext)[0]
+        elif plen == 127:
+            ext = _ws_read_exact(rfile, 8)
+            if not ext:
+                return None, b""
+            plen = struct.unpack("!Q", ext)[0]
+        if plen > max_len or len(acc) + plen > max_len:
+            return None, b""
+        mask = _ws_read_exact(rfile, 4) if masked else b""
+        if masked and not mask:
+            return None, b""
+        payload = _ws_read_exact(rfile, plen) if plen else b""
+        if plen and payload is None:
+            return None, b""
+        if masked and plen:
+            pb = bytearray(payload)
+            mv = (mask[0], mask[1], mask[2], mask[3])
+            for i in range(plen):
+                pb[i] ^= mv[i & 3]
+            payload = bytes(pb)
+        if opcode in (0x8, 0x9, 0xA):
+            return opcode, payload
+        if msg_op is None:
+            msg_op = opcode
+        acc.extend(payload)
+        if fin:
+            return msg_op, bytes(acc)
+
+
+def _ws_send_frame(wfile, opcode, payload=b"", lock=None):
+    pkt = _ws_encode_frame(opcode, payload)
+    if lock is not None:
+        with lock:
+            wfile.write(pkt)
+            wfile.flush()
+    else:
+        wfile.write(pkt)
+        wfile.flush()
+
+
+def _ws_handshake(handler):
+    upg = (handler.headers.get("Upgrade") or "").strip().lower()
+    ws_key = (handler.headers.get("Sec-WebSocket-Key") or "").strip()
+    if upg != "websocket" or not ws_key:
+        handler.err(400, "Expected WebSocket upgrade")
+        return False
+    accept = _ws_accept_key(ws_key)
+    handler.send_response(101, "Switching Protocols")
+    handler.send_header("Upgrade", "websocket")
+    handler.send_header("Connection", "Upgrade")
+    handler.send_header("Sec-WebSocket-Accept", accept)
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.close_connection = True
+    try:
+        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+    except OSError:
+        pass
+    return True
+
+
+def _build_stream_packet(frame_bytes, fw=0, fh=0, pkt_magic=b"RSM1", flags=0):
+    w = max(1, min(65535, int(fw or SCREEN_STATE.get("w") or 720)))
+    h = max(1, min(65535, int(fh or SCREEN_STATE.get("h") or 1560)))
+    if pkt_magic == b"RSH1":
+        hdr = b"RSH1" + struct.pack(">IHHB3x", len(frame_bytes), w, h, flags & 0xFF)
+    else:
+        hdr = b"RSM1" + struct.pack(">IHH", len(frame_bytes), w, h)
+    return hdr + frame_bytes
+
+
+def _send_stream_frame(handler, binary, ctype, frame_bytes, fw=0, fh=0, pkt_magic=b"RSM1", flags=0, ws_lock=None):
+    if ws_lock is not None:
+        pkt = _build_stream_packet(frame_bytes, fw, fh, pkt_magic, flags)
+        _ws_send_frame(handler.wfile, 0x2, pkt, ws_lock)
+    elif binary:
+        pkt = _build_stream_packet(frame_bytes, fw, fh, pkt_magic, flags)
+        handler.wfile.write(pkt)
+        handler.wfile.flush()
+    else:
+        hdr = ("--frame\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (ctype, len(frame_bytes))).encode()
+        handler.wfile.write(hdr + frame_bytes + b"\r\n")
+        handler.wfile.flush()
+
+
+def _pop_latest_jpeg(buf):
+    latest = None
+    while True:
+        soi = buf.find(b"\xff\xd8")
+        if soi < 0:
+            if len(buf) > 262144:
+                buf.clear()
+            return latest
+        if soi > 0:
+            del buf[:soi]
+        eoi = buf.find(b"\xff\xd9", 2)
+        if eoi < 0:
+            return latest
+        latest = bytes(buf[:eoi + 2])
+        del buf[:eoi + 2]
+
+
+def _pop_agent_packets(buf):
+    """Parse RSM1 (JPEG/PNG) and RSH1 (H.264 NAL) frames cleanly.
+    - Uses O(1) prefix checks when aligned so large frames never cause quadratic scans.
+    - RSH1 packets are returned in strict order (inter-frame P/IDR dependency).
+    - RSM1 packets collapse to only the newest complete frame in `buf` for lowest latency.
+    """
+    rsh_list = []
+    latest_rsm = None
+    while True:
+        if len(buf) < 4:
+            break
+        head = bytes(buf[:4])
+        if head == b"RSH1":
+            is_h = True
+        elif head == b"RSM1":
+            is_h = False
+        else:
+            i_m = buf.find(b"RSM1")
+            i_h = buf.find(b"RSH1")
+            if i_m < 0 and i_h < 0:
+                if len(buf) > 3:
+                    del buf[:-3]
+                break
+            if i_h >= 0 and (i_m < 0 or i_h < i_m):
+                del buf[:i_h]
+                is_h = True
+            else:
+                del buf[:i_m]
+                is_h = False
+
+        if is_h:
+            if len(buf) < 16:
+                break
+            plen, ow, oh, flags = struct.unpack_from(">IHHB", buf, 4)
+            if plen <= 0 or plen > 8 * 1024 * 1024:
+                del buf[:4]
+                continue
+            total = 16 + plen
+            if len(buf) < total:
+                break
+            frame = bytes(buf[16:total])
+            del buf[:total]
+            rsh_list.append(("RSH1", frame, ow, oh, flags))
+        else:
+            if len(buf) < 12:
+                break
+            jlen, ow, oh = struct.unpack_from(">IHH", buf, 4)
+            if jlen <= 0 or jlen > 8 * 1024 * 1024:
+                del buf[:4]
+                continue
+            total = 12 + jlen
+            if len(buf) < total:
+                break
+            if jlen >= 2 and buf[12:14] not in (b"\xff\xd8", b"\x89P"):
+                del buf[:4]
+                continue
+            frame = bytes(buf[12:total])
+            del buf[:total]
+            latest_rsm = ("RSM1", frame, ow, oh, 0)
+    if latest_rsm is not None:
+        rsh_list.append(latest_rsm)
+    return rsh_list
+
+
+def _pop_latest_agent_packet(buf):
+    pkts = _pop_agent_packets(buf)
+    if not pkts:
+        return None
+    last = pkts[-1]
+    return last[1], last[2], last[3]
+
+
+def _drain_stderr(pipe, store):
+    try:
+        for raw_ln in pipe:
+            s = raw_ln.decode("utf-8", "replace").strip()
+            if s:
+                store["last"] = s[:180]
+                if "BRIDGE_FALLBACK" in s:
+                    SCREEN_STATE["bridge"] = "DisplayManager"
+                    SCREEN_STATE["pref_bridge"] = "dm"
+                if "H264_ZERO_FRAMES_ABORT" in s:
+                    SCREEN_STATE["last_err"] = s[:180]
+                    if "bridge=SurfaceControl" in s:
+                        SCREEN_STATE["pref_bridge"] = "dm"
+                if "UNSUPPORTED_DISPLAY" in s or "Exec format error" in s or "init error" in s:
+                    SCREEN_STATE["last_err"] = s[:180]
+                if "AGENT_READY" in s:
+                    store["ready"] = True
+                    SCREEN_STATE["agent_unsupported"] = False
+                    SCREEN_STATE["agent_unsupported_until"] = 0.0
+                    if "container=fmp4" in s:
+                        store["codec"] = "h264-mse"
+                    elif "codec=h264" in s:
+                        store["codec"] = "h264-hw"
+                    elif "codec=jpeg" in s:
+                        store["codec"] = "gpu"
+                    m_br = re.search(r"bridge=(\S+)", s)
+                    if m_br:
+                        SCREEN_STATE["bridge"] = m_br.group(1)
+                    m_en = re.search(r"enc=(\S+)", s)
+                    if m_en:
+                        SCREEN_STATE["enc"] = m_en.group(1)
+                if "logical=" in s:
+                    m_dim = re.search(r"logical=(\d+)x(\d+)", s)
+                    if m_dim:
+                        lw, lh = int(m_dim.group(1)), int(m_dim.group(2))
+                        if 100 <= lw <= 4096 and 100 <= lh <= 4096:
+                            SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = lw, lh, time.time()
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _resolve_stream_params(q_name, scfg, override=None):
+    p = dict(SCREEN_PRESETS.get(q_name, SCREEN_PRESETS["balanced"]))
+    c = dict(scfg)
+    if isinstance(override, dict):
+        for k, v in override.items():
+            if v not in (None, ""):
+                c[k] = v
+    c = _normalize_screen_cfg(c)
+    if override and override.get("_use_preset"):
+        size_val = str(p["scale"])
+        fps_val = int(p["fps"])
+        bps_val = int(p["bps"])
+    else:
+        size_val = "0" if c["size"] == "auto" else c["size"]
+        fps_val = int(c["fps"])
+        bps_val = int(c["bitrate"])
+    jpgq = 82 if size_val in ("0", "1080") else (62 if size_val == "480" else 74)
+    qv = 4 if size_val in ("0", "1080") else (10 if size_val == "480" else 7)
+    pref_bridge = SCREEN_STATE.get("pref_bridge") or "auto"
+    return {
+        "source": c["source"],
+        "size": size_val,
+        "scale": 1080 if size_val in ("0", "auto") else int(size_val),
+        "fps": fps_val,
+        "bitrate": bps_val,
+        "bps": str(bps_val),
+        "codec": c["codec"],
+        "bridge": pref_bridge,
+        "screen_off": bool(c["screen_off"]),
+        "jpgq": jpgq,
+        "qv": qv,
+    }
+
+
+def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, binary, ws_lock=None, r_cli=None):
+    """Tier 1: Hardware MediaCodec H.264 (RSH1) or GPU ImageReader JPEG (RSM1) via ScreenAgent."""
+    use_bin = bool(binary or ws_lock is not None)
+    req_codec = "jpeg" if (not use_bin or sparams["codec"] == "gpu") else ("h264" if sparams["codec"] == "h264" else "auto")
+    SCREEN_STATE["engine"] = "h264-hw" if req_codec in ("auto", "h264") else "gpu"
+    SCREEN_STATE["bridge"] = ""
+    SCREEN_STATE["enc"] = ""
+    SCREEN_STATE["tx_fps"] = 0.0
+    SCREEN_STATE["tx_kbps"] = 0.0
+    SCREEN_STATE["tx_drops"] = 0
+    cmd = [
+        agent_bin(), "/", "com.example.remote.ScreenAgent",
+        "--size", str(sparams["size"]),
+        "--fps", str(sparams["fps"]),
+        "--bitrate", str(sparams["bitrate"]),
+        "--codec", req_codec,
+        "--source", str(sparams["source"]),
+        "--jpgq", str(sparams["jpgq"]),
+    ]
+    if sparams.get("bridge") in ("dm", "sc", "virtual"):
+        cmd += ["--bridge", sparams["bridge"]]
+    if sparams.get("screen_off") and sparams.get("source") == "screen":
+        cmd.append("--screen-off")
+
+    proc = None
+    err_info = {"last": "", "ready": False, "codec": ""}
+    buf = bytearray()
+    frames_sent = 0
+    initial_sent = False
+    started_at = time.time()
+    stat_at = started_at
+    stat_frames = 0
+    stat_bytes = 0
+    pending_rsm = None
+    rsh_wait_key = False
+    wlist = [fd for fd in ()]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=agent_env(apk), start_new_session=True, bufsize=0,
+        )
+        threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
+        with SCREEN_LOCK:
+            SCREEN_STATE["procs"] = [proc]
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        wlist = [fd] + ([r_wake] if r_wake is not None else []) + ([r_cli] if r_cli is not None else [])
+        last_awake_chk = time.time()
+
+        while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+            now = time.time()
+            if err_info.get("codec"):
+                SCREEN_STATE["engine"] = err_info["codec"]
+            if now - stat_at >= 1.0:
+                dt = now - stat_at
+                SCREEN_STATE["tx_fps"] = round(stat_frames / dt, 1)
+                SCREEN_STATE["tx_kbps"] = round((stat_bytes / 1024.0) / dt, 1)
+                stat_at = now
+                stat_frames = 0
+                stat_bytes = 0
+            if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+                last_awake_chk = now
+                if not screen_awake(force=False):
+                    return "sleep"
+            if pending_rsm is not None and _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT:
+                p_frame, p_w, p_h = pending_rsm
+                _send_stream_frame(handler, use_bin, "image/jpeg", p_frame, p_w, p_h, b"RSM1", 0, ws_lock=ws_lock)
+                frames_sent += 1
+                stat_frames += 1
+                stat_bytes += len(p_frame) + 12
+                pending_rsm = None
+
+            wait_s = 0.012 if pending_rsm is not None else 0.14
+            rlist, _, _ = select.select(wlist, [], [], wait_s)
+            if (r_wake is not None and r_wake in rlist) or (r_cli is not None and r_cli in rlist):
+                return "stop"
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                if frames_sent == 0 and (now - started_at) >= 3.5:
+                    SCREEN_STATE["last_err"] = err_info.get("last") or "Agent timed out waiting for first frame"
+                    break
+                if frames_sent == 0 and not initial_sent and req_codec == "jpeg" and (now - started_at) >= (0.35 if err_info["ready"] else 0.90):
+                    initial_sent = True
+                    try:
+                        ctype0, data0 = _capture_single_frame(ff, q_name)
+                        _send_stream_frame(handler, use_bin, ctype0, data0, ws_lock=ws_lock)
+                        stat_bytes += len(data0)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return "sock"
+                    except Exception:
+                        pass
+                continue
+
+            eof = False
+            while True:
+                try:
+                    chunk = os.read(fd, 131072)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    eof = True
+                    break
+                buf.extend(chunk)
+                if len(buf) > 16 * 1024 * 1024:
+                    buf.clear()
+                    break
+
+            pkts = _pop_agent_packets(buf)
+            for magic, frame, ow, oh, flags in pkts:
+                if 100 <= ow <= 4096 and 100 <= oh <= 4096:
+                    SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = ow, oh, time.time()
+                SCREEN_STATE["note"] = ""
+                if magic == "RSH1":
+                    SCREEN_STATE["engine"] = "h264-hw"
+                    is_cfg_or_key = (flags & 3) != 0
+                    if not is_cfg_or_key and (rsh_wait_key or _sock_unsent(handler) > _SOCK_UNSENT_LIMIT):
+                        rsh_wait_key = True
+                        SCREEN_STATE["tx_drops"] = int(SCREEN_STATE.get("tx_drops") or 0) + 1
+                        continue
+                    if flags & 2:
+                        rsh_wait_key = False
+                    _send_stream_frame(handler, True, "video/h264", frame, ow, oh, b"RSH1", flags, ws_lock=ws_lock)
+                    frames_sent += 1
+                    stat_frames += 1
+                    stat_bytes += len(frame) + 16
+                else:
+                    SCREEN_STATE["engine"] = "gpu"
+                    if _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT or frames_sent == 0:
+                        _send_stream_frame(handler, use_bin, "image/jpeg", frame, ow, oh, b"RSM1", 0, ws_lock=ws_lock)
+                        frames_sent += 1
+                        stat_frames += 1
+                        stat_bytes += len(frame) + 12
+                        pending_rsm = None
+                    else:
+                        if pending_rsm is not None:
+                            SCREEN_STATE["tx_drops"] = int(SCREEN_STATE.get("tx_drops") or 0) + 1
+                        pending_rsm = (frame, ow, oh)
+            if eof:
+                break
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return "sock"
+    finally:
+        _kill_proc_tree(proc)
+        with SCREEN_LOCK:
+            SCREEN_STATE["procs"] = []
+
+    if SCREEN_STATE["gen"] != my_gen:
+        return "stop"
+    rc = proc.poll() if proc else None
+    msg = err_info["last"] or ("exit %s" % rc if rc is not None else "")
+    if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
+        if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
+            SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
+    if rc == 4 and "CAMERA_REQUIRES_API_31" in msg:
+        SCREEN_STATE["note"] = msg
+        return "camera_unsupported"
+    if frames_sent == 0 or (rc == 2 and "UNSUPPORTED_DISPLAY" in msg):
+        if rc == 2 and ("UNSUPPORTED_DISPLAY" in msg or "NoSuchMethodException" in msg):
+            SCREEN_STATE["agent_unsupported"] = True
+            SCREEN_STATE["agent_unsupported_until"] = time.time() + 15.0
+        if msg:
+            SCREEN_STATE["note"] = msg
+            SCREEN_STATE["last_err"] = msg
+            audit("screen agent fallback: %s" % msg, "terminal", "warn")
+        return "fallback"
+    return "eof"
+
+
+def _run_screenrecord_ffmpeg(handler, my_gen, key, ff, q_name, sparams, r_wake, binary, ws_lock=None, r_cli=None):
+    """Tier 2: Persistent hardware screenrecord -> ffmpeg low-latency MJPEG (works over WS bin or HTTP)."""
+    if not ff or not os.path.exists("/system/bin/screenrecord"):
+        return "fallback"
+    use_bin = bool(binary or ws_lock is not None)
+    SCREEN_STATE["engine"] = "h264"
+    SCREEN_STATE["bridge"] = "screenrecord"
+    SCREEN_STATE["enc"] = "ffmpeg-mjpeg"
+    use_custom_size = True
+    sent_boot = False
+
+    while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+        if r_wake is not None or r_cli is not None:
+            watches_rw = ([r_wake] if r_wake is not None else []) + ([r_cli] if r_cli is not None else [])
+            if watches_rw:
+                rw0, _, _ = select.select(watches_rw, [], [], 0.0)
+                if rw0:
+                    return "stop"
+        if not sparams.get("screen_off") and not screen_awake(force=False):
+            return "sleep"
+        if not sent_boot and screen_awake(force=True):
+            sent_boot = True
+            try:
+                ctype0, data0 = _capture_single_frame(ff, q_name)
+                _send_stream_frame(handler, use_bin, ctype0, data0, ws_lock=ws_lock)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return "sock"
+            except Exception:
+                pass
+
+        dw, dh, _ = screen_dims(force=False)
+        short = min(dw, dh)
+        use_size_arg = use_custom_size and sparams["scale"] < short
+        if use_size_arg:
+            ratio = sparams["scale"] / float(max(1, short))
+            sw = max(256, int(round((dw * ratio) / 16.0)) * 16)
+            sh = max(256, int(round((dh * ratio) / 16.0)) * 16)
+            sr_cmd = ["/system/bin/screenrecord", "--output-format=h264", "--time-limit", "180",
+                      "--bit-rate", sparams["bps"], "--size", "%dx%d" % (sw, sh), "-"]
+        else:
+            sr_cmd = ["/system/bin/screenrecord", "--output-format=h264", "--time-limit", "180",
+                      "--bit-rate", sparams["bps"], "-"]
+
+        ff_cmd = [
+            ff, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-avioflags", "direct",
+            "-fflags", "+nobuffer+flush_packets+discardcorrupt",
+            "-flags", "low_delay",
+            "-strict", "experimental",
+            "-fpsprobesize", "0", "-probesize", "8192", "-analyzeduration", "120000",
+            "-threads", "2",
+            "-f", "h264", "-i", "pipe:0",
+            "-an", "-sn", "-dn",
+            "-vsync", "0",
+            "-threads", "2",
+        ]
+        if not use_size_arg and short > sparams["scale"]:
+            ff_cmd += ["-vf", "scale='min(%d,iw)':-2:flags=fast_bilinear" % sparams["scale"]]
+        ff_cmd += [
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", str(sparams["qv"]),
+            "-flush_packets", "1", "pipe:1",
+        ]
+
+        sr_proc = None
+        ff_proc = None
+        frames_sent = 0
+        started_at = time.time()
+        pending = None
+        sr_err = {"last": ""}
+        ff_err = {"last": ""}
+        try:
+            sr_proc = subprocess.Popen(
+                sr_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=sys_env(), start_new_session=True, bufsize=0,
+            )
+            ff_proc = subprocess.Popen(
+                ff_cmd, stdin=sr_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=mv_env(cfg().get("prefix", "")), start_new_session=True, bufsize=0,
+            )
+            sr_proc.stdout.close()
+            threading.Thread(target=_drain_stderr, args=(sr_proc.stderr, sr_err), daemon=True).start()
+            threading.Thread(target=_drain_stderr, args=(ff_proc.stderr, ff_err), daemon=True).start()
+            with SCREEN_LOCK:
+                SCREEN_STATE["procs"] = [sr_proc, ff_proc]
+            fd = ff_proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            wlist = [fd] + ([r_wake] if r_wake is not None else []) + ([r_cli] if r_cli is not None else [])
+            buf = bytearray()
+            last_awake_chk = time.time()
+
+            while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+                now = time.time()
+                if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+                    last_awake_chk = now
+                    if not screen_awake(force=False):
+                        return "sleep"
+                if pending is not None and _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT:
+                    _send_stream_frame(handler, use_bin, "image/jpeg", pending, dw, dh, b"RSM1", 0, ws_lock=ws_lock)
+                    frames_sent += 1
+                    pending = None
+
+                wait_s = 0.012 if pending is not None else 0.35
+                rlist, _, _ = select.select(wlist, [], [], wait_s)
+                if (r_wake is not None and r_wake in rlist) or (r_cli is not None and r_cli in rlist):
+                    return "stop"
+                if not rlist:
+                    if sr_proc.poll() is not None or ff_proc.poll() is not None:
+                        break
+                    if frames_sent == 0 and (now - started_at) >= 3.5:
+                        break
+                    continue
+
+                eof = False
+                while True:
+                    try:
+                        chunk = os.read(fd, 131072)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    buf.extend(chunk)
+                latest_frame = _pop_latest_jpeg(buf)
+                if latest_frame is not None:
+                    if _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT or frames_sent == 0:
+                        _send_stream_frame(handler, use_bin, "image/jpeg", latest_frame, dw, dh, b"RSM1", 0, ws_lock=ws_lock)
+                        frames_sent += 1
+                        pending = None
+                    else:
+                        pending = latest_frame
+                if eof:
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return "sock"
+        finally:
+            _kill_proc_tree(sr_proc)
+            _kill_proc_tree(ff_proc)
+            with SCREEN_LOCK:
+                SCREEN_STATE["procs"] = []
+
+        if SCREEN_STATE["gen"] != my_gen:
+            return "stop"
+        if frames_sent == 0:
+            if use_custom_size:
+                use_custom_size = False
+                continue
+            note = sr_err["last"] or ff_err["last"] or "H.264 fallback timed out"
+            if note:
+                SCREEN_STATE["note"] = note
+            return "fallback"
+    return "eof"
+
+
+def _run_persistent_raw_fallback(handler, my_gen, key, ff, sparams, r_wake, binary):
+    """Tier 3: Multi-threaded persistent ffmpeg raw-to-mjpeg pipeline (or PNG fallback)."""
+    SCREEN_STATE["engine"] = "raw" if ff else "png"
+    ff_proc = None
+    ff_dims = (0, 0)
+    last_sig = None
+    buf = bytearray()
+    env_sys = sys_env()
+    env_mv = mv_env(cfg().get("prefix", ""))
+    try:
+        while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+            if r_wake is not None:
+                rw, _, _ = select.select([r_wake], [], [], 0.0)
+                if rw:
+                    return
+            if not screen_awake(force=False):
+                return
+            t0 = time.time()
+            if ff:
+                try:
+                    r = subprocess.run(["/system/bin/screencap"], capture_output=True, env=env_sys, timeout=3)
+                    raw = r.stdout
+                    if len(raw) >= 16:
+                        fw, fh, _fmt = struct.unpack("<III", raw[:12])
+                        pixels = raw[12:12 + fw * fh * 4]
+                        if 100 <= fw <= 4096 and 100 <= fh <= 4096 and len(pixels) == fw * fh * 4:
+                            SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = fw, fh, time.time()
+                            sig = _frame_sig(pixels)
+                            if sig == last_sig:
+                                time.sleep(0.08)
+                                continue
+                            if _sock_unsent(handler) > _SOCK_UNSENT_LIMIT and last_sig is not None:
+                                time.sleep(0.025)
+                                continue
+                            if ff_proc is None or ff_proc.poll() is not None or ff_dims != (fw, fh):
+                                _kill_proc_tree(ff_proc)
+                                buf.clear()
+                                ff_cmd = [
+                                    ff, "-hide_banner", "-loglevel", "error", "-nostdin",
+                                    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "%dx%d" % (fw, fh),
+                                    "-i", "pipe:0", "-threads", "2",
+                                ]
+                                if min(fw, fh) > sparams["scale"]:
+                                    ff_cmd += ["-vf", "scale='min(%d,iw)':-2:flags=fast_bilinear" % sparams["scale"]]
+                                ff_cmd += [
+                                    "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", str(sparams["qv"]),
+                                    "-flush_packets", "1", "pipe:1",
+                                ]
+                                ff_proc = subprocess.Popen(
+                                    ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env=env_mv, start_new_session=True, bufsize=0,
+                                )
+                                os.set_blocking(ff_proc.stdout.fileno(), False)
+                                ff_dims = (fw, fh)
+                                with SCREEN_LOCK:
+                                    SCREEN_STATE["procs"] = [ff_proc]
+                            ff_proc.stdin.write(pixels)
+                            ff_proc.stdin.flush()
+                            fd = ff_proc.stdout.fileno()
+                            deadline = time.time() + 1.5
+                            frame = None
+                            while time.time() < deadline:
+                                watches = [fd] + ([r_wake] if r_wake is not None else [])
+                                rl, _, _ = select.select(watches, [], [], 0.25)
+                                if r_wake is not None and r_wake in rl:
+                                    return
+                                if fd in rl:
+                                    eof_ff = False
+                                    while True:
+                                        try:
+                                            chunk = os.read(fd, 65536)
+                                        except BlockingIOError:
+                                            break
+                                        if not chunk:
+                                            eof_ff = True
+                                            break
+                                        buf.extend(chunk)
+                                    frame = _pop_latest_jpeg(buf)
+                                    if frame is not None or eof_ff:
+                                        break
+                            if frame is not None:
+                                _send_stream_frame(handler, binary, "image/jpeg", frame, fw, fh)
+                                last_sig = sig
+                            elapsed = time.time() - t0
+                            time.sleep(max(0.015, (1.0 / max(5, sparams["fps"])) - elapsed))
+                            continue
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                except subprocess.SubprocessError:
+                    _kill_proc_tree(ff_proc)
+                    ff_proc = None
+            try:
+                r2 = subprocess.run(["/system/bin/screencap", "-p"], capture_output=True, env=env_sys, timeout=4)
+                png = r2.stdout
+                if len(png) > 24 and png[:8] == b"\x89PNG\r\n\x1a\n":
+                    pw = ph = 0
+                    try:
+                        pw, ph = struct.unpack(">II", png[16:24])
+                        if 100 <= pw <= 4096 and 100 <= ph <= 4096:
+                            SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["geo_at"] = pw, ph, time.time()
+                    except struct.error:
+                        pass
+                    sig = _frame_sig(png)
+                    if sig != last_sig or last_sig is None:
+                        _send_stream_frame(handler, binary, "image/png", png, pw, ph)
+                        last_sig = sig
+                    else:
+                        time.sleep(0.14)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            except Exception:
+                time.sleep(0.25)
+            time.sleep(0.15)
+    finally:
+        _kill_proc_tree(ff_proc)
+        with SCREEN_LOCK:
+            SCREEN_STATE["procs"] = []
+
+
+def stream_screen(handler, key, q_name, binary=False, cg=0, override=None):
+    term_check(key)
+    if q_name not in SCREEN_PRESETS:
+        q_name = "balanced"
+    sparams = _resolve_stream_params(q_name, load_screen_cfg(), override)
+    with SCREEN_LOCK:
+        SCREEN_STATE["gen"] += 1
+        my_gen = SCREEN_STATE["gen"]
+        try:
+            SCREEN_STATE["cg"] = int(cg or 0)
+        except (TypeError, ValueError):
+            SCREEN_STATE["cg"] = 0
+        ww = SCREEN_STATE.get("wake_w")
+        old_procs = list(SCREEN_STATE.get("procs") or [])
+    if ww is not None:
+        try:
+            os.write(ww, b"x")
+        except OSError:
+            pass
+    for p in old_procs:
+        _kill_proc_tree(p)
+
+    now_a = time.time()
+    if now_a - SCREEN_STATE["last_audit"] >= 30.0:
+        SCREEN_STATE["last_audit"] = now_a
+        audit("remote screen streaming (%s %sp %dfps %s)" % (sparams["source"], sparams["size"], sparams["fps"], sparams["codec"]), "terminal")
+
+    if not STREAM_RUN_LOCK.acquire(timeout=4.0):
+        handler.err(503, "Previous stream busy, retrying")
+        return
+
+    r_wake = w_wake = None
+    try:
+        if SCREEN_STATE["gen"] != my_gen:
+            return
+        r_wake, w_wake = os.pipe()
+        os.set_blocking(r_wake, False)
+        with SCREEN_LOCK:
+            SCREEN_STATE["wake_w"] = w_wake
+
+        handler.send_response(200)
+        if binary:
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("X-Accel-Buffering", "no")
+        else:
+            handler.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        handler.send_header("Pragma", "no-cache")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        try:
+            handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+        except OSError:
+            pass
+
+        apk = screen_apk()
+        ff = screen_ffmpeg()
+        has_sr = os.path.exists("/system/bin/screenrecord")
+        want_mjpeg_only = sparams["codec"] == "mjpeg"
+        use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0) and not want_mjpeg_only
+        use_sr = bool(ff and has_sr)
+        use_custom_size = True
+        sent_boot = False
+
+        while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+            if not sparams.get("screen_off") and not screen_awake(force=False):
+                return
+            if use_gpu:
+                res = _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, binary)
+                if res in ("stop", "sleep", "sock", "camera_unsupported"):
+                    return
+                if res == "fallback":
+                    use_gpu = False
+                continue
+
+            if use_sr:
+                res_sr = _run_screenrecord_ffmpeg(handler, my_gen, key, ff, q_name, sparams, r_wake, binary)
+                if res_sr in ("stop", "sleep", "sock"):
+                    return
+                use_sr = False
+            else:
+                _run_persistent_raw_fallback(handler, my_gen, key, ff, sparams, r_wake, binary)
+                return
+    finally:
+        with SCREEN_LOCK:
+            if SCREEN_STATE.get("wake_w") == w_wake:
+                SCREEN_STATE["wake_w"] = None
+            SCREEN_STATE["procs"] = []
+            SCREEN_STATE["engine"] = ""
+            SCREEN_STATE["bridge"] = ""
+            SCREEN_STATE["enc"] = ""
+        for fd_x in (r_wake, w_wake):
+            if fd_x is not None:
+                try:
+                    os.close(fd_x)
+                except OSError:
+                    pass
+        STREAM_RUN_LOCK.release()
+
+
+def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
+    """Zero-copy hardware H.264 fragmented MP4 (fMP4) passthrough for browser MSE playback.
+    Works on plain HTTP LAN (no HTTPS required) at 30-60 FPS with minimal CPU and bandwidth.
+    """
+    term_check(key)
+    if q_name not in SCREEN_PRESETS:
+        q_name = "balanced"
+    sparams = _resolve_stream_params(q_name, load_screen_cfg(), override)
+    apk = screen_apk()
+    if not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0):
+        handler.err(503, "Hardware H.264 agent unavailable")
+        return
+
+    with SCREEN_LOCK:
+        SCREEN_STATE["gen"] += 1
+        my_gen = SCREEN_STATE["gen"]
+        try:
+            SCREEN_STATE["cg"] = int(cg or 0)
+        except (TypeError, ValueError):
+            SCREEN_STATE["cg"] = 0
+        ww = SCREEN_STATE.get("wake_w")
+        old_procs = list(SCREEN_STATE.get("procs") or [])
+    if ww is not None:
+        try:
+            os.write(ww, b"x")
+        except OSError:
+            pass
+    for p in old_procs:
+        _kill_proc_tree(p)
+
+    now_a = time.time()
+    if now_a - SCREEN_STATE["last_audit"] >= 30.0:
+        SCREEN_STATE["last_audit"] = now_a
+        audit("remote screen MSE H.264 (%s %sp %dfps)" % (sparams["source"], sparams["size"], sparams["fps"]), "terminal")
+
+    if not STREAM_RUN_LOCK.acquire(timeout=4.0):
+        handler.err(503, "Previous stream busy, retrying")
+        return
+
+    r_wake = w_wake = proc = None
+    err_info = {"last": "", "ready": False, "codec": ""}
+    try:
+        if SCREEN_STATE["gen"] != my_gen:
+            return
+        r_wake, w_wake = os.pipe()
+        os.set_blocking(r_wake, False)
+        with SCREEN_LOCK:
+            SCREEN_STATE["wake_w"] = w_wake
+            SCREEN_STATE["engine"] = "h264-mse"
+
+        cmd = [
+            agent_bin(), "/", "com.example.remote.ScreenAgent",
+            "--size", str(sparams["size"]),
+            "--fps", str(sparams["fps"]),
+            "--bitrate", str(sparams["bitrate"]),
+            "--codec", "h264",
+            "--container", "fmp4",
+            "--source", str(sparams["source"]),
+            "--jpgq", str(sparams["jpgq"]),
+        ]
+        if sparams.get("bridge") in ("dm", "sc", "virtual"):
+            cmd += ["--bridge", sparams["bridge"]]
+        if sparams.get("screen_off") and sparams.get("source") == "screen":
+            cmd.append("--screen-off")
+
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=agent_env(apk), start_new_session=True, bufsize=0,
+        )
+        threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
+        with SCREEN_LOCK:
+            SCREEN_STATE["procs"] = [proc]
+
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+
+        # Wait up to 3.2s for the first ftyp+moov bytes (early abort on process exit).
+        first_chunk = b""
+        deadline = time.time() + 3.2
+        while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
+            rl, _, _ = select.select([fd, r_wake], [], [], 0.15)
+            if r_wake in rl:
+                return
+            if rl:
+                try:
+                    c0 = os.read(fd, 131072)
+                except BlockingIOError:
+                    c0 = b""
+                if c0:
+                    first_chunk = c0
+                    break
+                if proc.poll() is not None:
+                    break
+            elif proc.poll() is not None:
+                break
+
+        if not first_chunk:
+            rc = proc.poll()
+            msg = err_info["last"] or ("exit %s" % rc if rc is not None else "no data")
+            SCREEN_STATE["note"] = msg
+            SCREEN_STATE["last_err"] = msg
+            if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
+                if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
+                    SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
+            if rc == 2 and ("UNSUPPORTED_DISPLAY" in msg or "NoSuchMethodException" in msg):
+                SCREEN_STATE["agent_unsupported"] = True
+                SCREEN_STATE["agent_unsupported_until"] = time.time() + 15.0
+            if rc == 4 and "CAMERA_REQUIRES_API_31" in msg:
+                handler.err(400, msg)
+                return
+            handler.err(503, "H.264 MSE unavailable: %s" % msg)
+            return
+
+        handler.send_response(200)
+        handler.send_header("Content-Type", "video/mp4")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        handler.send_header("Pragma", "no-cache")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        try:
+            handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+        except OSError:
+            pass
+
+        SCREEN_STATE["note"] = ""
+        SCREEN_STATE["tx_fps"] = 0.0
+        SCREEN_STATE["tx_kbps"] = 0.0
+        SCREEN_STATE["tx_drops"] = 0
+        stat_at = time.time()
+        stat_frames = first_chunk.count(b"moof")
+        stat_bytes = len(first_chunk)
+        handler.wfile.write(first_chunk)
+        handler.wfile.flush()
+        last_awake_chk = time.time()
+
+        while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+            now = time.time()
+            if now - stat_at >= 1.0:
+                dt = max(0.2, now - stat_at)
+                SCREEN_STATE["tx_fps"] = round(stat_frames / dt, 1)
+                SCREEN_STATE["tx_kbps"] = round((stat_bytes / 1024.0) / dt, 1)
+                stat_at = now
+                stat_frames = 0
+                stat_bytes = 0
+            if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+                last_awake_chk = now
+                if not screen_awake(force=False):
+                    return
+            rl, _, _ = select.select([fd, r_wake], [], [], 0.35)
+            if r_wake in rl:
+                return
+            if not rl:
+                if proc.poll() is not None:
+                    break
+                continue
+            eof = False
+            while True:
+                try:
+                    chunk = os.read(fd, 131072)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    eof = True
+                    break
+                stat_bytes += len(chunk)
+                stat_frames += chunk.count(b"moof")
+                handler.wfile.write(chunk)
+            handler.wfile.flush()
+            if eof:
+                break
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return
+    finally:
+        _kill_proc_tree(proc)
+        with SCREEN_LOCK:
+            if SCREEN_STATE.get("wake_w") == w_wake:
+                SCREEN_STATE["wake_w"] = None
+            SCREEN_STATE["procs"] = []
+            SCREEN_STATE["engine"] = ""
+            SCREEN_STATE["bridge"] = ""
+            SCREEN_STATE["enc"] = ""
+        for fd_x in (r_wake, w_wake):
+            if fd_x is not None:
+                try:
+                    os.close(fd_x)
+                except OSError:
+                    pass
+        STREAM_RUN_LOCK.release()
+
+
+def _start_ws_reader(handler, ws_lock, w_cli):
+    def _pump():
+        try:
+            while True:
+                op, payload = _ws_read_message(handler.rfile, 65536)
+                if op is None or op == 0x8:
+                    try:
+                        _ws_send_frame(handler.wfile, 0x8, b"", ws_lock)
+                    except OSError:
+                        pass
+                    break
+                if op == 0x9:
+                    try:
+                        _ws_send_frame(handler.wfile, 0xA, payload, ws_lock)
+                    except OSError:
+                        break
+        except Exception:
+            pass
+        finally:
+            try:
+                os.write(w_cli, b"c")
+            except OSError:
+                pass
+    threading.Thread(target=_pump, daemon=True).start()
+
+
+def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
+    """Full-duplex binary WebSocket video stream for MSE fMP4 or RSH1/RSM1 packets."""
+    term_check(key)
+    if q_name not in SCREEN_PRESETS:
+        q_name = "balanced"
+    sparams = _resolve_stream_params(q_name, load_screen_cfg(), override)
+    is_mse = (mode == "mse")
+    apk = screen_apk()
+    ff = screen_ffmpeg()
+    if is_mse and (not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0)):
+        if (handler.headers.get("Upgrade") or "").strip().lower() == "websocket" and _ws_handshake(handler):
+            try:
+                _ws_send_frame(handler.wfile, 0x1, json.dumps({"type": "err", "fallback": "gpu", "msg": "Hardware H.264 agent unavailable"}))
+                _ws_send_frame(handler.wfile, 0x8, b"")
+            except OSError:
+                pass
+        else:
+            handler.err(503, "Hardware H.264 agent unavailable")
+        return
+
+    with SCREEN_LOCK:
+        SCREEN_STATE["gen"] += 1
+        my_gen = SCREEN_STATE["gen"]
+        try:
+            SCREEN_STATE["cg"] = int(cg or 0)
+        except (TypeError, ValueError):
+            SCREEN_STATE["cg"] = 0
+        ww = SCREEN_STATE.get("wake_w")
+        old_procs = list(SCREEN_STATE.get("procs") or [])
+    if ww is not None:
+        try:
+            os.write(ww, b"x")
+        except OSError:
+            pass
+    for p in old_procs:
+        _kill_proc_tree(p)
+
+    now_a = time.time()
+    if now_a - SCREEN_STATE["last_audit"] >= 30.0:
+        SCREEN_STATE["last_audit"] = now_a
+        audit("remote screen WS %s (%s %sp %dfps)" % ("MSE" if is_mse else sparams["codec"], sparams["source"], sparams["size"], sparams["fps"]), "terminal")
+
+    if not STREAM_RUN_LOCK.acquire(timeout=4.0):
+        handler.err(503, "Previous stream busy, retrying")
+        return
+
+    r_wake = w_wake = r_cli = w_cli = proc = None
+    try:
+        if SCREEN_STATE["gen"] != my_gen:
+            return
+        r_wake, w_wake = os.pipe()
+        os.set_blocking(r_wake, False)
+        r_cli, w_cli = os.pipe()
+        os.set_blocking(r_cli, False)
+        ws_lock = threading.Lock()
+        with SCREEN_LOCK:
+            SCREEN_STATE["wake_w"] = w_wake
+
+        if is_mse:
+            if not _ws_handshake(handler):
+                return
+            _start_ws_reader(handler, ws_lock, w_cli)
+            with SCREEN_LOCK:
+                SCREEN_STATE["engine"] = "h264-mse"
+                SCREEN_STATE["bridge"] = ""
+                SCREEN_STATE["enc"] = ""
+                SCREEN_STATE["tx_fps"] = 0.0
+                SCREEN_STATE["tx_kbps"] = 0.0
+                SCREEN_STATE["tx_drops"] = 0
+            err_info = {"last": "", "ready": False, "codec": ""}
+            cmd = [
+                agent_bin(), "/", "com.example.remote.ScreenAgent",
+                "--size", str(sparams["size"]),
+                "--fps", str(sparams["fps"]),
+                "--bitrate", str(sparams["bitrate"]),
+                "--codec", "h264",
+                "--container", "fmp4",
+                "--source", str(sparams["source"]),
+                "--jpgq", str(sparams["jpgq"]),
+            ]
+            if sparams.get("bridge") in ("dm", "sc", "virtual"):
+                cmd += ["--bridge", sparams["bridge"]]
+            if sparams.get("screen_off") and sparams.get("source") == "screen":
+                cmd.append("--screen-off")
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=agent_env(apk), start_new_session=True, bufsize=0,
+            )
+            threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
+            with SCREEN_LOCK:
+                SCREEN_STATE["procs"] = [proc]
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+
+            first_chunk = bytearray()
+            deadline = time.time() + 3.2
+            while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
+                rl, _, _ = select.select([fd, r_wake, r_cli], [], [], 0.15)
+                if r_wake in rl or r_cli in rl:
+                    return
+                if rl:
+                    got_any = False
+                    while True:
+                        try:
+                            c0 = os.read(fd, 131072)
+                        except BlockingIOError:
+                            break
+                        if not c0:
+                            break
+                        first_chunk.extend(c0)
+                        got_any = True
+                    if got_any:
+                        break
+                    if proc.poll() is not None:
+                        break
+                elif proc.poll() is not None:
+                    break
+
+            if not first_chunk:
+                rc = proc.poll()
+                msg = err_info["last"] or ("exit %s" % rc if rc is not None else "no data")
+                SCREEN_STATE["note"] = msg
+                SCREEN_STATE["last_err"] = msg
+                if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
+                    if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
+                        SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
+                if rc == 2 and ("UNSUPPORTED_DISPLAY" in msg or "NoSuchMethodException" in msg):
+                    SCREEN_STATE["agent_unsupported"] = True
+                    SCREEN_STATE["agent_unsupported_until"] = time.time() + 15.0
+                fb_mode = "none" if (rc == 4 and "CAMERA_REQUIRES_API_31" in msg) else "gpu"
+                try:
+                    _ws_send_frame(handler.wfile, 0x1, json.dumps({
+                        "type": "err",
+                        "fallback": fb_mode,
+                        "msg": "H.264 MSE unavailable: %s" % msg,
+                    }), ws_lock)
+                    _ws_send_frame(handler.wfile, 0x8, b"", ws_lock)
+                except OSError:
+                    pass
+                return
+
+            SCREEN_STATE["note"] = ""
+            _ws_send_frame(handler.wfile, 0x2, bytes(first_chunk), ws_lock)
+            last_awake_chk = time.time()
+            stat_at = last_awake_chk
+            stat_frames = bytes(first_chunk).count(b"moof")
+            stat_bytes = len(first_chunk)
+            batch = bytearray()
+
+            while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+                now = time.time()
+                if now - stat_at >= 1.0:
+                    dt = max(0.2, now - stat_at)
+                    SCREEN_STATE["tx_fps"] = round(stat_frames / dt, 1)
+                    SCREEN_STATE["tx_kbps"] = round((stat_bytes / 1024.0) / dt, 1)
+                    stat_at = now
+                    stat_frames = 0
+                    stat_bytes = 0
+                if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+                    last_awake_chk = now
+                    if not screen_awake(force=False):
+                        return
+                rl, _, _ = select.select([fd, r_wake, r_cli], [], [], 0.30)
+                if r_wake in rl or r_cli in rl:
+                    return
+                if not rl:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                eof = False
+                batch.clear()
+                while True:
+                    try:
+                        chunk = os.read(fd, 131072)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    batch.extend(chunk)
+                    stat_bytes += len(chunk)
+                    stat_frames += chunk.count(b"moof")
+                    if len(batch) >= 131072:
+                        _ws_send_frame(handler.wfile, 0x2, bytes(batch), ws_lock)
+                        batch.clear()
+                if batch:
+                    _ws_send_frame(handler.wfile, 0x2, bytes(batch), ws_lock)
+                    batch.clear()
+                if eof:
+                    break
+        else:
+            if not _ws_handshake(handler):
+                return
+            _start_ws_reader(handler, ws_lock, w_cli)
+            use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0) and sparams["codec"] != "mjpeg"
+            use_sr = bool(ff and os.path.exists("/system/bin/screenrecord"))
+            while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
+                rw_chk, _, _ = select.select([r_wake, r_cli], [], [], 0.0)
+                if rw_chk:
+                    return
+                if not sparams.get("screen_off") and not screen_awake(force=False):
+                    return
+                if use_gpu:
+                    res = _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, True, ws_lock=ws_lock, r_cli=r_cli)
+                    if res in ("stop", "sleep", "sock", "camera_unsupported"):
+                        return
+                    if res == "fallback":
+                        use_gpu = False
+                    continue
+                if use_sr:
+                    res_sr = _run_screenrecord_ffmpeg(handler, my_gen, key, ff, q_name, sparams, r_wake, True, ws_lock=ws_lock, r_cli=r_cli)
+                    if res_sr in ("stop", "sleep", "sock"):
+                        return
+                    use_sr = False
+                    continue
+                # Tier 4 final fallback: single-frame capture over binary WS packets
+                SCREEN_STATE["engine"] = "raw" if ff else "png"
+                ctypes, data = _capture_single_frame(ff, q_name)
+                fw, fh, _ = _fast_dims()
+                pkt = _build_stream_packet(data, fw, fh, b"RSM1", 0)
+                _ws_send_frame(handler.wfile, 0x2, pkt, ws_lock)
+                rw2, _, _ = select.select([r_wake, r_cli], [], [], max(0.04, 1.0 / max(5, sparams["fps"])))
+                if rw2:
+                    return
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        return
+    finally:
+        _kill_proc_tree(proc)
+        with SCREEN_LOCK:
+            if SCREEN_STATE.get("wake_w") == w_wake:
+                SCREEN_STATE["wake_w"] = None
+            SCREEN_STATE["procs"] = []
+            SCREEN_STATE["engine"] = ""
+            SCREEN_STATE["bridge"] = ""
+            SCREEN_STATE["enc"] = ""
+        for fd_x in (r_wake, w_wake, r_cli, w_cli):
+            if fd_x is not None:
+                try:
+                    os.close(fd_x)
+                except OSError:
+                    pass
+        STREAM_RUN_LOCK.release()
+
+
+def ws_screen_ctrl(handler, key):
+    """Persistent bidirectional WebSocket for sub-2ms touch, drag, keyboard, and clipboard input."""
+    term_check(key)
+    if not _ws_handshake(handler):
+        return
+    ws_lock = threading.Lock()
+    try:
+        handler.connection.settimeout(45.0)
+    except OSError:
+        pass
+    try:
+        _ws_send_frame(handler.wfile, 0x1, json.dumps({
+            "type": "ready",
+            "seconds_left": term_left(key),
+            "awake": SCREEN_STATE["awake"],
+            "live_drag": True,
+        }), ws_lock)
+        last_pong = time.time()
+        while True:
+            try:
+                op, payload = _ws_read_message(handler.rfile, 65536)
+            except (socket.timeout, TimeoutError):
+                if not term_enabled() or term_left(key) <= 0:
+                    _ws_send_frame(handler.wfile, 0x1, json.dumps({"type": "locked"}), ws_lock)
+                    _ws_send_frame(handler.wfile, 0x8, b"", ws_lock)
+                    return
+                _ws_send_frame(handler.wfile, 0x9, b"hb", ws_lock)
+                continue
+            if op is None or op == 0x8:
+                try:
+                    _ws_send_frame(handler.wfile, 0x8, b"", ws_lock)
+                except OSError:
+                    pass
+                return
+            if op == 0x9:
+                _ws_send_frame(handler.wfile, 0xA, payload, ws_lock)
+                continue
+            if op == 0xA:
+                continue
+            if not term_enabled() or term_left(key) <= 0:
+                _ws_send_frame(handler.wfile, 0x1, json.dumps({"type": "locked"}), ws_lock)
+                _ws_send_frame(handler.wfile, 0x8, b"", ws_lock)
+                return
+            try:
+                d = json.loads(payload.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            kind = str(d.get("type") or "")
+            if kind == "ping":
+                _ws_send_frame(handler.wfile, 0x1, json.dumps({
+                    "type": "pong",
+                    "seconds_left": term_left(key),
+                    "awake": SCREEN_STATE["awake"],
+                    "live_drag": bool(INPUT_AGENT.get("ready") or INPUT_AGENT.get("proc")),
+                }), ws_lock)
+                continue
+            res = screen_input(key, d)
+            now = time.time()
+            if kind != "move" or (now - last_pong) >= 2.0:
+                last_pong = now
+                _ws_send_frame(handler.wfile, 0x1, json.dumps({
+                    "type": "ack",
+                    "kind": kind,
+                    "live_drag": bool(res.get("live_drag")),
+                    "awake": bool(res.get("awake", SCREEN_STATE["awake"])),
+                    "seconds_left": int(res.get("seconds_left", term_left(key))),
+                }), ws_lock)
+    except (BrokenPipeError, ConnectionResetError, OSError, PermissionError):
+        try:
+            _ws_send_frame(handler.wfile, 0x1, json.dumps({"type": "locked"}), ws_lock)
+        except OSError:
+            pass
+        return
+
+
+def _format_agent_input_line(kind, w, h, d):
+    def clamp_px(norm, limit):
+        nv = max(0.0, min(1.0, float(norm)))
+        return max(0, min(limit - 1, int(round(nv * (limit - 1)))))
+
+    if kind == "down":
+        px, py = clamp_px(d.get("x", 0.5), w), clamp_px(d.get("y", 0.5), h)
+        return "D %d %d\n" % (px, py), (px, py)
+    if kind == "move":
+        px, py = clamp_px(d.get("x", 0.5), w), clamp_px(d.get("y", 0.5), h)
+        return "M %d %d\n" % (px, py), (px, py)
+    if kind == "up":
+        px, py = clamp_px(d.get("x", 0.5), w), clamp_px(d.get("y", 0.5), h)
+        return "U %d %d\n" % (px, py), (px, py)
+    if kind == "tap":
+        px, py = clamp_px(d.get("x", 0.5), w), clamp_px(d.get("y", 0.5), h)
+        return "C %d %d\n" % (px, py), (px, py)
+    if kind == "swipe":
+        px1, py1 = clamp_px(d.get("x1", 0.5), w), clamp_px(d.get("y1", 0.5), h)
+        px2, py2 = clamp_px(d.get("x2", 0.5), w), clamp_px(d.get("y2", 0.5), h)
+        ms = max(40, min(1500, int(d.get("ms") or 180)))
+        return "S %d %d %d %d %d\n" % (px1, py1, px2, py2, ms), (px1, py1, px2, py2, ms)
+    if kind == "key":
+        kname = str(d.get("key") or "").lower()
+        code = SCREEN_KEYS.get(kname)
+        if not code:
+            raise ValueError("Unsupported key")
+        return "K %s\n" % code, (kname, code)
+    if kind == "text":
+        txt = str(d.get("text") or "")[:300].replace("\r\n", "\n").replace("\r", "\n")
+        if not txt:
+            return "", txt
+        b64 = base64.b64encode(txt.encode("utf-8")).decode("ascii")
+        return "T %s\n" % b64, txt
+    raise ValueError("Unknown screen input type")
+
+
+def _readline_fd(fd, timeout_s):
+    deadline = time.time() + timeout_s
+    buf = bytearray()
+    while time.time() < deadline:
+        rem = max(0.01, deadline - time.time())
+        rl, _, _ = select.select([fd], [], [], rem)
+        if not rl:
+            break
+        chunk = os.read(fd, 512)
+        if not chunk:
+            return ""
+        buf.extend(chunk)
+        nl = buf.find(b"\n")
+        if nl >= 0:
+            return buf[:nl].decode("utf-8", "replace").strip()
+    return ""
+
+
+def _send_via_input_agent(line, allow_spawn=True):
+    apk = screen_apk()
+    if not apk:
+        return False
+    now = time.time()
+    with INPUT_LOCK:
+        if now < INPUT_AGENT.get("dead_until", 0.0):
+            return False
+        proc = INPUT_AGENT.get("proc")
+        if proc is not None and proc.poll() is not None:
+            _kill_proc_tree(proc)
+            proc = None
+            INPUT_AGENT["proc"] = None
+            INPUT_AGENT["ready"] = False
+        if proc is None:
+            if not allow_spawn:
+                return False
+            try:
+                proc = subprocess.Popen(
+                    [agent_bin(), "/", "com.example.remote.ScreenAgent", "--input"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=agent_env(apk), start_new_session=True, bufsize=0,
+                )
+                ready = _readline_fd(proc.stdout.fileno(), 2.2)
+                if ready != "READY":
+                    _kill_proc_tree(proc)
+                    INPUT_AGENT["dead_until"] = time.time() + 60.0
+                    return False
+                INPUT_AGENT["proc"] = proc
+                INPUT_AGENT["ready"] = True
+            except OSError:
+                INPUT_AGENT["dead_until"] = time.time() + 60.0
+                return False
+        try:
+            proc.stdin.write(line.encode("utf-8"))
+            proc.stdin.flush()
+            INPUT_AGENT["last_used"] = time.time()
+            resp = _readline_fd(proc.stdout.fileno(), 1.8)
+            if resp == "OK":
+                return True
+            if resp.startswith("ERR no_kcm"):
+                return False
+        except OSError:
+            pass
+        _kill_proc_tree(proc)
+        INPUT_AGENT["proc"] = None
+        INPUT_AGENT["ready"] = False
+        return False
+
+
+def screen_input(key, d):
+    term_check(key)
+    term_touch(key)
+    kind = str(d.get("type") or "")
+    w, h, rot = _fast_dims()
+    line, parsed = _format_agent_input_line(kind, w, h, d)
+    if kind == "text" and not parsed:
+        return {"ok": True, "w": w, "h": h, "rot": rot, "awake": screen_awake(force=False), "seconds_left": term_left(key)}
+
+    # Fast path (<2ms): persistent ScreenAgent --input daemon
+    used_agent = False
+    if kind == "move":
+        used_agent = _send_via_input_agent(line, allow_spawn=False)
+        return {"ok": True, "live_drag": used_agent, "w": w, "h": h, "rot": rot,
+                "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
+
+    if kind in ("down", "up"):
+        used_agent = _send_via_input_agent(line, allow_spawn=(kind == "down"))
+        if used_agent:
+            return {"ok": True, "live_drag": True, "w": w, "h": h, "rot": rot,
+                    "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
+        if kind == "down":
+            return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+                    "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
+        # If down missed daemon somehow, fall back to a tap on up
+        px, py = parsed
+        subprocess.run(["/system/bin/input", "tap", str(px), str(py)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=sys_env(), timeout=4)
+        return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+                "awake": screen_awake(force=False), "seconds_left": term_left(key)}
+
+    if line and _send_via_input_agent(line, allow_spawn=True):
+        if kind == "key" and parsed[0] == "power":
+            SCREEN_STATE["awake_at"] = 0.0
+            audit("remote screen key: power", "terminal")
+        return {"ok": True, "live_drag": True, "w": w, "h": h, "rot": rot,
+                "awake": screen_awake(force=(kind == "key")), "seconds_left": term_left(key)}
+
+    # Legacy shell fallback (/system/bin/input)
+    env = sys_env()
+    if kind == "tap":
+        px, py = parsed
+        subprocess.run(["/system/bin/input", "tap", str(px), str(py)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
+    elif kind == "swipe":
+        px1, py1, px2, py2, ms = parsed
+        subprocess.run(["/system/bin/input", "swipe", str(px1), str(py1), str(px2), str(py2), str(ms)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
+    elif kind == "key":
+        kname, code = parsed
+        subprocess.run(["/system/bin/input", "keyevent", code],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
+        if kname == "power":
+            SCREEN_STATE["awake_at"] = 0.0
+            audit("remote screen key: power", "terminal")
+    elif kind == "text":
+        lines = parsed.split("\n")
+        for idx, seg in enumerate(lines):
+            clean_line = "".join(ch for ch in seg if 32 <= ord(ch) <= 126)
+            if clean_line:
+                encoded = clean_line.replace("%", "").replace(" ", "%s")
+                if encoded:
+                    subprocess.run(["/system/bin/input", "text", encoded],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=6)
+            if idx < len(lines) - 1:
+                subprocess.run(["/system/bin/input", "keyevent", "66"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
+    return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+            "awake": screen_awake(force=(kind == "key")), "seconds_left": term_left(key)}
 
 
 # ---------------------------------------------------------------- web page logins (File Browser)
@@ -2353,8 +5275,13 @@ def fb_port_open():
 def fb_env():
     c = cfg()
     e = dict(os.environ)
-    e.update(LD_LIBRARY_PATH=os.path.join(c["prefix"], "lib"), HOME=c.get("web_dir") or DIR,
-             TMPDIR=os.path.join(c["prefix"], "tmp"))
+    if os.path.exists("/etc/alpine-release"):
+        e.pop("LD_LIBRARY_PATH", None)
+        e.pop("LD_PRELOAD", None)
+        e.update(HOME=c.get("web_dir") or DIR, TMPDIR="/tmp")
+    else:
+        e.update(LD_LIBRARY_PATH=os.path.join(c["prefix"], "lib"), HOME=c.get("web_dir") or DIR,
+                 TMPDIR=os.path.join(c["prefix"], "tmp"))
     return e
 
 
@@ -2374,4 +5301,5151 @@ def fb_stop():
     kill_name("filebrowser", signal.SIGKILL)
     time.sleep(1)
     if fb_port_open():
-        raise FBError("could
+        raise FBError("couldn't stop the web page for a moment to change its users")
+
+
+def fb_start():
+    c = cfg()
+    with open(c.get("web_log") or os.devnull, "ab") as lg:
+        subprocess.Popen([c["fb_bin"], "--database", c["fb_db"]], stdin=subprocess.DEVNULL, stdout=lg,
+                         stderr=subprocess.STDOUT, start_new_session=True, env=fb_env())
+    for _ in range(40):
+        if fb_port_open():
+            FBTOK[0] = ""
+            return
+        time.sleep(0.25)
+    raise FBError("the web page didn't come back up after the change -- run: smb start")
+
+
+def fb_flags(scope, perm, lock=True):
+    f = ["--scope", scope] + ["--perm.%s=%s" % (k, "true" if perm[k] else "false") for k in PERM_KEYS]
+    return f + (["--lockPassword=true"] if lock else [])
+
+
+def fb_apply_cli(name, u, password=None):
+    notes = []
+    scope = web_target(name, u, notes)
+    perm = fb_perm(web_kind(u))
+    with FBCLI:
+        fb_stop()
+        try:
+            for lock in (True, False):          # --lockPassword isn't known to very old versions
+                fl = fb_flags(scope, perm, lock)
+                if password:
+                    ok, out = fb_cli("users", "add", name, password, *fl)
+                    if not ok:
+                        ok, out2 = fb_cli("users", "update", name, "--password", password, *fl)
+                        out = out if "unknown flag" in out else out2
+                else:
+                    ok, out = fb_cli("users", "update", name, *fl)
+                    if not ok and "unknown flag" not in out:
+                        return notes + ["%s has no web login yet -- set a password to create it." % name]
+                if ok:
+                    return notes
+                if "unknown flag" not in out:
+                    break
+            raise FBError("File Browser's command line refused: %s" % out.strip()[:200])
+        finally:
+            fb_start()
+
+
+def fb_remove_cli(name):
+    with FBCLI:
+        fb_stop()
+        try:
+            fb_cli("users", "rm", name)
+        finally:
+            fb_start()
+
+
+def fb_apply(name, u, password=None):
+    """Make this extra user's web login match the saved settings. Returns a list of warnings."""
+    if fb_backend() == "quantum":
+        return qb_apply(name, u, password)
+    try:
+        return fb_apply_rest(name, u, password)
+    except FBError as e:
+        audit("web page HTTP interface failed for %s (%s) -- trying File Browser's command line" % (name, e), "web", "warn")
+        try:
+            return fb_apply_cli(name, u, password)
+        except FBError as e2:
+            raise FBError("%s | command line: %s" % (e, e2))
+
+
+def fb_remove(name):
+    """Delete this user's web login and its folder of links (the real folders are never touched)."""
+    c = cfg()
+    base = os.path.join(c.get("share_path") or STORAGE + "/emulated/0", ".a30s-web", name)
+    if os.path.isdir(base) and not os.path.islink(base):
+        shutil.rmtree(base, ignore_errors=True)
+    if fb_backend() == "quantum":
+        return qb_remove(name)
+    if fb_backend() != "filebrowser":
+        return
+    try:
+        fb_remove_rest(name)
+    except FBError as e:
+        audit("web page HTTP interface failed deleting %s (%s) -- trying File Browser's command line" % (name, e), "web", "warn")
+        fb_remove_cli(name)
+
+
+def web_diag():
+    """Prints exactly what the web page answers (used by the self-test when something is wrong)."""
+    c = cfg()
+    print("web page program: %r   File Browser binary: %s" % (fb_backend(), "found" if c.get("fb_bin") and os.path.exists(c["fb_bin"]) else "MISSING"))
+    print("helper account: %s, its password is stored: %s" % (c.get("fb_user") or "(none)", "yes" if c.get("fb_pass") else "NO"))
+    try:
+        fb_login()
+        print("helper login: ok")
+        names = ", ".join(sorted(str(x.get("username")) for x in fb_list()))
+        print("users on the web page: " + names)
+    except FBError as e:
+        print("helper login/list FAILED: %s" % e)
+        return
+    probe = {"username": "zzdiag", "password": "diagpass-123456", "scope": "/", "locale": "en", "lockPassword": True,
+             "viewMode": "mosaic", "commands": [], "rules": [], "perm": fb_perm("ro"),
+             "sorting": {"by": "name", "asc": True}}
+    try:
+        old = fb_find(fb_list(), "zzdiag")
+        if old:
+            fb_call("DELETE", "/api/users/%s" % old["id"])
+        st, body = fb_call("POST", "/api/users", {"what": "user", "which": [], "data": probe})
+        print("create a test user over HTTP: HTTP %d  %s" % (st, body.strip()[:160]))
+        ex = fb_find(fb_list(), "zzdiag")
+        if ex:
+            st, body = _fb_raw("POST", "/api/login", {"username": "zzdiag", "password": "diagpass-123456"})
+            print("log in as the test user: HTTP %d  %s" % (st, "token ok" if body.startswith("eyJ") else body.strip()[:120]))
+            fb_call("DELETE", "/api/users/%s" % ex["id"])
+    except FBError as e:
+        print("test user over HTTP FAILED: %s" % e)
+
+
+# ---------------------------------------------------------------- FileBrowser Quantum (when the web page is Quantum)
+# Quantum keeps its folders ("sources") in a config file and its users in a database. Everything here is built only
+# from what is documented: a config file, GET /health, POST /api/auth/login and POST /api/users. So whenever web users
+# change, the config is rewritten, the user database is thrown away and Quantum starts again with every user created
+# fresh from our own records. One hidden internal account (QB_API_USER) is used to create the real ones.
+QB_FILE = os.path.join(DIR, "qb.json")             # what the script told us + a secret key + the internal account's password
+QB_PASS_FILE = os.path.join(DIR, "qb-main.pass")   # the main login's password (private)
+QB_WEBPW = os.path.join(DIR, "qb-webpw.json")      # the extra users' web passwords (private)
+QB_FP = os.path.join(DIR, "qb.fingerprint")        # what Quantum was last started with (to skip needless restarts)
+QB_API_USER = "a30s-api"
+QBLOCK = threading.RLock()
+
+
+def qb_settings():
+    s = load_json(QB_FILE, None)
+    if not s or not s.get("prefix") or not s.get("bin"):
+        raise FBError("FileBrowser Quantum isn't set up yet -- run: smb start")
+    return s
+
+
+def qb_http(s, method, path, body=None, headers=None, timeout=10):
+    """-> (http status or 0, text)"""
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (int(s["port"]), path), method=method,
+                                 data=None if body is None else json.dumps(body).encode(), headers=headers or {})
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except (OSError, ValueError) as e:
+        return 0, str(e)
+
+
+def qb_up(s):
+    return qb_http(s, "GET", "/health", timeout=2)[0] == 200
+
+
+def qb_login(s, user, pw):
+    st, txt = qb_http(s, "POST", "/api/auth/login?username=" + urllib.parse.quote(user, safe=""), headers={"X-Password": pw})
+    tok = txt.strip().strip('"')
+    return tok if st == 200 and tok else None
+
+
+def qb_env(s):
+    e = dict(os.environ)
+    if os.path.exists("/etc/alpine-release"):
+        e.pop("LD_LIBRARY_PATH", None)
+        e.pop("LD_PRELOAD", None)
+        e.update(HOME=s.get("web_dir") or DIR, TMPDIR="/tmp",
+                 PATH="/usr/local/bin:/usr/bin:/bin:" + os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
+                 TZ="UTC")
+    else:
+        e.update(LD_LIBRARY_PATH=os.path.join(s["prefix"], "lib"), HOME=s.get("web_dir") or DIR,
+                 TMPDIR=os.path.join(s["prefix"], "tmp"), PATH=os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
+                 TZ="UTC")      # Quantum's log lines then carry UTC times, which web_sessions() relies on
+    return e
+
+
+def qb_main_paths(s):
+    root = os.path.normpath(s.get("root") or STORAGE)
+    if root == os.path.normpath(STORAGE):
+        paths = [os.path.normpath(s.get("share_path") or STORAGE + "/emulated/0")]
+        try:
+            paths += sd_paths()
+        except OSError:
+            pass
+    else:
+        paths = [root]
+    return [p for p in paths if os.path.isdir(p)]
+
+
+def qb_plan(notes):
+    """-> (sources {path: name}, users [{name, password, admin, scopes [(source name, 'ro'|'rw')]}])"""
+    s = qb_settings()
+    root = os.path.normpath(s.get("root") or STORAGE)
+    main = s["user"]
+    try:
+        mainpw = open(QB_PASS_FILE).read().split("\n")[0]
+    except OSError:
+        mainpw = ""
+    if not mainpw:
+        raise FBError("the main password for the web page isn't known yet -- run: smb start")
+    sources, used, users = {}, set(), []
+
+    def src(path):
+        if path not in sources:
+            base, name, n = label(path), label(path), 2
+            while name.lower() in used:
+                name, n = "%s%d" % (base, n), n + 1
+            used.add(name.lower())
+            sources[path] = name
+        return sources[path]
+
+    users.append({"name": main, "password": mainpw, "admin": True, "scopes": [(src(p), "rw") for p in qb_main_paths(s)]})
+    if not os.path.exists(WEBOFF_FILE):
+        pws = load_json(QB_WEBPW, {})
+        pws = pws if isinstance(pws, dict) else {}
+        db = load_db()
+        for name in sorted(db, key=str.lower):
+            if name in SELFTEST_USERS:
+                continue
+            kind = web_kind(db[name])
+            if kind == "none":
+                continue
+            if name.lower() in (main.lower(), QB_API_USER):
+                notes.append("%s: that name can't be used on the web page" % name)
+                continue
+            if name not in pws:
+                notes.append("%s has no web login yet -- set a password to create it." % name)
+                continue
+            scopes = []
+            for f in db[name].get("folders", []):
+                p = os.path.normpath(f["path"])
+                if not inside(p, root):
+                    notes.append("%s: the web page can't show %s (outside %s)" % (name, f["path"], root))
+                elif not os.path.isdir(p):
+                    notes.append("%s: the web page skipped %s (the folder isn't there)" % (name, f["path"]))
+                else:
+                    scopes.append((src(p), kind))
+            if scopes:
+                users.append({"name": name, "password": pws[name], "admin": False, "scopes": scopes})
+    return sources, users
+
+
+def qb_defaults(users):
+    """Per-source default permissions, written into the config. Quantum falls back to them whenever a user's own
+    permissions are left out (or ignored), and admins get full access on every source anyway. So each folder's
+    default is what the extra users who reach it are allowed: read & write if they all may write, read-only
+    otherwise (a mixed folder stays read-only, so a failure never gives anyone extra access)."""
+    kinds = {}
+    for u in users:
+        if not u["admin"]:
+            for n, k in u["scopes"]:
+                kinds.setdefault(n, set()).add(k)
+    return {n: ("rw" if kinds.get(n, {"rw"}) == {"rw"} else "ro") for u in users for n, _ in u["scopes"]}
+
+
+def qb_config(s, sources, defaults, level):
+    """level 1 = with the extras (title, log levels, login settings), 0 = only what can't be left out."""
+    q = json.dumps
+    c = ["http:", "  port: %d" % int(s["port"]), "server:", "  database:", "    path: %s" % q(s["db"])]
+    if level >= 1:
+        c += ["  logging:", "    - output: stdout", '      levels: "info|warning|error"']
+    c += ["  sources:"]
+    for path, name in sorted(sources.items(), key=lambda kv: kv[1].lower()):
+        rw = defaults.get(name) == "rw"
+        c += ["    - name: %s" % q(name), "      path: %s" % q(path), "      config:", "        defaultEnabled: false",
+              "        defaultPermissions:", "          view: true", "          download: true",
+              "          modify: %s" % q(rw).lower(), "          create: %s" % q(rw).lower(), "          delete: %s" % q(rw).lower()]
+    c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
+    if level >= 1:
+        c += ["  tokenExpirationHours: 168", "  methods:", "    password:", "      enabled: true", "      signup: false",
+              "frontend:", "  name: %s" % q(s.get("title") or "A30s-NAS")]
+    return "\n".join(c) + "\n"
+
+
+QB_PERMKEYS = ("view", "download", "modify", "create", "delete")
+
+
+def qb_scope_perms(kind):
+    return {k: (kind == "rw" or k in ("view", "download")) for k in QB_PERMKEYS}
+
+
+def qb_user_perms(u):
+    return {"admin": bool(u["admin"]), "api": False, "share": bool(u["admin"]), "realtime": False}
+
+
+def qb_user_body(u, defaults):
+    scopes = []
+    for n, k in u["scopes"]:
+        sc = {"name": n, "scope": "/"}
+        if defaults.get(n) != k:        # otherwise leave it out: Quantum then applies the folder's default (see qb_defaults)
+            sc["permissions"] = dict(qb_scope_perms(k), configured=True)   # "configured" marks permissions as set on purpose
+        scopes.append(sc)
+    return {"which": [], "data": {"username": u["name"], "password": u["password"], "loginMethod": "password",
+                                  "permissions": qb_user_perms(u), "scopes": scopes}}
+
+
+def qb_auth(s, tok):
+    return {"Authorization": "Bearer " + tok, "X-Password": s["api_pass"]}      # Quantum asks for the admin's password again
+
+
+def qb_list_users(s, tok):
+    st, txt = qb_http(s, "GET", "/api/users", headers=qb_auth(s, tok))
+    if st != 200:
+        return None
+    try:
+        data = json.loads(txt)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        data = data.get("users") or data.get("data") or []
+    return {str(x.get("username")): x for x in data if isinstance(x, dict)}
+
+
+def qb_check(have, users):
+    """What Quantum actually stored, compared with what we asked for -> [(user, 'missing'|'admin'|'scopes')]"""
+    bad = []
+    for u in users:
+        h = have.get(u["name"])
+        if h is None:
+            bad.append((u["name"], "missing"))
+            continue
+        if u["admin"] and not (h.get("permissions") or {}).get("admin"):
+            bad.append((u["name"], "admin"))
+        got = {x.get("name"): (x.get("permissions") or {}) for x in (h.get("scopes") or []) if isinstance(x, dict)}
+        for n, k in u["scopes"]:
+            want = qb_scope_perms(k)
+            if n not in got or any(bool(got[n].get(f)) != want[f] for f in QB_PERMKEYS):
+                bad.append((u["name"], "scopes"))
+                break
+    return bad
+
+
+def qb_fix(s, tok, u, kinds):
+    """Ask Quantum (PATCH, partial update) to fix what it didn't take. The field-name spelling differs between
+    versions, so a few are tried, checking after each one."""
+    for kind in kinds:
+        if kind == "admin":
+            data, names = {"permissions": qb_user_perms(u)}, (["permissions"], ["Permissions"])
+        elif kind == "scopes":
+            data = {"scopes": [{"name": n, "scope": "/", "permissions": dict(qb_scope_perms(k), configured=True)} for n, k in u["scopes"]]}
+            names = (["scopes"], ["Scopes"])
+        else:
+            continue
+        for which in names:
+            qb_http(s, "PATCH", "/api/users/" + urllib.parse.quote(u["name"], safe=""), {"which": which, "data": data},
+                    headers=qb_auth(s, tok))
+            if kind not in {k for _, k in qb_check(qb_list_users(s, tok) or {}, [u])}:
+                break
+
+
+def qb_fingerprint(sources, users):
+    return hashlib.sha256(json.dumps([sources, users], sort_keys=True).encode()).hexdigest()
+
+
+SELFTEST_USERS = ("zz_test", "zz_test2")     # made and deleted by smb test: the SMB checks need them, the web page doesn't
+QB_LOCKFILE = os.path.join(DIR, "qb.lock")
+
+
+class QbFileLock:
+    """Lock shared by every process that restarts Quantum (the admin page and the smb command): one at a time, so two
+    restarts can never overlap and leave two copies running or none."""
+    def __enter__(self):
+        self.f = open(QB_LOCKFILE, "a")
+        end = time.time() + 300
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > end:
+                    self.f.close()
+                    raise FBError("another restart of the web page is taking too long")
+                time.sleep(0.2)
+
+    def __exit__(self, *a):
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
+
+
+def proc_exists(name):
+    """Is a process with exactly this name still running? (A process that has died but not been collected yet doesn't count.)"""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/comm" % pid) as f:
+                if f.read().strip() != name:
+                    continue
+            with open("/proc/%s/stat" % pid) as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    continue
+            return True
+        except (OSError, IndexError):
+            continue
+    return False
+
+
+def qb_stop(s):
+    kill_name("fbquantum")
+    for _ in range(24):
+        if not qb_up(s) and not proc_exists("fbquantum"):
+            return
+        time.sleep(0.25)
+    kill_name("fbquantum", signal.SIGKILL)
+    for _ in range(12):
+        if not qb_up(s) and not proc_exists("fbquantum"):
+            return
+        time.sleep(0.25)
+    raise FBError("couldn't stop the web page for a moment to change its users")
+
+
+def qb_spawn(s, cfgfile, level, truncate):
+    """Start Quantum with this config file and wait until it answers. True if it came up."""
+    with open(s.get("log") or os.devnull, "wb" if truncate else "ab") as lg:
+        lg.write(("\n== %s: starting FileBrowser Quantum (config level %d) ==\n" % (time.strftime("%H:%M:%S"), level)).encode())
+        lg.flush()
+        p = subprocess.Popen([s["bin"], "-c", cfgfile], cwd=s.get("web_dir") or DIR, stdin=subprocess.DEVNULL,
+                             stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=qb_env(s))
+    threading.Thread(target=p.wait, daemon=True).start()
+    try:                                       # root may lower the odds that Android kills it when memory runs low
+        with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
+            f.write("-500")
+    except OSError:
+        pass
+    for _ in range(int(s.get("wait", 90)) * 4):
+        time.sleep(0.25)
+        if p.poll() is not None:
+            return False
+        if qb_up(s):
+            return True
+    p.kill()
+    return False
+
+
+def qb_promote(s, name, cfgfile, level):
+    """Quantum's own command-line way to make a user an admin. It needs Quantum stopped, so: stop, promote, start."""
+    qb_stop(s)
+    try:
+        r = subprocess.run([s["bin"], "user", "promote", name, "-c", cfgfile], cwd=s.get("web_dir") or DIR,
+                           env=qb_env(s), capture_output=True, text=True, timeout=60)
+        ok = r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if not qb_spawn(s, cfgfile, level, False):
+        raise FBError("FileBrowser Quantum wouldn't start again after making %s an admin (smb logs web)" % name)
+    return ok
+
+
+def qb_run(s, sources, users, fresh=False):
+    """Stop Quantum, start it again with these folders, create these users and check what Quantum really stored.
+    Tries the config with extras first and the bare one if this Quantum version refuses it. Returns notes; raises
+    FBError if it can't be done."""
+    notes = []
+    defaults = qb_defaults(users)
+    with QBLOCK:
+        qb_stop(s)
+        for ext in (s["db"], s["db"] + "-wal", s["db"] + "-shm"):
+            try:
+                os.remove(ext)
+            except OSError:
+                pass
+        cfgfile = os.path.join(s.get("web_dir") or DIR, "quantum.yaml")
+        up, first, level = False, True, 1
+        for level in [l for l in (1, 0) if l <= int(s.get("level", 1))]:
+            write_atomic(cfgfile, qb_config(s, sources, defaults, level), 0o600)
+            up = qb_spawn(s, cfgfile, level, fresh and first)
+            first = False
+            if up:
+                if level != int(s.get("level", 1)):
+                    s["level"] = level
+                    write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+                break
+        if not up:
+            raise FBError("FileBrowser Quantum wouldn't start (smb logs web)")
+        tok = None
+        for _ in range(20):
+            tok = qb_login(s, QB_API_USER, s["api_pass"])
+            if tok:
+                break
+            time.sleep(0.5)
+        if not tok:
+            raise FBError("FileBrowser Quantum is running but its internal login was refused (smb logs web)")
+        for i, u in enumerate(users):
+            st, txt = qb_http(s, "POST", "/api/users", qb_user_body(u, defaults), headers=qb_auth(s, tok))
+            if st not in (200, 201):
+                msg = "%s: the web login wasn't created (HTTP %s: %s)" % (u["name"], st, txt.strip()[:120])
+                if i == 0:
+                    raise FBError(msg)
+                notes.append(msg)
+        # Quantum can quietly ignore permissions on create: read the users back, fix what's wrong
+        have = qb_list_users(s, tok)
+        if have is None:
+            notes.append("couldn't read back Quantum's users to confirm their permissions")
+        else:
+            bad = [b for b in qb_check(have, users) if b[1] != "missing"]
+            for u in users:
+                kinds = [k for n, k in bad if n == u["name"]]
+                if kinds:
+                    qb_fix(s, tok, u, kinds)
+            bad = [b for b in qb_check(qb_list_users(s, tok) or {}, users) if b[1] != "missing"]
+            if (users[0]["name"], "admin") in bad:
+                if qb_promote(s, users[0]["name"], cfgfile, level):
+                    tok = qb_login(s, QB_API_USER, s["api_pass"]) or tok
+                    bad = [b for b in qb_check(qb_list_users(s, tok) or {}, users) if b[1] != "missing"]
+            for n, k in sorted(set(bad)):
+                notes.append("%s: Quantum didn't take the %s permissions -- check them under Settings > User management" %
+                             (n, "folder" if k == "scopes" else "admin"))
+        write_atomic(QB_FP, qb_fingerprint(sources, users), 0o600)
+    return notes
+
+
+def qb_trim_log(limit=4 * 1024 * 1024, keep=1024 * 1024):
+    """The web page's log would grow forever (every request is logged): when it gets big keep only the end."""
+    try:
+        path = qb_settings().get("log")
+        if not path or os.path.getsize(path) <= limit:
+            return
+        with open(path, "rb") as f:
+            f.seek(-keep, os.SEEK_END)
+            f.readline()
+            tail = f.read()
+        with open(path, "r+b") as f:        # the program writes in append mode, so it simply carries on at the new end
+            f.truncate(0)
+            f.write(tail)
+    except (FBError, OSError):
+        pass
+
+
+WEB_ACTIVE_SECS = 300      # someone counts as "connected" on the web page while they made a request this recently
+# One request per line, e.g.:  2026/11/05 21:44:50 POST    | 200 | 192.168.1.20    | Tony     | 2ms     | "/api/users"
+WEB_LOG_RE = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d) [A-Z]+\s*\| (\d{3}) \| (\S+)\s*\| (.+?)\s*\| \S+\s*\| "([^"]*)"')
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def web_sessions(window=WEB_ACTIVE_SECS):
+    """Who is using the web page right now: [{name, ip, ago (seconds), hits}], newest first.
+    None when the web page isn't FileBrowser Quantum (the others don't tell us). Quantum has no live connections to
+    count, so this reads the end of its request log (each line has the user and the address)."""
+    try:
+        if fb_backend() != "quantum":
+            return None
+        qs = qb_settings()
+        path, cutoff = qs.get("log"), int(qs.get("signout_at") or 0)
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 400000))
+            text = f.read().decode("utf-8", "replace")
+        now, seen = time.time(), {}
+        for line in text.splitlines():
+            m = WEB_LOG_RE.match(ANSI_RE.sub("", line))
+            if not m:
+                continue
+            y, mo, d, h, mi, sec, status, ip, user, req = m.groups()
+            if int(status) >= 400 or user in ("", "N/A", QB_API_USER):
+                continue
+            if ip in ("127.0.0.1", "::1") and (req.startswith("/api/auth/") or req.split("?")[0] == "/api/users"):
+                continue                        # the phone's own login test, not a person
+            t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(sec)))
+            if now - t > window or t - now > 300 or t <= cutoff:       # too old / nonsense / before the last sign-out
+                continue
+            r = seen.setdefault((user, ip), {"name": user, "ip": ip, "ago": window, "hits": 0})
+            r["hits"] += 1
+            r["ago"] = max(0, min(r["ago"], int(now - t)))
+        return sorted(seen.values(), key=lambda r: (r["ago"], r["name"].lower()))
+    except Exception:                           # a log we can't read must never break the Connected tab
+        return []
+
+
+def web_signout():
+    """Sign every web page visitor out. Quantum's logins are signed tokens (not live connections) and it can't cancel
+    them one by one, so: replace the key they are signed with and restart Quantum -- every old token then stops
+    working at once. Visitors can log straight back in with their password."""
+    if fb_backend() != "quantum":
+        raise ValueError("Signing visitors out only works with FileBrowser Quantum.")
+    with QBLOCK:
+        s = qb_settings()
+        old_key, old_at = s.get("key"), s.get("signout_at")
+        s["key"], s["signout_at"] = secrets.token_urlsafe(32), int(time.time())
+        write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+        try:
+            qb_reload([], force=True)
+        except FBError:
+            s["key"], s["signout_at"] = old_key, old_at       # nothing changed: keep things as they were
+            write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+            raise
+    audit("signed everyone out of the web page", "users")
+    return {"ok": True, "msg": "Everyone is signed out of the web page"}
+
+
+def qb_reload(notes, force=False):
+    """Make Quantum match the saved users. Restarts it only when something actually changed."""
+    s = qb_settings()
+    with QBLOCK, QbFileLock():
+        sources, users = qb_plan(notes)
+        try:
+            same = open(QB_FP).read() == qb_fingerprint(sources, users)
+        except OSError:
+            same = False
+        if same and not force and qb_up(s):
+            return
+        notes.extend(qb_run(s, sources, users))
+
+
+def qb_boot(a, pw):
+    """smbadmin.py qb-start ...: called by the smb script on every start."""
+    old = load_json(QB_FILE, {}) or {}
+    web_dir = opt(a, "--web-dir")
+    s = {"user": opt(a, "--user"), "port": int(opt(a, "--port", "8080")), "root": opt(a, "--root", STORAGE),
+         "share_path": opt(a, "--share-path", STORAGE + "/emulated/0"), "prefix": opt(a, "--prefix"),
+         "web_dir": web_dir, "log": opt(a, "--log"), "title": opt(a, "--title", "A30s-NAS"), "bin": opt(a, "--bin"),
+         "db": os.path.join(web_dir or DIR, "quantum.sqlite"),
+         "key": old.get("key") or secrets.token_urlsafe(32), "api_pass": old.get("api_pass") or secrets.token_urlsafe(24),
+         "level": 1, "wait": int(old.get("wait", 90)),      # retried with the nicest config on every smb start
+         "signout_at": int(old.get("signout_at") or 0)}
+    if not s["user"] or not s["prefix"] or not s["bin"] or not pw:
+        raise FBError("qb-start needs --user, --prefix, --bin and the password on stdin")
+    notes = []
+    with QBLOCK, QbFileLock():
+        write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+        write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
+        sources, users = qb_plan(notes)
+        notes.extend(qb_run(s, sources, users, fresh=True))
+    try:
+        ver = subprocess.run([s["bin"], "version"], capture_output=True, text=True, timeout=10, env=qb_env(s)).stdout.strip().splitlines()[0]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        ver = ""
+    name = ver if "uantum" in ver else "FileBrowser Quantum" + (" (%s)" % ver if ver else "")
+    notes.append("-> %s is up on port %d (%d folder(s), %d login(s))." % (name[:60], s["port"], len(sources), len(users)))
+    return notes
+
+
+def qb_apply(name, u, password=None):
+    notes = []
+    with QBLOCK:
+        if os.path.exists(WEBOFF_FILE):
+            qb_reload(notes)
+            return ["Extra web logins are switched off (the safety check failed)."]
+        if password:
+            pws = load_json(QB_WEBPW, {})
+            pws = pws if isinstance(pws, dict) else {}
+            pws[name] = password
+            write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
+        qb_reload(notes)
+    return [n for n in notes if n.split(" ")[0].rstrip(":") == name]
+
+
+def qb_remove(name):
+    with QBLOCK:
+        pws = load_json(QB_WEBPW, {})
+        if isinstance(pws, dict) and name in pws:
+            del pws[name]
+            write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
+        qb_reload([])
+
+
+def qb_set_main(name, new_name=None, pw=None):
+    with QBLOCK:
+        s = qb_settings()
+        keep_user, keep_pw = s["user"], None
+        try:
+            keep_pw = open(QB_PASS_FILE).read()
+        except OSError:
+            pass
+        if new_name and new_name != name:
+            s["user"] = new_name
+            write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+        if pw:
+            write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
+        try:
+            qb_reload([], force=True)
+        except FBError:
+            s["user"] = keep_user
+            write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
+            if keep_pw is not None:
+                write_atomic(QB_PASS_FILE, keep_pw, 0o600)
+            raise
+
+
+# ================================================================ movies that browsers can't play (new in v22)
+# A browser plays a movie with its own built-in player, so a file only works if that browser knows how it is packed.
+# Every browser knows MP4 + H.264 picture + AAC (or MP3) sound. Anything else (MKV/AVI wrappers, H.265/HEVC, Dolby or DTS
+# sound, 10-bit...) plays in VLC but only on SOME devices in a browser. "smb movies check" finds those files and
+# "smb movies convert" makes a web-friendly copy next to each one ("Movie.mkv" -> "Movie.web.mp4"). Originals are never
+# touched. It uses the cheapest fix that works: re-wrap only, fix the sound only, or a full re-encode.
+MOVIE_EXT = (".mkv", ".mp4", ".m4v", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob",
+             ".webm", ".3gp", ".divx", ".asf", ".ogv")
+WEB_SUFFIX = ".web.mp4"
+GOOD_AUDIO = ("aac", "mp3")
+MV_STATUS = os.path.join(DIR, "movies.json")
+MV_PLAN = os.path.join(DIR, "movies.plan.json")
+MV_LOG = os.path.join(DIR, "movies.log")
+MV_LOCK = os.path.join(DIR, "movies.lock")
+MV_ORDER = {"remux": 0, "audio": 1, "convert": 2}
+MV_LABEL = {"ok": "OK", "remux": "RE-WRAP", "audio": "FIX SOUND", "convert": "RE-ENCODE", "broken": "UNREADABLE"}
+VNAMES = {"hevc": "H.265 (HEVC)", "mpeg4": "MPEG-4/DivX/Xvid", "msmpeg4v3": "old DivX", "msmpeg4v2": "old DivX", "msmpeg4v1": "old DivX",
+          "wmv1": "Windows Media", "wmv2": "Windows Media", "wmv3": "Windows Media", "vc1": "Windows Media (VC-1)",
+          "mpeg2video": "MPEG-2", "mpeg1video": "MPEG-1", "vp9": "VP9", "vp8": "VP8", "av1": "AV1", "h263": "H.263",
+          "mjpeg": "Motion JPEG", "theora": "Theora", "flv1": "Flash video", "prores": "ProRes", "dnxhd": "DNxHD"}
+ANAMES = {"ac3": "Dolby AC3", "eac3": "Dolby Digital Plus", "dts": "DTS", "truehd": "Dolby TrueHD", "flac": "FLAC",
+          "opus": "Opus", "vorbis": "Vorbis", "wmav2": "Windows Media", "wmav1": "Windows Media", "wmapro": "Windows Media",
+          "mp2": "MP2", "alac": "Apple Lossless"}
+
+
+def mv_tool(prefix, name):
+    if os.path.exists("/etc/alpine-release"):
+        found = shutil.which(name)
+        if found:
+            return found
+    p = os.path.join(prefix or "", "bin", name)
+    return p if (prefix and os.path.exists(p)) else (shutil.which(name) or name)
+
+
+def mv_env(prefix):
+    e = dict(os.environ)
+    if os.path.exists("/etc/alpine-release"):
+        e.pop("LD_LIBRARY_PATH", None)
+        e.pop("LD_PRELOAD", None)
+        e.setdefault("TMPDIR", "/tmp")
+        if prefix:
+            e["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + os.path.join(prefix, "bin") + os.pathsep + e.get("PATH", "")
+        return e
+    if prefix:
+        lib = os.path.join(prefix, "lib")
+        e["LD_LIBRARY_PATH"] = lib + (os.pathsep + e["LD_LIBRARY_PATH"] if e.get("LD_LIBRARY_PATH") else "")
+        e["PATH"] = os.path.join(prefix, "bin") + os.pathsep + e.get("PATH", "")
+        if os.path.isdir(os.path.join(prefix, "tmp")):
+            e.setdefault("TMPDIR", os.path.join(prefix, "tmp"))
+    return e
+
+
+def mv_probe(prefix, path):
+    try:
+        r = subprocess.run([mv_tool(prefix, "ffprobe"), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+                           capture_output=True, text=True, timeout=120, env=mv_env(prefix))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError("ffprobe couldn't run (%s)" % e)
+    if r.returncode != 0 or not r.stdout.strip():
+        msg = (r.stderr.strip().splitlines() or ["ffprobe couldn't read it"])[-1]
+        raise ValueError((msg.split(": ", 1)[1] if msg.startswith(path + ": ") else msg)[:100])
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        raise ValueError("ffprobe gave an unreadable answer")
+
+
+def mv_classify(path, info):
+    """What does a browser need from this file? -> dict with action (ok|remux|audio|convert|broken), why, and the facts."""
+    ext = os.path.splitext(path)[1].lower()
+    fmt = (info.get("format") or {}).get("format_name", "") or ""
+    streams = info.get("streams") or []
+    vids = [s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
+    auds = [s for s in streams if s.get("codec_type") == "audio"]
+    try:
+        dur = float((info.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if not vids:
+        return {"action": "broken", "why": "there is no picture in it", "duration": dur}
+    v = vids[0]
+    a = next((s for s in auds if (s.get("disposition") or {}).get("default")), auds[0] if auds else None)
+    vc, pix, prof = v.get("codec_name") or "?", v.get("pix_fmt") or "", v.get("profile") or ""
+    ac = (a.get("codec_name") or "?") if a else ""
+    out = {"video": vc, "audio": ac or "none", "duration": dur, "height": int(v.get("height") or 0),
+           "vindex": v.get("index", 0), "aindex": a.get("index") if a else None}
+    h264_ok = vc == "h264" and pix in ("yuv420p", "yuvj420p") and not any(x in prof for x in ("10", "4:2:2", "4:4:4", "Predictive", "Intra"))
+    audio_ok = a is None or ac in GOOD_AUDIO
+    aname = "uncompressed" if ac.startswith("pcm") else ANAMES.get(ac, ac.upper() or "this kind of")
+    if ext == ".webm" and vc in ("vp8", "vp9") and (a is None or ac in ("opus", "vorbis")):
+        out.update(action="ok", why="WebM: plays in most browsers")
+    elif h264_ok and audio_ok:
+        if ext in (".mp4", ".m4v") and "mp4" in fmt.split(","):
+            out.update(action="ok", why="plays everywhere")
+        else:
+            out.update(action="remux", why="the %s wrapper isn't understood by browsers (picture and sound are fine)" % (ext.lstrip(".").upper() or "file"))
+    elif h264_ok:
+        out.update(action="audio", why="%s sound isn't played by browsers (the picture is fine)" % aname)
+    else:
+        if vc != "h264":
+            n = VNAMES.get(vc, vc.upper())
+            why = "%s picture: %s" % (n, "only some devices can play it" if vc in ("hevc", "vp9", "av1") else "browsers can't play it")
+        else:
+            why = ("H.264 in a form browsers can't decode (%s %s)" % (pix or "?", prof or "")).strip()
+        out.update(action="convert", why=why)
+    return out
+
+
+def mv_hm(sec):
+    sec = int(sec or 0)
+    return "%d:%02d" % (sec // 3600, sec % 3600 // 60)
+
+
+def mv_gb(n):
+    return "%.1f GB" % (n / 1e9) if n >= 1e9 else "%d MB" % (n // 1000000)
+
+
+def mv_files(folder):
+    """Every movie file under a folder (not hidden folders, not the phone's Android folder, not our own web copies)."""
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("Android", "lost+found"))
+        for f in sorted(files):
+            low = f.lower()
+            if f.startswith(".") or not low.endswith(MOVIE_EXT) or low.endswith(WEB_SUFFIX):
+                continue
+            yield os.path.join(root, f)
+
+
+def mv_scan(prefix, folder, tell=None):
+    items = []
+    for p in mv_files(folder):
+        try:
+            it = {"path": p, "size": os.path.getsize(p)}
+        except OSError:
+            continue
+        it["web_copy"] = os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX)
+        try:
+            it.update(mv_classify(p, mv_probe(prefix, p)))
+        except (ValueError, KeyError) as e:
+            it.update(action="broken", why="couldn't be read (%s)" % e)
+        items.append(it)
+        if tell:
+            tell(len(items))
+    return items
+
+
+def mv_folder(p):
+    if not p:
+        raise ValueError("Tell me which folder, for example:  smb movies check /storage/emulated/0/Movies")
+    real = os.path.realpath(p)
+    if not os.path.isdir(real):
+        raise ValueError("%s isn't a folder" % p)
+    if os.path.normpath(real) == os.path.normpath(STORAGE):
+        raise ValueError("Pick a folder inside the phone's storage (for example %s/emulated/0/Movies), not %s itself" % (STORAGE, STORAGE))
+    if not inside(real, STORAGE):
+        raise ValueError("The folder must be inside the phone's storage (%s)" % STORAGE)
+    return real
+
+
+def mv_args(rest):
+    o = {"prefix": "", "default": "", "only": "remux,audio,convert", "json": False, "all": False, "dry": False}
+    folder, i = "", 0
+    while i < len(rest):
+        x = rest[i]
+        if x in ("--prefix", "--only", "--default"):
+            if i + 1 >= len(rest):
+                raise ValueError("%s needs a value" % x)
+            o[x[2:]] = rest[i + 1]
+            i += 2
+            continue
+        if x == "--json":
+            o["json"] = True
+        elif x == "--all":
+            o["all"] = True
+        elif x in ("--dry-run", "--dry"):
+            o["dry"] = True
+        elif x.startswith("--"):
+            raise ValueError("I don't know the option %s" % x)
+        elif not folder:
+            folder = x
+        else:
+            raise ValueError("Only one folder at a time")
+        i += 1
+    only = [w for w in o["only"].split(",") if w]
+    if not only or any(w not in MV_ORDER for w in only):
+        raise ValueError("--only can list: remux, audio, convert (separated by commas)")
+    o["only"] = only
+    return folder, o
+
+
+def mv_running():
+    f = open(MV_LOCK, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        f.close()
+
+
+def mv_status_read():
+    try:
+        with open(MV_STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def mv_summary(items):
+    c = {k: 0 for k in MV_LABEL}
+    secs = 0.0
+    for it in items:
+        c[it["action"]] += 1
+        if it["action"] == "convert":
+            secs += it.get("duration") or 0
+    return c, secs
+
+
+def mv_check(prefix, folder, o):
+    items = mv_scan(prefix, folder)
+    if o["json"]:
+        print(json.dumps(items))
+        return 0
+    print("Looked at %d movie file(s) in %s\n" % (len(items), folder))
+    todo = [i for i in items if i["action"] != "ok" and not i["web_copy"]]
+    todo.sort(key=lambda i: (MV_ORDER.get(i["action"], 3), i["path"]))
+    base = folder.rstrip("/") + "/"
+    if todo:
+        print("These will NOT play on every device:")
+        for it in todo:
+            print("  %-10s %s  (%s%s)\n             %s" % (MV_LABEL[it["action"]], it["path"][len(base):] if it["path"].startswith(base) else it["path"],
+                  mv_gb(it["size"]), ", " + mv_hm(it.get("duration")) + " h" if it.get("duration") else "", it["why"]))
+        print()
+    fine = [i for i in items if i["action"] == "ok" and not i["web_copy"]]
+    withweb = [i for i in items if i["web_copy"]]
+    if o["all"] and fine:
+        print("These are fine:")
+        for it in fine:
+            print("  OK         %s" % (it["path"][len(base):] if it["path"].startswith(base) else it["path"]))
+        print()
+    c, secs = mv_summary(todo)
+    doable = c["remux"] + c["audio"] + c["convert"]
+    print("Fine as they are: %d%s" % (len(fine), "" if o["all"] or not fine else "   (add --all to list them)"))
+    if withweb:
+        print("Already have a web copy (%s): %d" % (WEB_SUFFIX, len(withweb)))
+    if doable:
+        parts = []
+        if c["remux"]:
+            parts.append("%d to re-wrap (seconds each)" % c["remux"])
+        if c["audio"]:
+            parts.append("%d to fix the sound (a few minutes each)" % c["audio"])
+        if c["convert"]:
+            parts.append("%d to re-encode (%s of video: slow, roughly as long as the film or longer on a phone)" % (c["convert"], mv_hm(secs) + " h"))
+        print("Need work: %d  ->  %s" % (doable, ", ".join(parts)))
+    if c["broken"]:
+        print("Unreadable: %d (damaged, or not really a video)" % c["broken"])
+    if doable:
+        print("\nTo make web copies of them (originals stay untouched):  smb movies convert %s" % folder)
+    elif not c["broken"] or not todo:
+        print("\nNothing to do: every movie here already plays in a browser or has a web copy.")
+    return 0
+
+
+def mv_plan_cmd(item, prefix, action, threads):
+    src = item["path"]
+    final = os.path.splitext(src)[0] + WEB_SUFFIX
+    cmd = [mv_tool(prefix, "ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src, "-map", "0:%d" % item["vindex"]]
+    if item.get("aindex") is not None:
+        cmd += ["-map", "0:%d" % item["aindex"]]
+    cmd += ["-sn", "-dn"]
+    if action == "remux":
+        cmd += ["-c", "copy"]
+    elif action == "audio":
+        cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.2",
+                "-threads", str(threads)]
+        if (item.get("height") or 0) > 1080:
+            cmd += ["-vf", "scale=-2:1080"]
+        cmd += ["-c:a", "copy"] if item.get("audio") in GOOD_AUDIO else ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+    cmd += ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-f", "mp4", final + ".part"]
+    return cmd, final
+
+
+def mv_write_status(st):
+    st["updated"] = time.time()
+    write_atomic(MV_STATUS, json.dumps(st))
+
+
+def mv_launch(prefix, folder, todo):
+    """Start the background converter for these scanned items (the same worker for the smb command and the admin page)."""
+    if mv_running():
+        raise ValueError("A conversion is already running -- see it with:  smb movies status   (stop it with:  smb movies stop)")
+    write_atomic(MV_PLAN, json.dumps({"folder": folder, "prefix": prefix, "items": todo}))
+    try:
+        os.remove(MV_STATUS)
+    except OSError:
+        pass
+    log = open(MV_LOG, "ab")
+    p = subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), "movies", "worker"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, env=mv_env(prefix))
+    threading.Thread(target=p.wait, daemon=True).start()        # collect it when it ends (the admin page runs for days)
+    for _ in range(40):
+        time.sleep(0.25)
+        st = mv_status_read()
+        if st and st.get("worker_pid"):
+            return
+    raise ValueError("The converter didn't start -- look at the end of:  %s" % MV_LOG)
+
+
+def mv_convert(prefix, folder, o):
+    items = mv_scan(prefix, folder)
+    todo = [i for i in items if i["action"] in o["only"] and not i["web_copy"]]
+    todo.sort(key=lambda i: (MV_ORDER[i["action"]], i["size"]))
+    c, secs = mv_summary(todo)
+    if not todo:
+        print("Nothing to convert in %s (everything plays already, has a web copy, or isn't in --only)." % folder)
+        return 0
+    print("%d file(s) to make web copies of: %d re-wrap, %d fix sound, %d re-encode (%s h of video)." % (len(todo), c["remux"], c["audio"], c["convert"], mv_hm(secs)))
+    for it in todo[:12]:
+        print("  %-9s %s" % (MV_LABEL[it["action"]], os.path.basename(it["path"])))
+    if len(todo) > 12:
+        print("  ... and %d more" % (len(todo) - 12))
+    if o["dry"]:
+        print("\n(dry run: nothing was started)")
+        return 0
+    mv_launch(prefix, folder, todo)
+    print("\nStarted. It keeps going in the background, even if you close Termux.")
+    print("   see how far it is:  smb movies status")
+    print("   stop it:            smb movies stop")
+    print("   (keep the phone charging: re-encoding makes it work hard and warm)")
+    return 0
+
+
+def mv_worker():
+    lockf = open(MV_LOCK, "a")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 1
+    try:
+        os.nice(19)                         # be gentle: the file server and the rest of the phone come first
+    except OSError:
+        pass
+    plan = json.load(open(MV_PLAN))
+    prefix, folder, items = plan.get("prefix", ""), plan["folder"], plan["items"]
+    threads = max(1, (os.cpu_count() or 4) // 2)
+    st = {"state": "running", "folder": folder, "started": time.time(), "worker_pid": os.getpid(), "total": len(items),
+          "done": 0, "failed": 0, "skipped": 0, "current": None, "results": []}
+    holder, stop = [None], [False]
+
+    def on_term(sig, frm):
+        stop[0] = True
+        if holder[0] is not None:
+            try:
+                holder[0].terminate()
+            except OSError:
+                pass
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    for root, dirs, files in os.walk(folder):          # leftovers of an interrupted run
+        for f in files:
+            if f.endswith(WEB_SUFFIX + ".part"):
+                try:
+                    os.remove(os.path.join(root, f))
+                except OSError:
+                    pass
+    mv_write_status(st)
+    errlog = os.path.join(DIR, "movies.ffmpeg.log")
+
+    def result(it, what, note=""):
+        st["results"].append({"name": os.path.basename(it["path"]), "result": what, "note": note})
+        st["results"] = st["results"][-40:]
+    for n, it in enumerate(items, 1):
+        if stop[0]:
+            break
+        name = os.path.basename(it["path"])
+        final = os.path.splitext(it["path"])[0] + WEB_SUFFIX
+        if os.path.exists(final):
+            st["skipped"] += 1
+            result(it, "skipped", "already has a web copy")
+            continue
+        if not os.path.exists(it["path"]):
+            st["skipped"] += 1
+            result(it, "skipped", "the file is gone")
+            continue
+        need = int(it["size"] * (1.6 if it["action"] == "convert" else 1.1)) + 300000000
+        try:
+            free = shutil.disk_usage(os.path.dirname(it["path"])).free
+        except OSError:
+            free = need
+        if free < need:
+            st["failed"] += 1
+            result(it, "failed", "not enough free space (needs about %s)" % mv_gb(need))
+            continue
+        action, ok = it["action"], False
+        for attempt in [action] + (["convert"] if action != "convert" else []):      # if copying fails, re-encode instead
+            cmd, final = mv_plan_cmd(it, prefix, attempt, threads)
+            st["current"] = {"name": name, "action": attempt, "percent": 0, "n": n, "of": len(items), "since": time.time()}
+            mv_write_status(st)
+            last = [0.0]
+            with open(errlog, "wb") as ef:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1, env=mv_env(prefix))
+                holder[0] = p
+                for line in p.stdout:
+                    if line.startswith(("out_time_us=", "out_time_ms=")):
+                        try:
+                            t = int(line.split("=", 1)[1]) / 1e6
+                        except ValueError:
+                            continue
+                        if it.get("duration") and time.time() - last[0] > 3:
+                            st["current"]["percent"] = max(0, min(99, int(100 * t / it["duration"])))
+                            mv_write_status(st)
+                            last[0] = time.time()
+                rc = p.wait()
+                holder[0] = None
+            part = final + ".part"
+            if stop[0]:
+                break
+            good = False
+            if rc == 0 and os.path.exists(part):
+                try:
+                    chk = mv_classify(final, mv_probe(prefix, part))
+                    good = chk["action"] == "ok" and (not it.get("duration") or abs(chk["duration"] - it["duration"]) <= max(3.0, 0.02 * it["duration"]))
+                except ValueError:
+                    good = False
+            if good:
+                os.replace(part, final)
+                ok = True
+                break
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            try:
+                tail = open(errlog, errors="replace").read().strip().splitlines()[-6:]
+            except OSError:
+                tail = []
+            with open(MV_LOG, "a") as lg:
+                lg.write("%s: %s of %s failed (exit %s)\n    %s\n" % (time.strftime("%F %T"), attempt, it["path"], rc, "\n    ".join(tail)))
+        if stop[0]:
+            try:
+                os.remove(final + ".part")
+            except OSError:
+                pass
+            break
+        if ok:
+            st["done"] += 1
+            try:
+                result(it, "done", "%s -> %s" % (mv_gb(it["size"]), mv_gb(os.path.getsize(final))))
+            except OSError:
+                result(it, "done")
+        else:
+            st["failed"] += 1
+            result(it, "failed", "see %s" % MV_LOG)
+        st["current"] = None
+        mv_write_status(st)
+    st["state"] = "stopped" if stop[0] else "done"
+    st["current"], st["finished"] = None, time.time()
+    mv_write_status(st)
+    return 0
+
+
+def mv_status():
+    st = mv_status_read()
+    if not st:
+        print("No conversion has been started yet.  (smb movies check FOLDER  /  smb movies convert FOLDER)")
+        return 0
+    alive = mv_running()
+    state = st.get("state")
+    if state == "running" and not alive:
+        state = "interrupted"
+    print("Movie conversion: %s" % {"running": "RUNNING", "done": "finished", "stopped": "stopped", "interrupted": "INTERRUPTED (the phone restarted or it was killed -- run convert again to carry on)"}.get(state, state))
+    print("Folder: %s" % st.get("folder"))
+    cur = st.get("current")
+    if cur and state == "running":
+        print("Now:    file %d of %d: %s (%s) %d%%" % (cur["n"], cur["of"], cur["name"], MV_LABEL.get(cur["action"], cur["action"]).lower(), cur["percent"]))
+    print("Done: %d   failed: %d   skipped: %d   of %d" % (st.get("done", 0), st.get("failed", 0), st.get("skipped", 0), st.get("total", 0)))
+    for r in (st.get("results") or [])[-8:]:
+        print("   %-8s %s%s" % (r["result"], r["name"], ("  (" + r["note"] + ")") if r.get("note") else ""))
+    if st.get("started"):
+        print("Started %d min ago" % ((time.time() - st["started"]) // 60))
+    return 0
+
+
+def mv_stop_msg():
+    st = mv_status_read()
+    pid = (st or {}).get("worker_pid")
+    if not pid or not mv_running():
+        return "Nothing is being converted right now."
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cl = f.read()
+    except OSError:
+        cl = b""
+    if b"movies" not in cl or b"worker" not in cl:
+        return "The converter isn't running any more."
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(40):
+        time.sleep(0.25)
+        if not mv_running():
+            break
+    return "Stopped. Files already converted are kept; convert again later to carry on with the rest."
+
+
+def mv_stop():
+    print(mv_stop_msg())
+    return 0
+
+
+# ---- the admin page's Movies tab (the same scan and worker as the smb command, behind the page's own sign-in) ----
+MVJOB = {"state": "idle", "folder": "", "total": 0, "scanned": 0, "items": [], "error": "", "t": 0}
+MVJLOCK = threading.Lock()       # guards MVJOB
+MVLAUNCH = threading.Lock()      # one conversion start at a time
+
+
+def mv_prefix():
+    return cfg().get("prefix") or ""
+
+
+def mv_tools_ok(prefix):
+    return all(shutil.which(t) or os.path.exists(os.path.join(prefix, "bin", t)) for t in ("ffmpeg", "ffprobe"))
+
+
+def mv_light(it, folder):
+    base = folder.rstrip("/") + "/"
+    p = it["path"]
+    return {"path": p, "name": os.path.basename(p), "rel": p[len(base):] if p.startswith(base) else p, "size": it.get("size", 0),
+            "duration": it.get("duration", 0), "action": it["action"], "why": it.get("why", ""), "video": it.get("video", ""),
+            "audio": it.get("audio", ""), "web_copy": os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX)}
+
+
+def api_movies():
+    prefix = mv_prefix()
+    with MVJLOCK:
+        job = dict(MVJOB)
+        items = list(MVJOB["items"])
+    job["items"] = [mv_light(i, job["folder"]) for i in items]
+    cv = mv_status_read()
+    if cv:
+        alive = mv_running()
+        cv = dict(cv, alive=alive)
+        if cv.get("state") == "running" and not alive:
+            cv["state"] = "interrupted"
+    default = os.path.join(cfg().get("share_path") or STORAGE + "/emulated/0", "Movies")
+    return {"tools": mv_tools_ok(prefix), "scan": job, "convert": cv, "default": default if os.path.isdir(default) else ""}
+
+
+def mv_scan_job(prefix, real):
+    try:
+        total = sum(1 for _ in mv_files(real))
+        with MVJLOCK:
+            MVJOB["total"] = total
+
+        def tell(n):
+            with MVJLOCK:
+                MVJOB["scanned"] = n
+        items = mv_scan(prefix, real, tell)
+        with MVJLOCK:
+            MVJOB.update(items=items, state="done", t=time.time())
+    except Exception as e:                       # whatever goes wrong, the page must see an end state, not "scanning" forever
+        with MVJLOCK:
+            MVJOB.update(state="error", error=str(e)[:200], t=time.time())
+
+
+def api_movies_scan(folder):
+    real = mv_folder(folder)
+    prefix = mv_prefix()
+    if not mv_tools_ok(prefix):
+        raise ValueError("The movie tools (ffmpeg) aren't installed yet. Run once in Termux:  smb movies setup")
+    if mv_running():
+        raise ValueError("A conversion is running. Wait for it to finish, or stop it first.")
+    with MVJLOCK:
+        if MVJOB["state"] == "scanning":
+            raise ValueError("Already looking at a folder: wait a moment.")
+        MVJOB.update(state="scanning", folder=real, total=0, scanned=0, items=[], error="", t=time.time())
+    threading.Thread(target=mv_scan_job, args=(prefix, real), daemon=True).start()
+    return {"ok": True}
+
+
+def api_movies_convert(paths):
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("Pick at least one movie.")
+    prefix = mv_prefix()
+    with MVJLOCK:
+        if MVJOB["state"] != "done":
+            raise ValueError("Check the folder first.")
+        by = {i["path"]: i for i in MVJOB["items"]}
+        folder = MVJOB["folder"]
+    todo = []
+    for p in paths:
+        it = by.get(p) if isinstance(p, str) else None
+        if it is None:
+            raise ValueError("A movie you picked isn't in the list any more. Check the folder again.")
+        if it["action"] in MV_ORDER and not os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX) and it not in todo:
+            todo.append(it)
+    if not todo:
+        raise ValueError("Nothing to convert in what you picked (they may already have web copies).")
+    todo.sort(key=lambda i: (MV_ORDER[i["action"]], i["size"]))
+    with MVLAUNCH:
+        mv_launch(prefix, folder, todo)
+    audit("started making web copies of %d movie(s) in %s" % (len(todo), folder), "system")
+    return {"ok": True, "n": len(todo)}
+
+
+def api_movies_stop():
+    msg = mv_stop_msg()
+    audit("movie conversion: %s" % msg, "system")
+    return {"ok": True, "msg": msg}
+
+
+def movies_cli(args):
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+    sub = args[0] if args else ""
+    try:
+        if sub == "worker":
+            return mv_worker()
+        folder, o = mv_args(args[1:])
+        if not folder and o["default"] and os.path.isdir(o["default"]):
+            folder = o["default"]
+        if sub == "status":
+            return mv_status()
+        if sub == "stop":
+            return mv_stop()
+        if sub in ("check", "convert"):
+            real = mv_folder(folder)
+            return mv_check(o["prefix"], real, o) if sub == "check" else mv_convert(o["prefix"], real, o)
+        raise ValueError("Use:  smb movies check|convert|status|stop  [FOLDER]")
+    except ValueError as e:
+        print("ERROR: %s" % e)
+        return 1
+
+
+def web_warn(fn, *a):
+    try:
+        return fn(*a) or []
+    except (FBError, ValueError, OSError) as e:
+        audit("web page login problem: %s" % e, "web", "warn")
+        return ["Web page: %s" % e]
+
+
+def web_info():
+    return {"backend": fb_backend(), "off": os.path.exists(WEBOFF_FILE)}
+
+
+# ---------------------------------------------------------------- web page
+
+PAGE = r"""<!doctype html><html lang=en data-theme=light data-accent=blue><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name=color-scheme content="light dark">
+<title>A30s NAS</title>
+<script>try{var _t=localStorage.getItem('a30s_theme')||'auto',_a=localStorage.getItem('a30s_accent')||'blue',_d=_t==='dark'||(_t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.dataset.theme=_d?'dark':'light';document.documentElement.dataset.accent=_a}catch(e){}</script>
+<style>
+:root{--acrgb:59,130,246;--ac:rgb(var(--acrgb));--bg:#f3f5f9;--hdr:rgba(243,245,249,.84);--card:#fff;--tx:#0f172a;--mut:#64748b;--ln:#e5e8ef;--chip:#eceff5;--ok:#0f9d58;--okbg:#e2f5ea;--bad:#d92d20;--badbg:#fdecea;--warn:#b45309;--warnbg:#fef3c7;--sh:0 1px 2px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.05);color-scheme:light}
+:root[data-theme=dark]{--bg:#0b0e14;--hdr:rgba(11,14,20,.84);--card:#141923;--tx:#e8ecf4;--mut:#93a0b5;--ln:#222a38;--chip:#1c2331;--ok:#3ddc97;--okbg:#10291f;--bad:#ff8a80;--badbg:#341a1a;--warn:#fbbf24;--warnbg:#33290d;--sh:0 1px 0 rgba(255,255,255,.02);color-scheme:dark}
+:root[data-accent=green]{--acrgb:16,185,129}:root[data-accent=purple]{--acrgb:139,92,246}:root[data-accent=orange]{--acrgb:249,115,22}:root[data-accent=pink]{--acrgb:236,72,153}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:720px;margin:0 auto;padding:0 14px calc(98px + env(safe-area-inset-bottom))}
+svg.i{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.i.s{width:16px;height:16px}svg.i.l{width:26px;height:26px}
+.hdr{position:sticky;top:0;z-index:6;margin:0 -14px 14px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;background:var(--hdr);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-bottom:1px solid var(--ln);display:flex;align-items:center;gap:11px}
+.logo{width:40px;height:40px;border-radius:13px;background:linear-gradient(135deg,rgb(var(--acrgb)),rgba(var(--acrgb),.62));color:#fff;display:grid;place-items:center;flex:none;font-weight:800;font-size:18px;box-shadow:0 4px 12px rgba(var(--acrgb),.35)}
+h1{font-size:18px;margin:0;line-height:1.2}h2{font-size:17px;margin:0 0 4px}
+.sub{color:var(--mut);font-size:13.5px;margin:2px 0;word-break:break-word}
+.grow{flex:1;min-width:0}
+.ibtn{width:38px;height:38px;border:0;border-radius:12px;background:var(--chip);color:var(--tx);display:grid;place-items:center;flex:none}
+.ibtn:active{transform:scale(.93)}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;border-radius:999px;padding:3px 10px;background:var(--chip);color:var(--mut);white-space:nowrap;text-decoration:none}
+.chip.ok{background:var(--okbg);color:var(--ok)}.chip.bad{background:var(--badbg);color:var(--bad)}.chip.warn{background:var(--warnbg);color:var(--warn)}.chip.ac{background:rgba(var(--acrgb),.14);color:var(--ac)}
+.sacts{display:flex;align-items:center;gap:6px;flex:none;flex-wrap:wrap}
+.ring.warn{background:var(--warnbg);color:var(--warn)}
+.card{background:var(--card);border:1px solid var(--ln);border-radius:18px;padding:16px;margin:0 0 12px;box-shadow:var(--sh)}
+#app.anim .card{animation:rise .22s ease both}
+.card.off{opacity:.62}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.row{display:flex;align-items:center;gap:12px}
+.av{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:700;font-size:17px;flex:none}
+.frow{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--ln)}
+.frow .fi{color:var(--mut)}
+.fname{font-weight:600;word-break:break-word}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:12px;background:var(--ac);color:#fff;padding:10px 16px;font-size:15px;font-weight:600;transition:transform .08s}
+.btn:active{transform:scale(.97)}
+.btn.g{background:var(--chip);color:var(--tx)}.btn.danger{background:var(--badbg);color:var(--bad)}
+.btn.big{width:100%;padding:14px;font-size:16px}.btn.sm{padding:7px 12px;font-size:13.5px;border-radius:10px}
+.mini{border:0;border-radius:9px;background:var(--chip);color:var(--tx);padding:6px 11px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:5px}
+.mini.bad{color:var(--bad)}
+input{width:100%;background:var(--bg);color:var(--tx);border:1px solid var(--ln);border-radius:12px;padding:12px;font-size:16px;margin:5px 0 12px}
+input:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px rgba(var(--acrgb),.18)}
+input:disabled{opacity:.6}
+label,.sec{font-size:13px;font-weight:700;color:var(--mut);display:block;letter-spacing:.01em}.hint{font-weight:400}
+.pw{display:flex;gap:8px;align-items:flex-start}.pw input{margin-bottom:0}.pw .btn{padding:12px 13px;margin-top:5px}
+.seg{display:flex;background:var(--chip);border-radius:11px;padding:3px;flex:none}
+.seg button{flex:1;border:0;background:none;color:var(--mut);padding:7px 11px;border-radius:9px;font-size:13.5px;font-weight:600}
+.seg button.on{background:var(--ac);color:#fff}
+.bar{display:flex;align-items:center;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 0 14px}
+.crumbs{display:flex;flex-wrap:wrap;gap:4px;margin:10px 0;font-size:14px}.crumbs span{color:var(--ac);font-weight:600}.crumbs i{color:var(--mut);font-style:normal}
+.quick{display:flex;gap:8px;flex-wrap:wrap}
+.dir{display:flex;align-items:center;gap:10px;padding:12px 0;border-top:1px solid var(--ln)}.dir .nm{flex:1;min-width:0;word-break:break-all;font-weight:600}
+.empty{text-align:center;color:var(--mut);padding:30px 12px}.empty .big{width:54px;height:54px;border-radius:18px;background:var(--chip);display:grid;place-items:center;margin:0 auto 10px;color:var(--mut)}
+.ci{border-top:1px solid var(--ln);margin-top:14px;padding-top:12px}
+.kv{display:flex;align-items:center;gap:8px;margin:7px 0;font-size:14px}.kv span{width:78px;color:var(--mut);flex:none}
+.kv code{flex:1;min-width:0;word-break:break-all;background:var(--chip);border-radius:8px;padding:5px 9px;font-size:13px}
+.note{font-size:13px;color:var(--mut);margin:8px 0 0}
+.msg{padding:11px 13px;border-radius:12px;margin:0 0 12px;font-size:14px}.msg.bad{background:var(--badbg);color:var(--bad)}.msg.ok{background:var(--okbg);color:var(--ok)}
+.chk{display:flex;gap:9px;align-items:center;margin:2px 0 14px;font-weight:500;color:var(--tx);font-size:14.5px}.chk input{width:auto;margin:0}
+.modal{position:fixed;inset:0;background:rgba(2,6,23,.55);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);display:grid;place-items:center;padding:20px;z-index:20}
+.modal .card{max-width:350px;width:100%;margin:0}
+#toast{position:fixed;left:50%;bottom:calc(86px + env(safe-area-inset-bottom));transform:translate(-50%,10px);max-width:90%;padding:11px 16px;border-radius:13px;background:#1e293b;color:#fff;font-size:14.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:30;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+#toast.show{opacity:1;transform:translate(-50%,0)}#toast.bad{background:#b42318}
+ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:14px}li{margin:4px 0}
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:7;background:var(--hdr);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);border-top:1px solid var(--ln);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
+.nav .in{display:flex;max-width:720px;margin:0 auto}
+.nav button{flex:1;border:0;background:none;color:var(--mut);padding:6px 2px;border-radius:13px;font-size:11.5px;font-weight:600;display:flex;flex-direction:column;align-items:center;gap:3px}
+.nav button.on{color:var(--ac);background:rgba(var(--acrgb),.1)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--mut)}.dot.ok{background:var(--ok);box-shadow:0 0 0 4px var(--okbg)}.dot.bad{background:var(--bad);box-shadow:0 0 0 4px var(--badbg)}.dot.warn{background:#f59e0b;box-shadow:0 0 0 4px var(--warnbg)}
+.hero{display:flex;align-items:center;gap:14px}.ring{width:48px;height:48px;border-radius:16px;display:grid;place-items:center;flex:none}
+.ring.ok{background:var(--okbg);color:var(--ok)}.ring.bad{background:var(--badbg);color:var(--bad)}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}.tile{background:var(--chip);border-radius:15px;padding:13px}.tile .v{font-size:21px;font-weight:700;line-height:1.2}.tile .k{font-size:12.5px;color:var(--mut);font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.meter{height:9px;border-radius:6px;background:var(--ln);overflow:hidden;margin:7px 0 3px}.meter i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,rgba(var(--acrgb),.7),rgb(var(--acrgb)))}.meter i.hot{background:var(--bad)}.meter i.good{background:var(--ok)}
+.ev{font-size:13px;color:var(--mut);padding:7px 0;border-top:1px solid var(--ln);word-break:break-word}
+.filters{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;margin:0 -2px;scrollbar-width:none}.filters::-webkit-scrollbar{display:none}
+.fchip{border:0;border-radius:999px;padding:7px 13px;font-size:13.5px;font-weight:600;background:var(--chip);color:var(--mut);white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.fchip.on{background:var(--ac);color:#fff}
+.search{position:relative}.search input{padding-left:40px;margin:0}.search svg{position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--mut)}
+.day{font-size:12px;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;margin:16px 0 2px}
+.entry{display:flex;gap:11px;padding:10px 0;border-top:1px solid var(--ln)}
+.eic{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex:none;background:var(--chip);color:var(--mut)}
+.eic.warn{background:var(--warnbg);color:var(--warn)}.eic.error{background:var(--badbg);color:var(--bad)}.eic.ok{background:var(--okbg);color:var(--ok)}
+.entry .m{font-size:14.5px;word-break:break-word}.entry .t{font-size:12.5px;color:var(--mut);margin-top:1px}
+.sw{display:flex;gap:10px;margin-top:8px}.sw button{width:34px;height:34px;border-radius:50%;border:3px solid transparent;padding:0}.sw button.on{border-color:var(--tx)}
+.termout{background:#0b1020;color:#d6e2ff;border-radius:12px;padding:12px;font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:48vh;overflow:auto;margin:10px 0 0;min-height:64px}
+.qgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}.qgrid .btn{justify-content:flex-start;padding:11px 12px;font-size:14px;text-align:left}
+.qgrid .btn.hot{background:rgba(var(--acrgb),.13);color:var(--ac)}.qgrid .btn.warnb{background:var(--warnbg);color:var(--warn)}
+.cmdrow{display:flex;gap:8px;align-items:flex-start}.cmdrow input{margin:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:15px}.cmdrow .btn{padding:12px 16px}
+.job{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--ln)}.job code{font-size:13px;word-break:break-all}
+.nav .in{display:flex;max-width:760px;margin:0 auto;overflow-x:auto;scrollbar-width:none}.nav .in::-webkit-scrollbar{display:none}
+.nav.six button{font-size:10.5px}.nav.seven button{font-size:9.5px}.nav.seven button span,.nav.eight button span{white-space:nowrap}
+.nav.eight button{min-width:54px;font-size:9.5px;padding:6px 4px}
+.scrwrap{display:flex;flex-direction:column;gap:12px}
+@media(min-width:740px){.scrwrap{flex-direction:row;align-items:flex-start}.scrside{width:290px;flex:none}}
+.scrstage{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center}
+.scrstage.full{position:fixed;inset:0;z-index:60;background:#020617;padding:max(8px,env(safe-area-inset-top)) 10px max(10px,env(safe-area-inset-bottom));justify-content:space-between;gap:8px}
+.scrbar{display:none;width:100%;max-width:1180px;background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.24);border-radius:14px;padding:7px 10px;gap:7px;align-items:center;flex-wrap:wrap;color:#f8fafc;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);flex:none}
+.scrstage.full .scrbar{display:flex}
+.scrbar .scrbar-acts,.scrbar .scrbar-q{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.scrbar .mini{background:rgba(255,255,255,.11);color:#f1f5f9;min-height:32px}
+.scrbar .mini.on{background:var(--ac);color:#fff}
+.scrbar .mini.bad{color:#fca5a5}
+.scrbar-txt{display:flex;gap:5px;align-items:center;flex:1 1 140px;min-width:120px;max-width:250px}
+.scrbar-txt input{margin:0;padding:6px 10px;font-size:13.5px;border-radius:9px;background:rgba(2,6,23,.78);color:#fff;border-color:rgba(148,163,184,.3)}
+.scrbezel{position:relative;display:inline-flex;align-items:center;justify-content:center;max-width:100%;background:#050814;border:3px solid #1e293b;border-radius:20px;overflow:hidden;box-shadow:0 14px 34px rgba(0,0,0,.35);user-select:none;-webkit-user-select:none;touch-action:none;cursor:crosshair;line-height:0;outline:none;transition:border-color .18s ease}
+.scrbezel:focus,.scrbezel:hover{border-color:rgba(var(--acrgb),.65)}
+.scrbezel canvas,.scrbezel img,.scrbezel video{display:block;width:auto;height:auto;max-width:min(100%,380px);pointer-events:none;background:#050814}
+.scrbezel.land canvas,.scrbezel.land img,.scrbezel.land video{max-width:min(100%,640px)}
+.scrbezel.fit canvas,.scrbezel.fit img,.scrbezel.fit video{max-height:68vh}
+.scrbezel.off{min-width:240px;min-height:300px}
+.scrstage.full .scrbezel{flex:1;min-height:0;max-width:100%;max-height:100%;display:flex;border-color:#334155}
+.scrstage.full .scrbezel canvas,.scrstage.full .scrbezel img,.scrstage.full .scrbezel video{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain}
+.scrstage.full .scrbezel.land canvas,.scrstage.full .scrbezel.land img,.scrstage.full .scrbezel.land video{max-width:100%}
+.scrstage.full .scrhint{color:#94a3b8;font-size:12px;margin:0}
+.scrtip{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
+.scrtip code{font-size:11.5px;background:var(--chip);padding:3px 7px;border-radius:7px;word-break:break-all}
+.scrover{position:absolute;inset:0;background:rgba(5,8,20,.84);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;color:#e2e8f0;gap:10px;line-height:1.4}
+.scrwait{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#cbd5e1;font-size:13.5px;font-weight:600;background:rgba(5,8,20,.65);pointer-events:none;line-height:1.4}
+.tapdot{position:absolute;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;border:2.5px solid #38bdf8;background:rgba(56,189,248,.24);pointer-events:none;animation:tapring .42s ease-out forwards}
+@keyframes tapring{0%{transform:scale(.45);opacity:1}100%{transform:scale(1.45);opacity:0}}
+.hwgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.hwgrid .btn{padding:10px 6px;font-size:13px;justify-content:center}
+.scrtabs{display:flex;border-bottom:1px solid var(--ln);margin:8px 0 12px;gap:4px}
+.scrtabs button{flex:1;border:0;background:none;color:var(--mut);padding:10px 6px;font-size:14px;font-weight:600;border-bottom:2.5px solid transparent}
+.scrtabs button.on{color:var(--ac);border-bottom-color:var(--ac)}
+.scrcfg-lbl{font-size:12.5px;font-weight:700;color:var(--mut);margin:10px 0 6px}
+.scropts{display:flex;flex-wrap:wrap;gap:6px}
+.scropts button{flex:1 1 auto;min-height:38px;border:1px solid var(--ln);background:var(--chip);color:var(--tx);border-radius:10px;padding:7px 10px;font-size:13px;font-weight:600}
+.scropts button.on{background:rgba(var(--acrgb),.18);border-color:var(--ac);color:var(--ac)}
+.scropts button:disabled{opacity:.42}
+.scrnotice{margin-top:6px;font-size:12px;color:var(--warn);background:var(--warnbg);padding:6px 10px;border-radius:9px}
+.scrsw{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--ln);font-size:14px}
+.scrsw:first-child{border-top:0}
+.scrrec{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--ln)}
+.tick{width:26px;height:26px;border-radius:8px;border:2px solid var(--ln);background:none;color:#fff;display:flex;align-items:center;justify-content:center;padding:0;flex:none;margin-right:10px}.tick.on{background:var(--ac);border-color:var(--ac)}.tick .i{width:15px;height:15px}
+.loginbg{min-height:100vh;display:flex;flex-direction:column;justify-content:center;padding-bottom:40px}
+.loginbg .logo{width:62px;height:62px;border-radius:20px;font-size:28px;margin:0 auto 16px}
+</style></head><body><div id=app></div><div id=toast></div>
+<script>
+const $=s=>document.querySelector(s);
+const E=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const IC={
+ film:'<rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/>',
+ users:'<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+ link:'<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+ activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+ file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+ info:'<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+ out:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+ in:'<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/>',
+ refresh:'<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
+ folder:'<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+ trash:'<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m5 0V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2"/>',
+ edit:'<path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>',
+ plus:'<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+ back:'<polyline points="15 18 9 12 15 6"/>',
+ search:'<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+ power:'<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
+ shield:'<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+ key:'<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
+ globe:'<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+ server:'<rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>',
+ down:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+ battery:'<rect x="1" y="6" width="18" height="12" rx="2" ry="2"/><line x1="23" y1="13" x2="23" y2="11"/>',
+ disk:'<line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/>',
+ clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+ chip:'<rect x="4" y="4" width="16" height="16" rx="2" ry="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>',
+ check:'<polyline points="20 6 9 17 4 12"/>',
+ x:'<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+ alert:'<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+ eye:'<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+ terminal:'<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+ zap:'<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+ moon:'<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+ wifi:'<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>',
+ sliders:'<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+ monitor:'<rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+ home:'<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+ layers:'<rect x="4" y="4" width="16" height="16" rx="2" ry="2"/>',
+ volup:'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+ voldown:'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',
+ max:'<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+ min:'<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>'
+};
+const ic=(n,c)=>`<svg class="i ${c||''}" viewBox="0 0 24 24" aria-hidden="true">${IC[n]||''}</svg>`;
+const CATS=[['all','All','file'],['signin','Sign-ins','in'],['security','Security','shield'],['users','Users','users'],['account','Account','key'],['watchdog','Watchdog','activity'],['web','Web page','globe'],['terminal','Terminal','terminal'],['system','System','server']];
+const CATIC=Object.fromEntries(CATS.map(c=>[c[0],c[2]]));
+let S={tab:'users',_anim:true,users:[],info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:''},
+ login:false,lg:{u:'',p:'',r:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,
+ acct:{u:'',cur:'',nw:'',rep:'',show:false},log:{cat:'all',q:'',entries:[],total:0,limit:60,summary:null,loaded:false,qt:null}};
+
+S.term={loaded:false,enabled:false,unlocked:false,until:0,wake:null,buttons:[],jobs:[],job:null,root:false,cmd:'',pw:'',epw:'',poll:null,tick:null};
+S.scr={loaded:false,enabled:false,unlocked:false,until:0,awake:true,w:720,h:1560,gpu:true,ffmpeg:true,engine:'gpu',bridge:'',prefBridge:'',enc:'',note:'',
+ txFps:0,txKbps:0,txDrops:0,adb5555:false,adbBusy:false,diag:null,diagBusy:false,
+ source:'screen',size:'720',fps:60,bitrate:4000000,codec:'auto',screenOff:false,showTouches:false,stayAwake:false,
+ subtab:'cfg',device:{model:'',release:'',sdk:0,camera_supported:false},recs:[],logs:[],cfgBusy:false,cfgSeq:0,snapBusy:false,
+ q:(function(){try{return localStorage.getItem('a30s_scr_q')||'balanced'}catch(e){return 'balanced'}})(),
+ mode:(function(){try{return localStorage.getItem('a30s_scr_mode')||'auto'}catch(e){return 'auto'}})(),
+ paused:false,fit:true,full:false,hasFrame:false,gen:0,streamSig:'',streamMode:'',abortCtrl:null,
+ ctrlWs:null,ctrlWsReady:false,ctrlWsTimer:null,ctrlWsRetry:null,vidWs:null,vidTransport:'',decodeSeq:0,paintedSeq:0,activeDecodes:0,
+ decoding:false,pendingPkt:null,readyPkt:null,painting:false,ctx:null,ctxCv:null,
+ h264Dec:null,h264CfgKey:'',h264GotKey:false,h264SpsPps:null,h264Errs:0,h264Ts:0,runtimeFallback:'',wcWarned:false,
+ liveInput:undefined,hover:false,fpsActual:0,fpsN:0,fpsT:0,kbps:0,bytesWin:0,bytesT:0,text:'',pw:'',err:'',softErr:0,busy:false,errN:0,binFails:0,binErr:'',binWatchT:null,mjpegPoll:null,mseObjUrl:'',mseVidTimer:null,msePlayT:null,mseFails:0,retryT:null,poll:null,tick:null};
+
+function theme(){return (function(){try{return localStorage.getItem('a30s_theme')||'auto'}catch(e){return 'auto'}})()}
+function accent(){return (function(){try{return localStorage.getItem('a30s_accent')||'blue'}catch(e){return 'blue'}})()}
+function applyTheme(){const t=theme(),d=t==='dark'||(t==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+ document.documentElement.dataset.theme=d?'dark':'light';document.documentElement.dataset.accent=accent()}
+async function api(p,b,ms){
+ const ac=typeof AbortController!=='undefined'?new AbortController():null;
+ const t=ac?setTimeout(()=>ac.abort(),ms||(p.indexOf('/api/screen/')===0?6000:14000)):null;
+ let r;
+ try{
+  const opts=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{};
+  if(ac)opts.signal=ac.signal;
+  r=await fetch(p,opts);
+ }finally{if(t)clearTimeout(t)}
+ let j={};try{j=await r.json()}catch(e){}
+ if(r.status===401&&p!=='/api/login'){S.login=true;S.users=[];S.conn=null;S.edit=null;S.pick=null;S.open=null;S.status=null;S.log.loaded=false;render();throw new Error('signin')}
+ if(!r.ok){const er=new Error(j.error||('Error '+r.status));er.confirm=j.confirm;throw er}return j}
+function toast(t,bad){if(t==='signin')return;const el=$('#toast');el.textContent=t;el.className='show'+(bad?' bad':'');clearTimeout(S.tt);S.tt=setTimeout(()=>el.className='',bad?4800:2300)}
+function pretty(p){
+ if(p==='/storage')return 'Everything (internal + SD card)';
+ if(p==='/storage/emulated/0')return 'Internal storage';
+ if(p.indexOf('/storage/emulated/0/')===0)return 'Internal / '+p.slice(20).split('/').join(' / ');
+ const m=p.match(/^\/storage\/([0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})(\/.*)?$/);
+ if(m)return 'SD card'+(m[2]?' / '+m[2].slice(1).split('/').join(' / '):'');
+ return p}
+function copy(t){
+ const done=ok=>toast(ok?'Copied':'Couldn\'t copy - select the text instead',!ok);
+ if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(()=>done(true),()=>done(false));return}
+ const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0';document.body.appendChild(a);a.select();
+ let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();done(ok)}
+function genPw(){const al='abcdefghjkmnpqrstuvwxyz23456789';const a=new Uint32Array(10);
+ if(window.crypto&&crypto.getRandomValues)crypto.getRandomValues(a);else for(let i=0;i<10;i++)a[i]=Math.random()*4e9;
+ return Array.from(a,x=>al[x%al.length]).join('')}
+function avatar(n){let h=0;for(const c of n)h=(h*31+c.charCodeAt(0))%360;
+ return `<div class=av style="background:linear-gradient(135deg,hsl(${h} 68% 54%),hsl(${(h+42)%360} 68% 42%))">${E((n[0]||'?').toUpperCase())}</div>`}
+const fmtB=n=>{if(n==null)return '?';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i>1?1:0)+' '+u[i]};
+const fmtUp=sec=>{if(sec==null)return '?';const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);return (d?d+' d ':'')+(h||d?h+' h ':'')+m+' min'};
+const meter=(used,total,cls)=>{const p=total?Math.round(used*100/total):0;return `<div class=meter><i style="width:${p}%" class="${cls||(p>90?'hot':'')}"></i></div>`};
+
+/* ---------- loading ---------- */
+async function loadUsers(){S.users=(await api('/api/users')).users}
+async function loadInfo(){S.info=await api('/api/info');if(!S.acct.u)S.acct.u=S.info.main}
+async function loadConn(){
+ try{S.conn=await api('/api/connected')}catch(e){if(e.message==='signin')return;S.conn={error:e.message,rows:null}}
+ if(S.tab==='conn'&&!S.edit&&!S.pick)render()}
+async function loadStatus(){
+ try{S.status=await api('/api/status')}catch(e){if(e.message==='signin')return;S.status={error:e.message}}
+ if(S.tab==='status'&&!S.edit&&!S.pick)render()}
+async function loadLog(listOnly){
+ const g=S.log;
+ try{const r=await api('/api/log?cat='+encodeURIComponent(g.cat)+'&q='+encodeURIComponent(g.q)+'&limit='+g.limit);
+  g.entries=r.entries;g.total=r.total;g.summary=r.summary;g.loaded=true}
+ catch(e){if(e.message==='signin')return;g.loaded=true;g.err=e.message}
+ if(S.edit||S.pick||S.tab!=='log')return;
+ if(listOnly&&$('#loglist')){$('#loglist').innerHTML=logList()}else render()}
+async function loadAll(){
+ try{await Promise.all([loadInfo(),loadUsers()]);render();loadConn();loadStatus()}
+ catch(e){toast(e.message,true);render()}}
+
+/* ---------- pieces ---------- */
+function head(){
+ const i=S.info,sm=S.conn&&S.conn.rows?S.conn.rows.length:null,wb=S.conn&&S.conn.web?S.conn.web.length:0,n=(sm===null&&!wb)?null:(sm||0)+wb;
+ const ini=E(((i.server||i.main||'A')[0]||'A').toUpperCase());
+ const wk=S.status&&S.status.wakelock?S.status.wakelock.held:(i.wake&&i.wake.held);
+ const webHref=i.host&&i.web_port?`http://${E(i.host)}:${E(i.web_port)}`:'';
+ return `<div class=hdr><div class=logo>${ini}</div><div class=grow><h1>${E(i.server||'A30s NAS')}</h1>
+ <div class=sub style="margin:0">${E(i.host)}</div></div>
+ <button class=ibtn data-act=refresh title="Refresh">${ic('refresh')}</button>
+ <button class=ibtn data-act=signout title="Sign out">${ic('out')}</button></div>
+ <div class=pills><span class="chip ${i.smb_port?'ok':'bad'}">${i.smb_port?'SMB :'+i.smb_port:'SMB stopped'}</span>
+ ${i.web_up&&webHref?`<a class="chip ac" href="${webHref}" target=_blank rel=noopener>${ic('globe','s')} Open Web :${E(i.web_port)}</a>`:`<span class=chip>Web :${E(i.web_port||'8080')} off</span>`}
+ ${wk!=null?`<span class="chip ${wk?'ok':''}">${ic(wk?'zap':'moon','s')} ${wk?'Wake lock ON':'Wake lock off'}</span>`:''}
+ <span class=chip>${S.users.length} user${S.users.length==1?'':'s'}</span>${n===null?'':`<span class=chip>${n} connected</span>`}</div>`}
+function nav(){
+ const T=[['users','Users','users'],['conn','Connected','link'],['status','Status','activity'],['movies','Movies','film'],['log','Log','file'],['screen','Screen','monitor']];
+ if(S.info.term&&S.info.term.enabled)T.push(['term','Terminal','terminal']);
+ T.push(['about','About','info']);
+ const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
+ return `<div class="nav ${cls}"><div class=in>`+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
+const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
+
+/* ---------- users ---------- */
+function vUsers(){
+ const lock=S.info.lockdown?`<div class=card><span class="chip bad">${ic('alert','s')} Extra users are switched off</span>
+ <div class=sub style="margin-top:8px">${E(S.info.lockdown)}. Nobody but ${E(S.info.main)} can log in until it is fixed. Run <b>smb start</b> to check again.</div></div>`:'';
+ const wi=S.info.web||{};
+ const wban=wi.off?`<div class=card><span class="chip bad">${ic('alert','s')} Extra web logins are switched off</span><div class=sub style="margin-top:8px">The safety check found a problem, so only ${E(S.info.main)} can use the web page. Run <b>smb start</b> to check again.</div></div>`:
+  (wi.backend&&wi.backend!=='filebrowser'&&wi.backend!=='quantum'?`<div class=card><span class="chip bad">${ic('alert','s')} Web page logins unavailable</span><div class=sub style="margin-top:8px">The web page is running ${E(wi.backend)}, which has a single login. Extra users can still use SMB. Run <b>smb start</b> after File Browser installs.</div></div>`:'');
+ const main=`<div class=card><div class=row>${avatar(S.info.main||'T')}<div class=grow><b>${E(S.info.main)}</b> <span class="chip ac">main login</span>
+ <div class=sub>Full access to everything. Change its name or password under About.</div></div></div></div>`;
+ const list=S.users.map(userCard).join('')||
+ `<div class=empty><div class=big>${ic('users','l')}</div><b>No extra users yet</b><div class=sub>Add one to give someone access to only the folders you choose.</div></div>`;
+ return lock+wban+main+list+`<button class="btn big" data-act=new>${ic('plus')} Add user</button>`}
+function userCard(u){
+ const n=E(u.name);
+ const fl=u.folders.map(f=>`<div class=frow><span class=fi>${ic('folder','s')}</span><div class=grow><div class=fname>${E(pretty(f.path))}</div></div>
+ <span class="chip ${f.rw?'ok':''}">${f.rw?'Read &amp; write':'Read only'}</span></div>`).join('')||
+ `<div class=frow><span class=fi>${ic('folder','s')}</span><div class="sub grow" style="margin:0">No folders yet - tap Edit to add some.</div></div>`;
+ const wk={none:'no access',ro:'read only',rw:'read & write'}[u.web.kind];
+ const wb=S.info.web&&S.info.web.backend&&S.info.web.backend!=='filebrowser'&&S.info.web.backend!=='quantum'?'<span class="chip">Web: unavailable</span>':
+  u.web.has===false?'<span class="chip bad">no web login - set a password</span>':`<span class="chip ${u.web.kind==='rw'?'ok':''}">Web: ${wk}</span>`;
+ const chips=(u.disabled?'<span class="chip bad">disabled</span> ':'')+(u.has_pw?'':'<span class="chip bad">no password</span> ')+wb;
+ const open=S.open===u.name;
+ return `<div class="card ${u.disabled?'off':''}"><div class=row>${avatar(u.name)}<div class=grow><b>${n}</b><div style="margin-top:5px">${chips}</div></div></div>
+ <div style="margin-top:10px">${fl}</div>
+ <div class=btns><button class="btn sm" data-act=edit data-n="${n}">${ic('edit','s')} Edit</button>
+ <button class="btn sm g" data-act=info data-n="${n}">${ic('link','s')} ${open?'Hide':'How to connect'}</button>
+ <button class="btn sm g" data-act=toggle data-n="${n}">${ic('power','s')} ${u.disabled?'Enable':'Disable'}</button>
+ <button class="btn sm danger" data-act=ask data-n="${n}">${ic('trash','s')} Delete</button></div>${open?connectInfo(u):''}</div>`}
+function connectInfo(u){
+ const h=S.info.host,p=S.info.smb_port||445,ps=p===445?'':':'+p;
+ if(!u.shares||!u.shares.length)return '<div class=ci><div class=note>Give this user a folder first.</div></div>';
+ return '<div class=ci>'+u.shares.map(s=>`<div style="margin-bottom:10px"><b>${E(s.name)}</b>
+ ${kv('Address','smb://'+h+ps+'/'+s.name)}${p===445?kv('Windows','\\\\'+h+'\\'+s.name):''}</div>`).join('')+
+ `<div class=sub>For apps (CX Explorer, Solid Explorer, ...):</div>${kv('Host',h)}${kv('Port',String(p))}${kv('Username',u.name)}
+ <div class=note>Password is the one you set for ${E(u.name)}. ${p===445?'':'Windows Explorer can\'t use port '+p+'; use an app or a Mac/Linux address.'}</div></div>`}
+
+function vEdit(){
+ const e=S.edit;
+ const fl=e.folders.map((f,i)=>`<div class=frow><span class=fi>${ic('folder','s')}</span><div class=grow><div class=fname>${E(pretty(f.path))}</div></div>
+ <div class=seg><button class="${f.rw?'':'on'}" data-act=rw data-i=${i} data-v=0>Read</button><button class="${f.rw?'on':''}" data-act=rw data-i=${i} data-v=1>Write</button></div>
+ <button class="mini bad" data-act=rm data-i=${i}>${ic('x','s')}</button></div>`).join('')||'<div class=frow><div class=sub style="margin:0">No folders yet.</div></div>';
+ return `<div class=wrap><div class=bar><button class=ibtn data-act=cancel>${ic('back')}</button><h1>${e.isNew?'Add user':'Edit '+E(e.name)}</h1></div>
+ <div class=card><label>Username</label>
+ <input data-bind=name value="${E(e.name)}" ${e.isNew?'':'disabled'} autocapitalize=off autocomplete=off spellcheck=false>
+ <label>${e.isNew?'Password':'New password'} <span class=hint>(${e.isNew?'at least 4 characters':'leave empty to keep the current one'})</span></label>
+ <div class=pw><input data-bind=pw type="${e.show?'text':'password'}" value="${E(e.pw)}" autocomplete=new-password autocapitalize=off>
+ <button class="btn g" data-act=eye>${e.show?'Hide':'Show'}</button><button class="btn g" data-act=gen>Generate</button></div></div>
+ <div class=card><div class=sec>Folders this user can open</div><div style="margin-top:6px">${fl}</div>
+ <div class=btns><button class="btn g sm" data-act=pick>${ic('plus','s')} Add folder</button></div></div>
+ <div class=card><div class=sec>Web page access (port ${E(S.info.web_port)})</div>
+ <div class=note style="margin:4px 0 10px">The web page uses the same username, password and folders. SMB is set per folder above; the web page can only be set once for all of this user's folders.</div>
+ <div class=seg style="display:flex"><button class="${e.web==='auto'?'on':''}" data-act=web data-v=auto>Auto</button>
+ <button class="${e.web==='ro'?'on':''}" data-act=web data-v=ro>Read only</button>
+ <button class="${e.web==='rw'?'on':''}" data-act=web data-v=rw>Read &amp; write</button></div>
+ <div class=note>${e.web==='auto'?'Auto: read &amp; write only if every folder above is read &amp; write, otherwise read only.':e.web==='ro'?'Can look at and download files, but not change anything.':'Can also upload, rename, edit and delete files in all of this user\'s folders.'}</div></div>
+ <button class="btn big" data-act=save>${e.saving?'Saving...':'Save'}</button></div>`}
+
+function vPick(){
+ const r=S.pick,mv=r.mode==='movies',have=p=>mv?false:S.edit.folders.some(f=>f.path===p);
+ const rel=r.path==='/storage'?[]:r.path.slice(9).split('/');
+ let acc='/storage';
+ const crumbs=['<span data-act=go data-p="/storage">Storage</span>'].concat(rel.map(s=>{acc+='/'+s;return `<i>/</i><span data-act=go data-p="${E(acc)}">${E(s)}</span>`})).join(' ');
+ const quick=['<button class=mini data-act=go data-p="/storage/emulated/0">Internal storage</button>']
+  .concat((S.info.sd||[]).map(p=>`<button class=mini data-act=go data-p="${E(p)}">SD card</button>`)).join('');
+ const use=p=>mv?`<button class=mini data-act=usemv data-p="${E(p)}">Choose</button>`:(have(p)?'<span class="chip ok">Added</span>':`<button class=mini data-act=addp data-p="${E(p)}">+ Add</button>`);
+ const dirs=r.dirs.map(d=>{const p=r.path+'/'+d;return `<div class=dir><span class=fi style="color:var(--mut)">${ic('folder','s')}</span><span class=nm data-act=go data-p="${E(p)}">${E(d)}</span>
+  ${use(p)}</div>`}).join('')||
+  '<div class=dir><span class=sub style="margin:0">No subfolders here</span></div>';
+ const here=mv?(r.path==='/storage'?'':'<button class="btn sm" data-act=usemv data-p="'+E(r.path)+'">Use this folder</button>'):(have(r.path)?'<span class="chip ok">Added</span>':'<button class="btn sm" data-act=addp data-p="'+E(r.path)+'">Add this</button>');
+ return `<div class=wrap><div class=bar><button class=ibtn data-act=donepick>${ic('back')}</button><h1>${mv?'Pick the movie folder':'Pick folders'}</h1></div>
+ <div class=card><div class=quick>${quick}</div><div class=crumbs>${crumbs}</div>
+ <div class=row><div class=grow><div class=sub style="margin:0">This folder:</div><div class=fname>${E(pretty(r.path))}</div></div>
+ ${here}</div>
+ <div style="margin-top:10px">${dirs}</div></div>
+ <div class=note>${mv?'Tap a folder name to open it, then tap &quot;Choose&quot; on the folder that holds your movies. Internal storage, the SD card or anywhere else works.':'Tap a folder name to open it, or &quot;+ Add&quot; to give the user that folder. Pick as many as you like, then go back.'}</div></div>`}
+
+/* ---------- connected ---------- */
+function vConn(){
+ const c=S.conn;
+ if(!c)return '<div class=empty>Loading...</div>';
+ const ago=t=>t<10?'just now':t<60?t+' s ago':Math.floor(t/60)+' min ago';
+ const web=(c.web||[]).map(r=>`<div class=card><div class=row>${avatar(r.name||'?')}
+ <div class=grow><b>${E(r.name)}</b><div class=sub>${E(r.ip)} &middot; Web page &middot; ${ago(r.ago)}${r.hits>1?' &middot; '+r.hits+' requests':''}</div></div>
+ <button class="mini bad" data-act=wask data-n="${E(r.name)}">Sign out</button></div></div>`).join('');
+ const note='<div class=note>Updates every few seconds. '+(c.web==null?'Web page visitors are only listed when the web page is FileBrowser Quantum.':'Web page visitors are listed while they are active (a request in the last '+Math.round((c.web_window||300)/60)+' minutes): the web page has no live connections to count and can only sign everybody out at once.')+'</div>';
+ if(c.error)return `<div class=card><span class="chip bad">Couldn't read the SMB connections</span><div class=sub style="margin-top:8px">${E(c.error)}</div></div>`+web+note;
+ const smb=c.rows.map(r=>`<div class=card><div class=row>${avatar(r.name||'?')}
+ <div class=grow><b>${E(r.name)}</b><div class=sub>${E(r.machine)} &middot; ${E(r.protocol||'SMB')}</div></div>
+ <button class="mini bad" data-act=kick data-pid="${r.pid}">Disconnect</button></div></div>`).join('');
+ return (smb+web||`<div class=empty><div class=big>${ic('link','l')}</div><b>Nobody is connected</b><div class=sub>Devices using SMB or the web page right now show up here.</div></div>`)+note}
+
+/* ---------- status ---------- */
+function vStatus(){
+ const st=S.status;
+ if(!st)return '<div class=empty>Loading...</div>';
+ if(st.error)return `<div class=card><span class="chip bad">Couldn't read the status</span><div class=sub style="margin-top:8px">${E(st.error)}</div></div>`;
+ const bad=st.services.filter(x=>!x.ok&&!x.optional&&!x.stopped);
+ const paused=st.services.filter(x=>!x.ok&&x.stopped);
+ const top=bad.length?`<div class=card><div class=hero><div class="ring bad">${ic('alert','l')}</div><div class=grow><h2>${E(bad.map(x=>x.name).join(', '))} not running</h2>
+  <div class=sub style="margin:0">${st.watchdog.on?'The watchdog will try to restart it, or tap Start below.':'The watchdog is paused - tap Start below or turn the watchdog on.'}</div></div></div></div>`:
+  paused.length?`<div class=card><div class=hero><div class="ring warn">${ic('power','l')}</div><div class=grow><h2>${E(paused.map(x=>x.name).join(', '))} paused</h2>
+  <div class=sub style="margin:0">Stopped on purpose (watchdog won't restart until you tap Start).</div></div></div></div>`:
+  `<div class=card><div class=hero><div class="ring ok">${ic('check','l')}</div><div class=grow><h2>Everything is running</h2><div class=sub style="margin:0">SMB, the web page and this page are all answering.</div></div></div></div>`;
+ const svcBtns=x=>{
+  if(x.id!=='smb'&&x.id!=='web')return '';
+  const busy=!!S.svcBusy[x.id];
+  if(busy)return '<span class="chip ac">Working...</span>';
+  return x.ok?`<button class=mini data-act=svcact data-id="${x.id}" data-sact=restart>${ic('refresh','s')} Restart</button><button class="mini bad" data-act=svcact data-id="${x.id}" data-sact=stop>${ic('power','s')} Stop</button>`
+   :`<button class="btn sm" data-act=svcact data-id="${x.id}" data-sact=start>${ic('power','s')} Start</button>`};
+ const svc=st.services.map(x=>`<div class=frow><span class="dot ${x.ok?'ok':(x.stopped||x.optional?'warn':'bad')}"></span>
+  <div class=grow><div class=fname>${E(x.name)}</div><div class=sub style="margin:0">${E(x.detail)}</div></div>
+  <div class=sacts><span class="chip ${x.ok?'ok':(x.stopped?'warn':(x.optional?'':'bad'))}">${x.ok?'Running':(x.stopped?'Stopped':(x.optional?'Off':'DOWN'))}</span>${svcBtns(x)}</div></div>`).join('');
+ const wk=st.wakelock||{};
+ const wkCard=`<div class=card><div class=row><span class="ring ${wk.held?'ok':''}" style="${wk.held?'':'background:var(--chip);color:var(--mut)'}">${ic(wk.held?'zap':'moon','l')}</span><div class=grow>
+  <b>Wake lock</b> <span class="chip ${wk.held?'ok':''}">${wk.held?'Held':'Off'}</span>
+  <div class=sub style="margin-bottom:0">${wk.held?'Phone CPU stays awake for transfers'+(wk.sources&&wk.sources.length?' ('+E(wk.sources.join(', '))+')':''):'Android Doze may pause or slow transfers when the screen turns off.'}</div></div>
+  <button class="btn sm ${wk.held?'danger':''}" data-act=wakelock ${S.wkBusy?'disabled':''}>${S.wkBusy?'Working...':(wk.held?'Release':'Hold')}</button></div></div>`;
+ const ph=st.phone,b=ph.battery;
+ let warn='';
+ if(b&&b.level<15&&!b.charging)warn+='<span class="chip bad">Battery low - plug the phone in</span> ';
+ if(b&&b.temp&&b.temp>=43)warn+=`<span class="chip bad">Hot: ${b.temp.toFixed(0)} &deg;C</span> `;
+ [['internal','Internal storage'],['sd','SD card']].forEach(k=>{const d=ph[k[0]];if(d&&d.total&&d.free/d.total<0.1)warn+=`<span class="chip bad">${k[1]} almost full</span> `});
+ const tiles=[];
+ if(b)tiles.push(`<div class=tile><div class=k>${ic('battery','s')} Battery</div><div class=v>${b.level}%</div><div class=sub style="margin:0">${b.charging?'charging':'on battery'}${b.temp?' &middot; '+b.temp.toFixed(0)+' &deg;C':''}</div></div>`);
+ tiles.push(`<div class=tile><div class=k>${ic('clock','s')} Up for</div><div class=v style="font-size:17px;padding-top:3px">${fmtUp(ph.uptime)}</div><div class=sub style="margin:0">${st.connected==null?'':st.connected+' connected over SMB'}</div></div>`);
+ const bars=[['internal','Internal storage'],['sd','SD card']].filter(k=>ph[k[0]]).map(k=>{const d=ph[k[0]];
+  return `<div style="margin-top:14px"><div class=row><div class=grow><b>${k[1]}</b></div><span class=sub style="margin:0">${fmtB(d.free)} free of ${fmtB(d.total)}</span></div>${meter(d.total-d.free,d.total)}</div>`}).join('');
+ const mem=ph.mem?`<div style="margin-top:14px"><div class=row><div class=grow><b>Memory</b></div><span class=sub style="margin:0">${fmtB(ph.mem.free)} free of ${fmtB(ph.mem.total)}</span></div>${meter(ph.mem.total-ph.mem.free,ph.mem.total)}</div>`:'';
+ const wd=st.watchdog;
+ const rs=Object.keys(wd.restarts).filter(k=>wd.restarts[k]>0).map(k=>k+': '+wd.restarts[k]).join(', ');
+ const evs=wd.events.length?wd.events.map(e=>`<div class=ev>${E(e)}</div>`).join(''):'<div class=sub>Nothing has needed restarting.</div>';
+ return top+`<div class=card><div class=sec>Services</div><div style="margin-top:4px">${svc}</div></div>`+wkCard+`
+ <div class=card><div class=sec>Phone</div>${warn?'<div style="margin:8px 0">'+warn+'</div>':''}<div class=tiles style="margin-top:8px">${tiles.join('')}</div>${bars}${mem}</div>
+ <div class=card><div class=row><div class=grow><b>Watchdog</b> <span class="chip ${wd.on?'ok':'bad'}">${wd.on?'on':'paused'}</span>
+  <div class=sub style="margin-bottom:0">Restarts SMB, the web page and the name service if they stop (checked every 30 seconds, at most 3 times in 30 minutes).${rs?' Restarts lately: '+E(rs)+'.':''}</div></div></div>
+  <div class=btns><button class="btn g sm" data-act=wd>${wd.on?'Pause watchdog':'Turn watchdog on'}</button></div>
+  <div style="margin-top:10px">${evs}</div></div>`}
+
+/* ---------- movies ---------- */
+const MVL={ok:'OK',remux:'Re-wrap',audio:'Fix sound',convert:'Re-encode',broken:'Unreadable'};
+const mvDo=i=>(i.action==='remux'||i.action==='audio'||i.action==='convert')&&!i.web_copy;
+const fmtDur=s=>s?Math.floor(s/3600)+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+' h':'';
+function mvBusy(){const d=S.mv.data;if(!d)return false;const c=d.convert;return d.scan.state==='scanning'||!!(c&&c.state==='running'&&c.alive)}
+async function loadMovies(){
+ const m=S.mv;
+ try{const d=await api('/api/movies');m.data=d;m.err='';
+  if(!m.folder&&d.default)m.folder=d.default;
+  if(d.scan.state==='done'&&d.scan.t!==m.seen){m.seen=d.scan.t;m.sel={};d.scan.items.forEach(i=>{if(mvDo(i))m.sel[i.path]=true})}}
+ catch(e){if(e.message==='signin')return;m.err=e.message}
+ if(S.tab==='movies'&&!S.edit&&!S.pick)render()}
+function mvConvCard(cv){
+ const run=cv.state==='running'&&cv.alive,cur=cv.current;
+ const title={running:'Making web copies...',done:'Finished',stopped:'Stopped',interrupted:'Interrupted'}[cv.state]||cv.state;
+ const why=cv.state==='interrupted'?'<div class=note>It was stopped by a restart of the phone (or killed). Check the folder again and start it again to carry on: finished copies are kept.</div>':'';
+ const prog=run&&cur?`<div class=sub style="margin:8px 0 0">File ${cur.n} of ${cur.of}: <b>${E(cur.name)}</b> (${E((MVL[cur.action]||cur.action).toLowerCase())})</div>${meter(cur.percent,100,'')}<div class=sub style="margin:0">${cur.percent}%</div>`:'';
+ const res=(cv.results||[]).slice(-6).reverse().map(r=>`<div class=frow><span class="chip ${r.result==='done'?'ok':r.result==='failed'?'bad':''}">${E(r.result)}</span><div class=grow><div class=fname>${E(r.name)}</div>${r.note?`<div class=sub style="margin:0">${E(r.note)}</div>`:''}</div></div>`).join('');
+ return `<div class=card><div class=row><span class="ring ${run?'':(cv.failed?'bad':'ok')}">${ic(run?'film':(cv.failed?'alert':'check'),'l')}</span><div class=grow><h2>${E(title)}</h2>
+  <div class=sub style="margin:0">Done ${cv.done||0} &middot; failed ${cv.failed||0} &middot; skipped ${cv.skipped||0} &middot; of ${cv.total||0}</div></div></div>${prog}${why}
+  ${run?`<div class=note>It keeps going in the background, even if you close this page. Keep the phone charging: re-encoding makes it work hard and warm.</div>
+  <div class=btns><button class="btn danger sm" data-act=mvstop>${ic('power','s')} Stop</button></div>`:''}
+  ${res?'<div style="margin-top:10px">'+res+'</div>':''}</div>`}
+function vMovies(){
+ const m=S.mv,d=m.data;
+ if(m.err&&!d)return `<div class=card><span class="chip bad">Couldn't load the movie tools</span><div class=sub style="margin-top:8px">${E(m.err)}</div></div>`;
+ if(!d)return '<div class=empty>Loading...</div>';
+ if(!d.tools)return `<div class=card><div class=row><span class=ring style="background:var(--warnbg);color:var(--warn)">${ic('film','l')}</span><div class=grow><h2>One-time setup needed</h2>
+  <div class=sub style="margin:0">Making movies playable in browsers uses a video tool called ffmpeg, which isn't installed yet.</div></div></div>
+  <div class=note>Open Termux and run this once (it downloads ffmpeg, which is big, so use Wi-Fi):</div>${kv('Command','smb movies setup')}
+  <div class=note>Then come back here and pull down to refresh.</div></div>`;
+ const sc=d.scan,cv=d.convert,run=!!(cv&&cv.state==='running'&&cv.alive),scanning=sc.state==='scanning',busy=run||scanning;
+ const folder=`<div class=card><div class=row><span class=fi>${ic('folder','s')}</span><div class=grow><div class=sub style="margin:0">Folder with the movies</div><div class=fname>${m.folder?E(pretty(m.folder)):'No folder chosen yet'}</div></div></div>
+  <div class=btns><button class="btn g sm" data-act=mvpick ${busy?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=mvcheck ${(!m.folder||busy)?'disabled':''}>${ic('search','s')} Check it</button></div>
+  <div class=note>Choose any folder: internal storage, the SD card or somewhere else. &quot;Check it&quot; changes nothing: it just lists the movies that won&#39;t play in every browser.</div></div>`;
+ const conv=cv?mvConvCard(cv):'';
+ let body='';
+ if(scanning){const p=sc.total?Math.round(100*sc.scanned/sc.total):0;
+  body=`<div class=card><div class=row><div class=grow><b>Looking at your movies...</b><div class=sub style="margin:0">${sc.scanned} of ${sc.total} checked</div></div></div>${meter(sc.scanned,sc.total||1,'')}<div class=note>Folder: ${E(pretty(sc.folder))}</div></div>`}
+ else if(sc.state==='error'){body=`<div class=card><span class="chip bad">Couldn't check that folder</span><div class=sub style="margin-top:8px">${E(sc.error)}</div></div>`}
+ else if(sc.state==='done'){
+  const its=sc.items,todo=its.filter(i=>i.action!=='ok'&&!i.web_copy),doable=todo.filter(mvDo),broken=todo.filter(i=>i.action==='broken');
+  const fine=its.filter(i=>i.action==='ok'&&!i.web_copy).length,hasw=its.filter(i=>i.web_copy).length;
+  const chips=`<span class="chip ok">${fine} play everywhere</span> `+(hasw?`<span class=chip>${hasw} already have a web copy</span> `:'')+(doable.length?`<span class="chip warn">${doable.length} need work</span> `:'')+(broken.length?`<span class="chip bad">${broken.length} unreadable</span>`:'');
+  const row=i=>{const on=!!m.sel[i.path];return `<div class=frow><button class="tick ${on?'on':''}" data-act=mvtoggle data-p="${E(i.path)}" aria-label="Select">${on?ic('check','s'):''}</button><div class=grow><div class=fname>${E(i.rel)}</div>
+   <div class=sub style="margin:0">${E(i.why)} &middot; ${fmtB(i.size)}${i.duration?' &middot; '+fmtDur(i.duration):''}</div></div><span class="chip ${i.action==='convert'?'warn':'ac'}">${MVL[i.action]}</span></div>`};
+  const brow=i=>`<div class=frow><span class=fi style="color:var(--bad)">${ic('alert','s')}</span><div class=grow><div class=fname>${E(i.rel)}</div><div class=sub style="margin:0">${E(i.why)}</div></div><span class="chip bad">${MVL.broken}</span></div>`;
+  const sel=doable.filter(i=>m.sel[i.path]),nre=sel.filter(i=>i.action==='convert').length,secs=sel.filter(i=>i.action==='convert').reduce((a,i)=>a+(i.duration||0),0);
+  body=`<div class=card><div class=sec>Results for ${E(pretty(sc.folder))}</div><div style="margin:8px 0">${chips}</div>`+
+   (todo.length?`<div class=sub style="margin:0 0 6px">These won&#39;t play on every device. Tick the ones to make web copies of:</div>${doable.map(row).join('')}${broken.map(brow).join('')}`:
+    `<div class=empty style="padding:14px 0"><div class=big>${ic('check','l')}</div><b>Nothing to do</b><div class=sub>Every movie here already plays in a browser or has a web copy.</div></div>`)+
+   (doable.length?`<div class=btns><button class="btn g sm" data-act=mvall>Select all</button><button class="btn g sm" data-act=mvnone>Select none</button></div>
+   <button class="btn big" data-act=mvstart ${(sel.length&&!busy)?'':'disabled'}>${ic('film','s')} Make web copies of ${sel.length} selected</button>
+   <div class=note>Each copy is saved next to its original as <b>Name.web.mp4</b>; the original is never changed. Re-wrapping takes seconds and fixing sound a few minutes. ${nre?`<b>${nre} need a full re-encode (${fmtDur(secs)||'0:00 h'} of video): slow, about as long as the film or longer on a phone.</b>`:''} Subtitles stored inside a file aren&#39;t carried over.</div>`:'')+`</div>`}
+ else if(!cv){body=`<div class=empty><div class=big>${ic('film','l')}</div><b>Ready when you are</b><div class=sub>Choose the folder with your movies and tap Check it.</div></div>`}
+ return conv+folder+body}
+
+/* ---------- log ---------- */
+function dayLabel(t){
+ const d=t.slice(0,10),n=new Date(),p=x=>String(x).padStart(2,'0');
+ const today=n.getFullYear()+'-'+p(n.getMonth()+1)+'-'+p(n.getDate());
+ const y=new Date(n.getTime()-864e5),yd=y.getFullYear()+'-'+p(y.getMonth()+1)+'-'+p(y.getDate());
+ return d===today?'Today':d===yd?'Yesterday':d}
+function entryIc(r){return r.lvl==='error'?'alert':(CATIC[r.cat]||'file')}
+function logList(){
+ const g=S.log;
+ if(!g.loaded)return '<div class=empty>Loading...</div>';
+ if(g.err)return `<div class=msg bad>${E(g.err)}</div>`;
+ if(!g.entries.length)return `<div class=empty><div class=big>${ic('file','l')}</div><b>${g.q||g.cat!=='all'?'Nothing matches':'The log is empty'}</b><div class=sub>${g.q||g.cat!=='all'?'Try another filter or search.':'Sign-ins, changes and restarts will be listed here.'}</div></div>`;
+ let last='',out='';
+ g.entries.forEach(r=>{const dl=dayLabel(r.t);if(dl!==last){out+=`<div class=day>${E(dl)}</div>`;last=dl}
+  const who=(r.ip&&['cli','server','watchdog'].indexOf(r.ip)<0)?' &middot; '+E(r.ip):(r.ip==='cli'?' &middot; Termux':'');
+  out+=`<div class=entry><div class="eic ${r.lvl==='error'?'error':r.lvl==='warn'?'warn':''}">${ic(entryIc(r),'s')}</div>
+  <div class=grow><div class=m>${E(r.msg)}</div><div class=t>${E(r.t.slice(11,16))}${who}</div></div></div>`});
+ if(g.total>g.entries.length)out+=`<div class=btns style="justify-content:center"><button class="btn g sm" data-act=logmore>Show more (${g.total-g.entries.length} older)</button></div>`;
+ return out}
+function vLog(){
+ const g=S.log,sm=g.summary;
+ const tiles=sm?`<div class=tiles style="margin-bottom:12px">
+  <div class=tile><div class=k>${ic('shield','s')} Wrong logins (24 h)</div><div class=v style="color:${sm.failed24h?'var(--bad)':'var(--ok)'}">${sm.failed24h}</div></div>
+  <div class=tile><div class=k>${ic('in','s')} Last sign-in</div><div class=v style="font-size:15px;padding-top:4px">${sm.lastSignin?E(dayLabel(sm.lastSignin.t)+' '+sm.lastSignin.t.slice(11,16)):'none yet'}</div><div class=sub style="margin:0">${sm.lastSignin?E(sm.lastSignin.ip||''):''}</div></div></div>`:'';
+ return tiles+`<div class=filters>${CATS.map(c=>`<button class="fchip ${g.cat===c[0]?'on':''}" data-act=logcat data-c="${c[0]}">${ic(c[2],'s')}${c[1]}</button>`).join('')}</div>
+ <div class=search>${ic('search','s')}<input data-logq placeholder="Search the log" value="${E(g.q)}" autocomplete=off autocapitalize=off spellcheck=false></div>
+ <div class=card style="margin-top:12px;padding-top:8px"><div id=loglist>${logList()}</div></div>
+ <div class=btns style="margin-top:0"><a class="btn g sm" href="/api/log.txt" download>${ic('down','s')} Download</a>
+ <button class="btn danger sm" data-act=logclear>${ic('trash','s')} Clear log</button></div>`}
+
+/* ---------- terminal ---------- */
+const clean=t=>String(t).replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'');
+const BIC={status:'activity',test:'check',restart:'refresh',stop:'power',users:'users',logs:'file',autostart:'clock','wake-on':'zap','wake-off':'moon','wake-check':'search',storage:'disk',ip:'wifi',battery:'battery',reboot:'refresh',poweroff:'power'};
+async function loadTerm(){
+ const t=S.term;
+ try{const r=await api('/api/term-info');t.loaded=true;t.enabled=r.enabled;t.unlocked=r.unlocked;t.until=Date.now()+r.seconds_left*1000;t.wake=r.wake;t.buttons=r.buttons;t.err='';
+  if(S.info.term)S.info.term.enabled=r.enabled;
+  if(r.unlocked)loadJobs()}
+ catch(e){if(e.message==='signin')return;t.loaded=true;t.err=e.message}
+ if(S.tab==='term'&&!S.edit&&!S.pick)render()}
+async function loadJobs(){
+ try{S.term.jobs=(await api('/api/term-jobs')).jobs}catch(e){}
+ if(S.tab==='term'&&!S.edit&&!S.pick)render()}
+function termLeft(){return Math.max(0,Math.round((S.term.until-Date.now())/1000))}
+function fmtLeft(n){return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
+function jobStatus(j){return !j.done?'<span class="chip ac">Running...</span>':(j.rc===0?'<span class="chip ok">Done</span>':j.rc===-9?'<span class="chip warn">Stopped / interrupted</span>':`<span class="chip bad">Exit code ${E(j.rc)}</span>`)}
+async function termGo(body){
+ const t=S.term;
+ try{const r=await api('/api/term-run',body);
+  const b=t.buttons.find(x=>x.id===body.button);
+  t.job={id:r.id,cmd:body.cmd||(b?b.label:''),btn:body.button||'',root:!!body.root||!!(b&&b.root),out:'',pos:0,done:false,rc:null,err:0};render();pollJob()}
+ catch(e){
+  if(e.confirm){S.confirm={title:'Are you sure?',text:e.confirm,label:'Run anyway',danger:true,fn:'termconfirm',arg:body};render();return}
+  if(/locked|switched off/.test(e.message)){t.unlocked=false;render()}
+  toast(e.message,true)}}
+async function pollJob(){
+ const t=S.term,j=t.job;if(!j||j.done)return;
+ try{const r=await api('/api/term-job?id='+j.id+'&from='+j.pos);
+  j.err=0;j.out+=r.out;j.pos=r.pos;j.done=r.done;j.rc=r.rc;
+  const el=$('#termout');
+  if(el&&S.tab==='term'){const near=el.scrollHeight-el.scrollTop-el.clientHeight<60;el.textContent=clean(j.out);if(near)el.scrollTop=el.scrollHeight}
+  if(j.done){render();loadJobs();loadTerm();if(/^wake/.test(j.btn||'')){setTimeout(loadTerm,2500)}}}
+ catch(e){if(e.message==='signin')return;j.err=(j.err||0)+1;
+  if(/locked|switched off/.test(e.message)){t.unlocked=false;render();return}}
+ if(!j.done)t.poll=setTimeout(pollJob,j.err?1500:700)}
+function vTerm(){
+ const t=S.term;
+ if(!t.loaded)return '<div class=empty>Loading...</div>';
+ if(t.err)return `<div class=card><span class="chip bad">Couldn't read the terminal state</span><div class=sub style="margin-top:8px">${E(t.err)}</div></div>`;
+ if(!t.enabled)return `<div class=card><div class=empty style="padding:10px"><div class=big>${ic('terminal','l')}</div><b>The terminal is switched off</b><div class=sub>Switch it on under About &rarr; Terminal.</div></div></div>`;
+ if(!t.unlocked)return `<div class=card><div class=row><span class="ring" style="background:var(--warnbg);color:var(--warn)">${ic('shield','l')}</span><div class=grow><h2>Terminal is locked</h2>
+  <div class=sub style="margin:0">Enter your password to run commands. It locks itself again after 10 idle minutes.</div></div></div>
+  <div style="margin-top:14px"><label>Password</label><input data-term=pw type=password value="${E(t.pw)}" autocomplete=current-password></div>
+  <button class="btn big" data-act=termunlock>${ic('key','s')} Unlock</button></div>`;
+ const grp={};t.buttons.forEach(b=>{(grp[b.group]=grp[b.group]||[]).push(b)});
+ const wk=t.wake===true?'<span class="chip ok">Wake lock: ON</span>':t.wake===false?'<span class="chip">Wake lock: off</span>':'<span class="chip">Wake lock: unknown</span>';
+ const groups=Object.keys(grp).map(g=>`<div class=sec style="margin-top:14px">${E(g)}${g==='Phone'?' &nbsp;'+wk:''}</div><div class=qgrid>`+
+  grp[g].map(b=>`<button class="btn g ${/wake-on/.test(b.id)?'hot':''} ${b.root&&b.confirm?'warnb':''}" data-act=termbtn data-b="${E(b.id)}">${ic(BIC[b.id]||'terminal','s')} ${E(b.label)}</button>`).join('')+'</div>').join('');
+ const j=t.job;
+ const out=j?`<div class=card><div class=row><div class=grow><div class=sec>Output</div><div class=sub style="margin:2px 0;font-family:ui-monospace,Menlo,monospace">$ ${E(j.cmd)}${j.root?' <span class="chip bad">root</span>':''}</div></div>${jobStatus(j)}</div>
+  <pre id=termout class=termout>${E(clean(j.out))||(j.done?'(no output)':'')}</pre>
+  ${j.err&&!j.done?'<div class=note>Reconnecting... (the admin page restarts when you restart everything - the command keeps running.)</div>':''}
+  <div class=btns style="margin-top:10px">${j.done?'':`<button class="btn danger sm" data-act=termstop>${ic('power','s')} Stop</button>`}<button class="btn g sm" data-act=termcopy>Copy output</button><button class="btn g sm" data-act=termclear>Clear</button></div></div>`:'';
+ const rec=t.jobs.length?`<div class=card><div class=sec>Recent commands</div>`+t.jobs.map(x=>`<div class=job><div class=grow><code>${E(x.cmd.length>90?x.cmd.slice(0,90)+'...':x.cmd)}</code><div class=sub style="margin:0">${E(new Date(x.started*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}))}${x.root?' &middot; root':''}</div></div>
+  ${jobStatus(x)}<button class=mini data-act=termopen data-id="${x.id}">View</button></div>`).join('')+'</div>':'';
+ return `<div class=card><div class=row><div class=grow><span class="chip ok">Unlocked</span> <span class=sub style="margin:0"><span id=tleft>${fmtLeft(termLeft())}</span> left</span></div>
+  <button class="btn g sm" data-act=termlock>${ic('shield','s')} Lock now</button></div>
+  <div class=sec style="margin-top:14px">Run commands as</div>
+  <div class=seg style="display:flex;margin-top:6px"><button class="${t.root?'':'on'}" data-act=termroot data-v=0>Termux user</button><button class="${t.root?'on':''}" data-act=termroot data-v=1>Root</button></div>
+  <div class=note>${t.root?'Root can do anything to the phone. Files it creates inside Termux&#39;s folders belong to root and can break pkg and apt - use it for system commands only.':'Same as typing in the Termux app: files stay yours, and pkg works normally.'}</div>
+  <div class=sec style="margin-top:14px">Quick buttons</div>${groups}</div>
+  <div class=card><div class=sec>Command</div><div class=cmdrow style="margin-top:6px"><input data-term=cmd value="${E(t.cmd)}" placeholder="e.g. ls -la  or  pkg update -y" autocapitalize=off autocomplete=off spellcheck=false>
+  <button class=btn data-act=termrun>Run</button></div>
+  <div class=note>There is no keyboard input once a command runs, so add -y to commands that ask questions. Programs that take over the screen (nano, top) won&#39;t work. Every command is written to the Log tab.</div></div>`+out+rec}
+
+/* ---------- screen remote ---------- */
+function scrLeft(){return Math.max(0,Math.round((S.scr.until-Date.now())/1000))}
+function hasWebCodecs(){return !!(window.VideoDecoder&&window.EncodedVideoChunk)}
+function hasMSE(){return !!(window.MediaSource&&MediaSource.isTypeSupported&&MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01F"')&&window.ReadableStream)}
+const SCR_PRESETS={
+ smooth:{size:'720',fps:60,bitrate:8000000,codec:'auto',screenOff:false},
+ crisp:{size:'1080',fps:60,bitrate:12000000,codec:'auto',screenOff:false},
+ turbo:{size:'480',fps:60,bitrate:4000000,codec:'auto',screenOff:false},
+ saver:{size:'720',fps:30,bitrate:2000000,codec:'auto',screenOff:true}
+};
+function effectiveStreamCodec(){
+ const c=S.scr;
+ if(c.mode==='mjpeg'||c.codec==='mjpeg'||c.runtimeFallback==='mjpeg')return 'mjpeg';
+ if(c.runtimeFallback==='gpu'||c.codec==='gpu')return 'gpu';
+ if(c.codec==='auto'||c.codec==='h264'){
+  if(hasWebCodecs())return 'h264-wc';
+  if(hasMSE())return 'h264-mse';
+  return 'gpu';
+ }
+ return c.codec||'auto';
+}
+function fmtScrRate(kbps){
+ if(!kbps||kbps<1)return '';
+ return kbps>=1024?(kbps/1024).toFixed(1)+' MB/s':Math.round(kbps)+' KB/s';
+}
+function hasWS(){return typeof WebSocket==='function'}
+function wsUrl(p){return (location.protocol==='https:'?'wss://':'ws://')+location.host+p}
+function concatU8(arr){
+ if(arr.length===1)return arr[0];
+ let tot=0;for(const x of arr)tot+=x.length;
+ const out=new Uint8Array(tot);let o=0;
+ for(const x of arr){out.set(x,o);o+=x.length}
+ return out;
+}
+function scrLabel(){
+ const c=S.scr;
+ if(!c.awake&&!c.screenOff)return 'Asleep (0% drain)';
+ if(c.paused)return 'Paused';
+ const b=c.engine==='h264-mse'?'Live · H.264 MSE':c.engine==='h264-hw'?'Live · H.264 HW':c.engine==='gpu'?'Live · GPU':c.engine==='h264'?'Live · H.264':c.engine==='raw'?'Live · Raw':'Live';
+ const parts=[b];
+ if(c.vidTransport==='ws')parts.push('WS');
+ if(c.fpsActual>0)parts.push(c.fpsActual+' fps');
+ const rt=fmtScrRate(c.kbps);if(rt)parts.push(rt);
+ return parts.join(' · ');
+}
+function closeCtrlWs(){
+ const c=S.scr;
+ clearInterval(c.ctrlWsTimer);c.ctrlWsTimer=null;
+ clearTimeout(c.ctrlWsRetry);c.ctrlWsRetry=null;
+ c.ctrlWsReady=false;
+ if(c.ctrlWs){
+  try{c.ctrlWs.onopen=c.ctrlWs.onmessage=c.ctrlWs.onerror=c.ctrlWs.onclose=null;c.ctrlWs.close()}catch(e){}
+  c.ctrlWs=null;
+ }
+}
+function openCtrlWs(){
+ const c=S.scr;
+ if(!hasWS()||!c.enabled||!c.unlocked||S.tab!=='screen'||S.login||document.hidden)return;
+ if(c.ctrlWs&&(c.ctrlWs.readyState===0||c.ctrlWs.readyState===1))return;
+ closeCtrlWs();
+ try{
+  const ws=new WebSocket(wsUrl('/api/screen/ctrl'));
+  c.ctrlWs=ws;
+  ws.onopen=()=>{
+   if(c.ctrlWs!==ws)return;
+   c.ctrlWsReady=true;
+   if(c.liveInput===undefined)c.liveInput=true;
+   clearInterval(c.ctrlWsTimer);
+   c.ctrlWsTimer=setInterval(()=>{
+    if(ws.readyState===1){try{ws.send('{"type":"ping"}')}catch(e){}}
+   },15000);
+  };
+  ws.onmessage=ev=>{
+   if(c.ctrlWs!==ws)return;
+   let m=null;try{m=JSON.parse(ev.data)}catch(e){}
+   if(!m)return;
+   if(m.type==='locked'){
+    stopScreenStream(true);toggleScreenFull(false);c.unlocked=false;S.term.unlocked=false;render();return;
+   }
+   if(m.live_drag!==undefined)c.liveInput=!!m.live_drag;
+   if(m.seconds_left!==undefined){
+    c.until=Date.now()+m.seconds_left*1000;S.term.until=c.until;
+    const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
+   }
+   if(m.awake!==undefined&&m.awake!==c.awake&&!c.screenOff&&!S.scr.paused){c.awake=m.awake;render()}
+  };
+  ws.onerror=()=>{};
+  ws.onclose=()=>{
+   if(c.ctrlWs!==ws)return;
+   c.ctrlWs=null;c.ctrlWsReady=false;
+   clearInterval(c.ctrlWsTimer);c.ctrlWsTimer=null;
+   if(S.tab==='screen'&&c.enabled&&c.unlocked&&!S.login&&!document.hidden){
+    clearTimeout(c.ctrlWsRetry);
+    c.ctrlWsRetry=setTimeout(openCtrlWs,1500);
+   }
+  };
+ }catch(e){c.ctrlWs=null;c.ctrlWsReady=false}
+}
+function addScrBytes(n){
+ const c=S.scr;if(!n||n<=0)return;
+ const now=performance.now();
+ if(!c.bytesT)c.bytesT=now;
+ c.bytesWin+=n;
+ const dt=now-c.bytesT;
+ if(dt>=900){
+  c.kbps=(c.bytesWin*1000)/(dt*1024);
+  c.bytesWin=0;c.bytesT=now;
+ }
+}
+function scrConfigPayload(restart){
+ const c=S.scr;
+ return {source:c.source,size:c.size,fps:c.fps,bitrate:c.bitrate,codec:c.codec,screen_off:!!c.screenOff,show_touches:!!c.showTouches,stay_awake:!!c.stayAwake,restart_stream:!!restart};
+}
+function scrStreamQuery(){
+ const c=S.scr,eff=effectiveStreamCodec();
+ const apiCodec=(eff==='h264-wc'||eff==='h264-mse')?'h264':eff;
+ return 'source='+encodeURIComponent(c.source)+'&size='+encodeURIComponent(c.size)+'&fps='+encodeURIComponent(c.fps)+
+  '&bitrate='+encodeURIComponent(c.bitrate)+'&codec='+encodeURIComponent(apiCodec)+'&screen_off='+(c.screenOff?'1':'0')+'&q='+encodeURIComponent(c.q);
+}
+function markScrFrame(w,h){
+ const c=S.scr;c.hasFrame=true;c.errN=0;c.binFails=0;c.mseFails=0;c.h264Errs=0;
+ if(c.binWatchT){clearTimeout(c.binWatchT);c.binWatchT=null}
+ const wt=$('#scrwait');if(wt)wt.style.display='none';
+ const bz=$('#scrbox');if(bz){bz.classList.remove('off');if(w>0&&h>0)bz.classList.toggle('land',w>h)}
+ if(w>0&&h>0){c.w=w;c.h=h;const sr=$('#scrres');if(sr)sr.textContent=w+'\u00d7'+h;const fr=$('#scrfsres');if(fr)fr.textContent=w+'\u00d7'+h}
+ const now=performance.now();if(!c.fpsT)c.fpsT=now;c.fpsN++;
+ if(now-c.fpsT>=900){
+  c.fpsActual=Math.round((c.fpsN*1000)/(now-c.fpsT));c.fpsN=0;c.fpsT=now;
+  const lbl=scrLabel();
+  const sc=$('#scrstat');if(sc&&c.softErr<2){sc.className='chip ok';sc.textContent=lbl}
+  const fs=$('#scrfsstat');if(fs&&c.softErr<2){fs.className='chip ok';fs.textContent=lbl}
+ }
+}
+function closeH264Decoder(){
+ const c=S.scr;
+ if(c.h264Dec){try{if(c.h264Dec.state!=='closed')c.h264Dec.close()}catch(e){}c.h264Dec=null}
+ c.h264CfgKey='';c.h264GotKey=false;c.h264Errs=0;
+}
+function teardownMse(){
+ const c=S.scr;
+ clearInterval(c.mseVidTimer);c.mseVidTimer=null;
+ clearInterval(c.msePlayT);c.msePlayT=null;
+ const vid=$('#scrvid');
+ if(vid){try{vid.playbackRate=1.0;vid.pause();vid.removeAttribute('src');vid.load()}catch(e){}}
+ if(c.mseObjUrl){try{URL.revokeObjectURL(c.mseObjUrl)}catch(e){}c.mseObjUrl=''}
+}
+function stopScreenStream(notify,sendStop){
+ const c=S.scr;
+ clearTimeout(c.poll);c.poll=null;
+ clearTimeout(c.retryT);c.retryT=null;
+ clearTimeout(c.binWatchT);c.binWatchT=null;
+ clearInterval(c.mjpegPoll);c.mjpegPoll=null;
+ const im=$('#scrimg');
+ const wasActive=!!(c.abortCtrl||c.vidWs||(im&&im.getAttribute('src'))||c.mseObjUrl);
+ const prevGen=c.gen;
+ c.gen++;
+ c.streamSig='';
+ c.streamMode='';
+ c.vidTransport='';
+ c.pendingPkt=null;
+ c.decoding=false;
+ c.activeDecodes=0;
+ c.decodeSeq=0;
+ c.paintedSeq=0;
+ c.painting=false;
+ closeH264Decoder();
+ teardownMse();
+ if(c.readyPkt&&c.readyPkt.bmp){try{c.readyPkt.bmp.close()}catch(e){}c.readyPkt=null}
+ c.fpsActual=0;c.fpsN=0;c.fpsT=0;c.kbps=0;c.bytesWin=0;c.bytesT=0;
+ if(c.vidWs){try{c.vidWs.onopen=c.vidWs.onmessage=c.vidWs.onerror=c.vidWs.onclose=null;c.vidWs.close()}catch(e){}c.vidWs=null}
+ if(c.abortCtrl){try{c.abortCtrl.abort()}catch(e){}c.abortCtrl=null}
+ if(im&&im.getAttribute('src'))im.setAttribute('src','');
+ if(notify)closeCtrlWs();
+ if(notify&&wasActive&&sendStop!==false){
+  const body=JSON.stringify({cg:prevGen});
+  try{
+   if(navigator.sendBeacon)navigator.sendBeacon('/api/screen/stop',new Blob([body],{type:'application/json'}));
+   else fetch('/api/screen/stop',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body}).catch(()=>{});
+  }catch(e){}
+ }
+}
+function drawToScreenCanvas(source,lw,lh){
+ const c=S.scr,cv=$('#scrcanvas');
+ if(!cv)return;
+ const sw=source.displayWidth||source.codedWidth||source.width||lw||720;
+ const sh=source.displayHeight||source.codedHeight||source.height||lh||1560;
+ if(cv.width!==sw||cv.height!==sh){cv.width=sw;cv.height=sh;c.ctx=null}
+ if(!c.ctx||c.ctxCv!==cv){
+  c.ctx=cv.getContext('2d',{alpha:false})||cv.getContext('2d');
+  c.ctxCv=cv;
+ }
+ if(c.ctx)c.ctx.drawImage(source,0,0,sw,sh);
+ markScrFrame(lw||sw,lh||sh);
+}
+function paintBinaryFrame(gen){
+ const c=S.scr;
+ c.painting=false;
+ const pkt=c.readyPkt;
+ c.readyPkt=null;
+ if(!pkt||!pkt.bmp)return;
+ const bmp=pkt.bmp;
+ if(c.gen!==gen){try{bmp.close()}catch(e){}return}
+ c.engine='gpu';
+ drawToScreenCanvas(bmp,pkt.lw||bmp.width,pkt.lh||bmp.height);
+ try{bmp.close()}catch(e){}
+}
+async function drainBinaryDecode(gen){
+ const c=S.scr;
+ while(c.pendingPkt&&c.activeDecodes<2&&c.gen===gen){
+  const pkt=c.pendingPkt;
+  c.pendingPkt=null;
+  const seq=pkt.seq||(++c.decodeSeq);
+  c.activeDecodes++;
+  const isPng=pkt.data.length>4&&pkt.data[0]===0x89&&pkt.data[1]===0x50;
+  const blob=new Blob([pkt.data],{type:isPng?'image/png':'image/jpeg'});
+  createImageBitmap(blob).then(bmp=>{
+   if(c.gen!==gen||seq<c.paintedSeq){try{bmp.close()}catch(e){}return}
+   c.paintedSeq=seq;
+   if(c.readyPkt&&c.readyPkt.bmp){try{c.readyPkt.bmp.close()}catch(e){}}
+   c.readyPkt={bmp,lw:pkt.lw,lh:pkt.lh};
+   if(!c.painting){c.painting=true;requestAnimationFrame(()=>paintBinaryFrame(gen))}
+  },e=>{
+   c.binErr=(e&&e.message)||'decode failed';
+   c.binFails++;
+   if(c.gen===gen&&(c.binFails>=3||(!c.hasFrame&&c.binFails>=2))){
+    c.runtimeFallback='mjpeg';
+    syncStreamSrc(true);
+   }
+  }).finally(()=>{
+   c.activeDecodes=Math.max(0,c.activeDecodes-1);
+   if(c.pendingPkt&&c.gen===gen)drainBinaryDecode(gen);
+  });
+ }
+}
+function extractAvcCodec(bytes){
+ for(let i=0;i+6<bytes.length;i++){
+  if(bytes[i]===0&&bytes[i+1]===0&&bytes[i+2]===0&&bytes[i+3]===1&&(bytes[i+4]&0x1f)===7){
+   const h=n=>n.toString(16).padStart(2,'0').toUpperCase();
+   return 'avc1.'+h(bytes[i+5])+h(bytes[i+6])+h(bytes[i+7]);
+  }
+  if(bytes[i]===0&&bytes[i+1]===0&&bytes[i+2]===1&&(bytes[i+3]&0x1f)===7){
+   const h=n=>n.toString(16).padStart(2,'0').toUpperCase();
+   return 'avc1.'+h(bytes[i+4])+h(bytes[i+5])+h(bytes[i+6]);
+  }
+ }
+ return 'avc1.42E01F';
+}
+function feedH264Packet(data,lw,lh,flags,gen){
+ const c=S.scr;
+ if(c.gen!==gen)return;
+ if(!hasWebCodecs()){
+  c.runtimeFallback='gpu';
+  syncStreamSrc(true);
+  return;
+ }
+ const isCfg=(flags&1)!==0,isKey=(flags&2)!==0;
+ if(isCfg)c.h264SpsPps=data;
+ let payload=data;
+ if(isCfg&&!isKey){
+  // Cache SPS/PPS config unit cleanly; ScreenAgent also prepends SPS/PPS on IDRs.
+  const codecStr=extractAvcCodec(data);
+  const key=codecStr+':'+lw+'x'+lh;
+  if(c.h264CfgKey!==key||!c.h264Dec||c.h264Dec.state==='closed'){
+   closeH264Decoder();
+   c.h264CfgKey=key;
+   try{
+    c.h264Dec=new VideoDecoder({
+     output:frame=>{
+      try{if(c.gen===gen){c.engine='h264-hw';drawToScreenCanvas(frame,lw,lh)}}
+      finally{try{frame.close()}catch(e){}}
+     },
+     error:err=>{
+      c.binErr=(err&&err.message)||'H.264 decode error';
+      c.h264Errs++;c.h264GotKey=false;
+      if(c.gen===gen&&c.h264Errs>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}
+     }
+    });
+    c.h264Dec.configure({codec:codecStr,optimizeForLatency:true});
+   }catch(err){
+    c.runtimeFallback='gpu';syncStreamSrc(true);
+   }
+  }
+  return;
+ }
+ if(!c.h264Dec||c.h264Dec.state==='closed'){
+  const codecStr=extractAvcCodec(c.h264SpsPps||payload);
+  c.h264CfgKey=codecStr+':'+lw+'x'+lh;
+  try{
+   c.h264Dec=new VideoDecoder({
+    output:frame=>{
+     try{if(c.gen===gen){c.engine='h264-hw';drawToScreenCanvas(frame,lw,lh)}}
+     finally{try{frame.close()}catch(e){}}
+    },
+    error:err=>{
+     c.binErr=(err&&err.message)||'H.264 decode error';
+     c.h264Errs++;c.h264GotKey=false;
+     if(c.gen===gen&&c.h264Errs>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}
+    }
+   });
+   c.h264Dec.configure({codec:codecStr,optimizeForLatency:true});
+  }catch(err){
+   c.runtimeFallback='gpu';syncStreamSrc(true);return;
+  }
+ }
+ if(!isKey&&!c.h264GotKey)return;
+ if(isKey){
+  c.h264GotKey=true;
+ }else if(c.h264Dec.decodeQueueSize>2){
+  // Drop delta backlog cleanly and wait for next IDR so frames never smear
+  c.h264GotKey=false;
+  return;
+ }
+ try{
+  const nowTs=Math.round(performance.now()*1000);
+  c.h264Ts=Math.max(c.h264Ts+1000,nowTs);
+  c.h264Dec.decode(new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:c.h264Ts,data:payload}));
+ }catch(err){
+  c.h264Errs++;
+  if(c.h264Errs>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}
+ }
+}
+function findRsm1(buf,from,len){
+ for(let i=from;i+3<len;i++){
+  if(buf[i]===0x52&&buf[i+1]===0x53&&buf[i+2]===0x4d&&buf[i+3]===0x31)return i;
+ }
+ return -1;
+}
+function findFrameMagic(buf,from,len){
+ for(let i=from;i+3<len;i++){
+  if(buf[i]===0x52&&buf[i+1]===0x53&&(buf[i+2]===0x4d||buf[i+2]===0x48)&&buf[i+3]===0x31){
+   return {idx:i,kind:buf[i+2]===0x48?'H':'M'};
+  }
+ }
+ return null;
+}
+function extractAvcCFromInit(bytes){
+ for(let i=0;i+12<bytes.length;i++){
+  if(bytes[i]===0x61&&bytes[i+1]===0x76&&bytes[i+2]===0x63&&bytes[i+3]===0x43){
+   const h=n=>n.toString(16).padStart(2,'0').toUpperCase();
+   return 'avc1.'+h(bytes[i+5])+h(bytes[i+6])+h(bytes[i+7]);
+  }
+ }
+ return 'avc1.42E01F';
+}
+function parseFmp4InitEnd(buf,len){
+ let off=0,sawFtyp=false,sawMoov=false;
+ while(off+8<=len){
+  const sz=((buf[off]<<24)|(buf[off+1]<<16)|(buf[off+2]<<8)|buf[off+3])>>>0;
+  if(sz<8||sz>2097152)return -1;
+  if(off+sz>len)return 0;
+  const tp=String.fromCharCode(buf[off+4],buf[off+5],buf[off+6],buf[off+7]);
+  if(tp==='ftyp')sawFtyp=true;
+  if(tp==='moov'){sawMoov=true;return off+sz}
+  off+=sz;
+ }
+ return sawFtyp||sawMoov?0:0;
+}
+function findFtypOffset(buf){
+ for(let i=4;i+4<=buf.length;i++){
+  if(buf[i]===0x66&&buf[i+1]===0x74&&buf[i+2]===0x79&&buf[i+3]===0x70){
+   const sz=((buf[i-4]<<24)|(buf[i-3]<<16)|(buf[i-2]<<8)|buf[i-1])>>>0;
+   if(sz>=16&&sz<=128)return i-4;
+  }
+ }
+ return -1;
+}
+function hasMoofKeyframe(u8){
+ for(let i=4;i+20<=u8.length;i++){
+  if(u8[i]===0x74&&u8[i+1]===0x72&&u8[i+2]===0x75&&u8[i+3]===0x6e){
+   const bsz=((u8[i-4]<<24)|(u8[i-3]<<16)|(u8[i-2]<<8)|u8[i-1])>>>0;
+   if(bsz>=20&&i+16<=u8.length&&(u8[i+7]&4)!==0){
+    const off=((u8[i+7]&1)!==0)?i+16:i+12;
+    if(off+4<=u8.length){
+     const fl=((u8[off]<<24)|(u8[off+1]<<16)|(u8[off+2]<<8)|u8[off+3])>>>0;
+     if((fl&0x02000000)!==0)return true;
+    }
+   }
+  }
+ }
+ return false;
+}
+async function startMseStream(gen){
+ const c=S.scr,vid=$('#scrvid'),ac=c.abortCtrl;
+ if(!vid||!ac||!hasMSE()){c.runtimeFallback='gpu';syncStreamSrc(true);return}
+ c.engine='h264-mse';
+ clearTimeout(c.binWatchT);
+ c.binWatchT=setTimeout(()=>{
+  if(c.gen===gen&&!c.hasFrame&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused){
+   c.binErr='H.264 MSE timed out; switching to Turbo GPU JPEG';
+   c.runtimeFallback='gpu';
+   syncStreamSrc(true);
+  }
+ },5000);
+ let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),syncedFirst=false;
+ const tuneMseSync=()=>{
+  if(!initDone||!vid||!vid.buffered||!vid.buffered.length)return;
+  const start=vid.buffered.start(0),end=vid.buffered.end(vid.buffered.length-1);
+  const lag=end-vid.currentTime;
+  if(!syncedFirst){
+   syncedFirst=true;
+   if(lag>0.04){try{vid.currentTime=Math.max(start,end-0.015)}catch(e){}}
+   return;
+  }
+  if(lag>0.28){
+   try{vid.currentTime=Math.max(start,end-0.025)}catch(e){}
+   if(vid.playbackRate!==1.0)vid.playbackRate=1.0;
+  }else if(lag>0.14){
+   if(vid.playbackRate!==1.25)vid.playbackRate=1.25;
+  }else if(lag>0.05){
+   if(vid.playbackRate!==1.08)vid.playbackRate=1.08;
+  }else if(vid.playbackRate!==1.0){
+   vid.playbackRate=1.0;
+  }
+  if(vid.currentTime-start>2.5&&sb&&!sb.updating){
+   try{sb.remove(0,vid.currentTime-1.0)}catch(e){}
+  }
+ };
+ const flushQ=()=>{
+  if(!sb||sb.updating||!ms||ms.readyState!=='open')return;
+  if(queue.length>0){
+   const next=queue.length===1?queue.shift():concatU8(queue.splice(0,queue.length));
+   try{sb.appendBuffer(next)}catch(err){
+    if(err&&err.name==='QuotaExceededError'){
+     queue.unshift(next);
+     try{if(vid.buffered.length>0&&vid.currentTime>vid.buffered.start(0)+0.5)sb.remove(0,vid.currentTime-0.3)}catch(e){}
+    }else{
+     c.mseFails++;
+     if(c.gen===gen&&c.mseFails>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}
+    }
+   }
+  }else{
+   tuneMseSync();
+  }
+ };
+ const onMseChunk=value=>{
+  if(!value||!value.length||c.gen!==gen||rotated)return;
+  addScrBytes(value.length);
+  if(!initDone){
+   const nb=new Uint8Array(initBuf.length+value.length);
+   nb.set(initBuf,0);nb.set(value,initBuf.length);initBuf=nb;
+   const endIdx=parseFmp4InitEnd(initBuf,initBuf.length);
+   if(endIdx<0)throw new Error('Invalid fMP4 header');
+   if(endIdx===0)return;
+   const initSeg=initBuf.slice(0,endIdx);
+   const rest=endIdx<initBuf.length?initBuf.slice(endIdx):null;
+   initBuf=new Uint8Array(0);
+   const codecStr=extractAvcCFromInit(initSeg);
+   const mime='video/mp4; codecs="'+codecStr+'"';
+   if(!MediaSource.isTypeSupported(mime))throw new Error('Unsupported MSE codec '+codecStr);
+   sb=ms.addSourceBuffer(mime);
+   sb.mode='segments';
+   sb.addEventListener('updateend',flushQ);
+   sb.addEventListener('error',()=>{c.mseFails++;if(c.gen===gen&&c.mseFails>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}});
+   initDone=true;
+   queue.push(initSeg);
+   if(rest&&rest.length)queue.push(rest);
+   flushQ();
+   try{vid.play().catch(()=>{})}catch(e){}
+  }else{
+   if(findFtypOffset(value)>=0){
+    rotated=true;
+    clearTimeout(c.retryT);c.retryT=setTimeout(()=>syncStreamSrc(true),30);return;
+   }
+   if(queue.length>10){
+    let kIdx=-1;
+    for(let i=queue.length-1;i>=0;i--){if(hasMoofKeyframe(queue[i])){kIdx=i;break}}
+    if(kIdx>0)queue.splice(0,kIdx);
+   }
+   if(queue.length>8&&hasMoofKeyframe(value))queue.length=0;
+   queue.push(value);
+   flushQ();
+  }
+ };
+ const watchFrames=()=>{
+  if(c.gen!==gen)return;
+  if(vid.requestVideoFrameCallback){
+   const step=()=>{
+    if(c.gen!==gen)return;
+    if(vid.videoWidth>0)markScrFrame(vid.videoWidth,vid.videoHeight);
+    vid.requestVideoFrameCallback(step);
+   };
+   vid.requestVideoFrameCallback(step);
+  }else{
+   clearInterval(c.mseVidTimer);
+   c.mseVidTimer=setInterval(()=>{
+    if(c.gen!==gen){clearInterval(c.mseVidTimer);return}
+    const q=vid.getVideoPlaybackQuality&&vid.getVideoPlaybackQuality();
+    if(q&&q.totalVideoFrames>lastVidFrames){
+     const d=q.totalVideoFrames-lastVidFrames;lastVidFrames=q.totalVideoFrames;
+     for(let i=0;i<d;i++)markScrFrame(vid.videoWidth,vid.videoHeight);
+    }else if(vid.videoWidth>0&&!vid.paused){markScrFrame(vid.videoWidth,vid.videoHeight)}
+   },500);
+  }
+ };
+ try{
+  ms=new MediaSource();
+  const objUrl=URL.createObjectURL(ms);
+  c.mseObjUrl=objUrl;
+  vid.src=objUrl;
+  await new Promise((res,rej)=>{
+   const to=setTimeout(()=>rej(new Error('MSE open timeout')),3000);
+   ms.addEventListener('sourceopen',()=>{clearTimeout(to);res()},{once:true});
+  });
+  if(c.gen!==gen)return;
+  c.errN=0;
+  watchFrames();
+  clearInterval(c.msePlayT);
+  c.msePlayT=setInterval(()=>{
+   if(c.gen!==gen){clearInterval(c.msePlayT);c.msePlayT=null;return}
+   if(vid.paused&&!c.paused&&c.unlocked&&initDone){try{vid.play().catch(()=>{})}catch(e){}}
+   tuneMseSync();
+  },55);
+  let usedWs=false;
+  if(hasWS()){
+   try{
+    await new Promise((res,rej)=>{
+     let opened=false,gotChunk=false,agentErr=null;
+     const ws=new WebSocket(wsUrl('/api/screen/ws?'+scrStreamQuery()+'&mode=mse&cg='+gen));
+     ws.binaryType='arraybuffer';
+     c.vidWs=ws;
+     ws.onopen=()=>{
+      if(c.gen!==gen){try{ws.close()}catch(e){}res();return}
+      opened=true;c.vidTransport='ws';
+     };
+     ws.onmessage=ev=>{
+      if(c.gen!==gen)return;
+      if(typeof ev.data==='string'){
+       let m=null;try{m=JSON.parse(ev.data)}catch(e){}
+       if(m&&m.type==='err'){
+        c.binErr=m.msg||'H.264 MSE unavailable';
+        agentErr=m.fallback||'gpu';
+        rej(new Error('MSE_AGENT_ERR:'+agentErr));
+       }
+       return;
+      }
+      if(!(ev.data instanceof ArrayBuffer))return;
+      gotChunk=true;
+      try{onMseChunk(new Uint8Array(ev.data))}catch(err){rej(err)}
+      if(rotated)res();
+     };
+     ws.onerror=()=>{
+      if(!gotChunk&&!agentErr)rej(new Error('WS_FALLBACK'));
+     };
+     ws.onclose=()=>{
+      if(c.vidWs===ws){c.vidWs=null;if(c.vidTransport==='ws')c.vidTransport='';}
+      if(agentErr)return;
+      if(!opened||!gotChunk)rej(new Error('WS_FALLBACK'));else res();
+     };
+    });
+    usedWs=true;
+   }catch(wse){
+    const wm=String(wse&&wse.message||'');
+    if(wm.indexOf('MSE_AGENT_ERR:')===0){
+     const fb=wm.slice(14);
+     if(c.gen===gen&&fb!=='none'){c.runtimeFallback=fb||'gpu';syncStreamSrc(true);return}
+     throw wse;
+    }
+    if(wm!=='WS_FALLBACK')throw wse;
+    if(c.gen!==gen)return;
+   }
+  }
+  if(!usedWs&&c.gen===gen){
+   c.vidTransport='http';
+   const resp=await fetch('/api/screen/mp4?'+scrStreamQuery()+'&cg='+gen,{signal:ac.signal,cache:'no-store'});
+   if(c.gen!==gen)return;
+   if(resp.status===401){stopScreenStream(false);S.login=true;render();return}
+   if(resp.status===403){stopScreenStream(false);loadScreenInfo();return}
+   if(!resp.ok||!resp.body)throw new Error('HTTP '+resp.status);
+   const reader=resp.body.getReader();
+   while(c.gen===gen&&!rotated){
+    const {done,value}=await reader.read();
+    if(done||c.gen!==gen)break;
+    onMseChunk(value);
+   }
+  }
+ }catch(e){
+  if(e&&e.name==='AbortError')return;
+  c.mseFails++;
+  if(c.gen===gen){
+   if(c.mseFails>=2||/MSE_AGENT_ERR|HTTP 503|HTTP 400|Unsupported MSE|Invalid fMP4/.test(String(e&&e.message||''))){
+    c.runtimeFallback='gpu';
+    syncStreamSrc(true);
+    return;
+   }
+  }
+ }
+ if(c.gen===gen){
+  clearTimeout(c.binWatchT);c.binWatchT=null;
+  clearInterval(c.msePlayT);c.msePlayT=null;
+  clearInterval(c.mseVidTimer);c.mseVidTimer=null;
+  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';
+  if(!rotated&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
+   clearTimeout(c.retryT);
+   c.retryT=setTimeout(()=>syncStreamSrc(true),600);
+  }
+ }
+}
+async function startBinaryStream(gen){
+ const c=S.scr;
+ const ac=c.abortCtrl;if(!ac)return;
+ const url='/api/screen/vstream?'+scrStreamQuery()+'&cg='+gen;
+ let retryDelay=500,gotAny=false;
+ clearTimeout(c.binWatchT);
+ c.binWatchT=setTimeout(()=>{
+  if(c.gen===gen&&!c.hasFrame&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused){
+   if(effectiveStreamCodec()==='h264-wc'){
+    c.binErr='H.264 WebCodecs timed out; switching to Turbo GPU JPEG';
+    c.runtimeFallback='gpu';
+   }else{
+    c.binErr='Stream slow to start; retrying MJPEG';
+    c.runtimeFallback='mjpeg';
+   }
+   syncStreamSrc(true);
+  }
+ },5000);
+ try{
+  let usedWs=false;
+  if(hasWS()){
+   try{
+    await new Promise((res,rej)=>{
+     let opened=false,gotWs=false;
+     const ws=new WebSocket(wsUrl('/api/screen/ws?'+scrStreamQuery()+'&mode=bin&cg='+gen));
+     ws.binaryType='arraybuffer';
+     c.vidWs=ws;
+     ws.onopen=()=>{
+      if(c.gen!==gen){try{ws.close()}catch(e){}res();return}
+      opened=true;c.vidTransport='ws';c.errN=0;
+     };
+     ws.onmessage=ev=>{
+      if(c.gen!==gen||!(ev.data instanceof ArrayBuffer))return;
+      const u8=new Uint8Array(ev.data);
+      addScrBytes(u8.length);
+      if(u8.length>=16&&u8[0]===0x52&&u8[1]===0x53&&u8[2]===0x48&&u8[3]===0x31){
+       const plen=((u8[4]<<24)|(u8[5]<<16)|(u8[6]<<8)|u8[7])>>>0;
+       if(plen>0&&16+plen<=u8.length){
+        const lw=(u8[8]<<8)|u8[9],lh=(u8[10]<<8)|u8[11],flags=u8[12];
+        gotAny=true;gotWs=true;
+        feedH264Packet(u8.subarray(16,16+plen),lw,lh,flags,gen);
+       }
+      }else if(u8.length>=12&&u8[0]===0x52&&u8[1]===0x53&&u8[2]===0x4d&&u8[3]===0x31){
+       const plen=((u8[4]<<24)|(u8[5]<<16)|(u8[6]<<8)|u8[7])>>>0;
+       if(plen>0&&12+plen<=u8.length){
+        const lw=(u8[8]<<8)|u8[9],lh=(u8[10]<<8)|u8[11];
+        gotAny=true;gotWs=true;
+        c.pendingPkt={data:u8.subarray(12,12+plen),lw,lh,seq:++c.decodeSeq};
+        drainBinaryDecode(gen);
+       }
+      }
+     };
+     ws.onerror=()=>{
+      if(!gotWs)rej(new Error('WS_FALLBACK'));
+     };
+     ws.onclose=()=>{
+      if(c.vidWs===ws){c.vidWs=null;if(c.vidTransport==='ws')c.vidTransport='';}
+      if(!opened||!gotWs)rej(new Error('WS_FALLBACK'));else res();
+     };
+    });
+    usedWs=true;
+   }catch(wse){
+    if(String(wse&&wse.message)!=='WS_FALLBACK')throw wse;
+    if(c.gen!==gen)return;
+   }
+  }
+  if(!usedWs&&c.gen===gen){
+   c.vidTransport='http';
+   const resp=await fetch(url,{signal:ac.signal,cache:'no-store'});
+   if(c.gen!==gen)return;
+   if(resp.status===401){stopScreenStream(false);S.login=true;render();return}
+   if(resp.status===403){stopScreenStream(false);loadScreenInfo();return}
+   if(!resp.ok||!resp.body)throw new Error('HTTP '+resp.status);
+   const reader=resp.body.getReader();
+   let buf=new Uint8Array(262144),len=0;
+   c.errN=0;
+   while(c.gen===gen){
+    const {done,value}=await reader.read();
+    if(done||c.gen!==gen)break;
+    if(value&&value.length){
+     addScrBytes(value.length);
+     if(len+value.length>buf.length){
+      const nb=new Uint8Array(Math.max(buf.length*2,len+value.length));
+      nb.set(buf.subarray(0,len));
+      buf=nb;
+     }
+     buf.set(value,len);
+     len+=value.length;
+     let off=0,bestRsm=null;
+     while(off+12<=len){
+      const m=findFrameMagic(buf,off,len);
+      if(!m){off=Math.max(off,len-3);break}
+      if(m.idx>off){off=m.idx}
+      if(m.kind==='H'){
+       if(off+16>len)break;
+       const plen=((buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7])>>>0;
+       if(plen===0||plen>8388608){off+=4;continue}
+       if(off+16+plen>len)break;
+       const lw=(buf[off+8]<<8)|buf[off+9],lh=(buf[off+10]<<8)|buf[off+11],flags=buf[off+12];
+       gotAny=true;
+       feedH264Packet(buf.slice(off+16,off+16+plen),lw,lh,flags,gen);
+       off+=16+plen;
+      }else{
+       if(off+12>len)break;
+       const plen=((buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7])>>>0;
+       if(plen===0||plen>8388608){off+=4;continue}
+       if(off+12+plen>len)break;
+       const lw=(buf[off+8]<<8)|buf[off+9],lh=(buf[off+10]<<8)|buf[off+11];
+       bestRsm={data:buf.slice(off+12,off+12+plen),lw,lh};
+       off+=12+plen;
+      }
+     }
+     if(bestRsm){
+      gotAny=true;
+      bestRsm.seq=++c.decodeSeq;
+      c.pendingPkt=bestRsm;
+      drainBinaryDecode(gen);
+     }
+     if(off>0){
+      if(off<len)buf.copyWithin(0,off,len);
+      len-=off;
+     }
+    }
+   }
+  }
+  retryDelay=gotAny?350:900;
+ }catch(e){
+  if(e&&e.name==='AbortError')return;
+  c.errN++;
+  if(!c.hasFrame&&c.errN>=3){c.runtimeFallback=effectiveStreamCodec()==='h264-wc'?'gpu':'mjpeg';syncStreamSrc(true);return}
+  retryDelay=Math.min(4000,600*c.errN);
+ }
+ if(c.gen===gen){
+  clearTimeout(c.binWatchT);c.binWatchT=null;
+  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';
+  if(S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
+   clearTimeout(c.retryT);
+   c.retryT=setTimeout(()=>syncStreamSrc(true),retryDelay);
+  }
+ }
+}
+function syncStreamSrc(force){
+ const c=S.scr,cv=$('#scrcanvas'),im=$('#scrimg'),vid=$('#scrvid');if(!cv&&!im&&!vid)return;
+ const want=S.tab==='screen'&&c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden;
+ if(!want){stopScreenStream(false);if(!c.unlocked||!c.enabled||S.tab!=='screen'||document.hidden)closeCtrlWs();return}
+ openCtrlWs();
+ const eff=effectiveStreamCodec();
+ const useMse=eff==='h264-mse'&&hasMSE()&&vid;
+ const canBin=!!(window.ReadableStream&&window.createImageBitmap&&typeof AbortController!=='undefined'&&cv);
+ const useBin=!useMse&&eff!=='mjpeg'&&c.runtimeFallback!=='mjpeg'&&canBin;
+ const sig=scrStreamQuery()+'|'+(useMse?'mse':useBin?'bin':'mjpeg');
+ const mb=document.querySelector('[data-act=scrmode]');if(mb)mb.textContent=useMse?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG';
+ if(useMse){
+  if(cv)cv.style.display='none';
+  if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
+  clearInterval(c.mjpegPoll);c.mjpegPoll=null;
+  vid.style.display='block';
+  if(!force&&c.abortCtrl&&c.streamSig===sig&&c.streamMode==='mse')return;
+  stopScreenStream(false);
+  c.streamSig=sig;c.streamMode='mse';
+  c.abortCtrl=new AbortController();
+  startMseStream(c.gen);
+ }else if(useBin){
+  if(vid)vid.style.display='none';
+  if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
+  clearInterval(c.mjpegPoll);c.mjpegPoll=null;
+  cv.style.display='block';
+  if(!force&&c.abortCtrl&&c.streamSig===sig&&c.streamMode==='bin')return;
+  stopScreenStream(false);
+  c.streamSig=sig;c.streamMode='bin';
+  c.abortCtrl=new AbortController();
+  startBinaryStream(c.gen);
+ }else if(im){
+  if(vid)vid.style.display='none';
+  if(cv)cv.style.display='none';
+  im.style.display='block';
+  if(!force&&c.streamMode==='mjpeg'&&c.streamSig===sig)return;
+  stopScreenStream(false);
+  c.streamSig=sig;c.streamMode='mjpeg';c.vidTransport='http';
+  im.setAttribute('src','/api/screen/stream?'+scrStreamQuery()+'&g='+c.gen+'&cg='+c.gen);
+  c.mjpegPoll=setInterval(()=>{
+   if(im.naturalWidth>0&&im.naturalHeight>0){markScrFrame(im.naturalWidth,im.naturalHeight);clearInterval(c.mjpegPoll);c.mjpegPoll=null}
+  },250);
+ }
+}
+async function loadScreenLogs(){
+ try{const r=await api('/api/log?cat=terminal&limit=40');S.scr.logs=r.entries||[]}catch(e){}
+ if(S.tab==='screen'&&S.scr.subtab==='logs')render();
+}
+async function loadScreenRecordings(){
+ try{const r=await api('/api/screen/recordings');S.scr.recs=r.items||[]}catch(e){}
+ const recTab=document.querySelector('[data-act=scrsub][data-v=rec]');
+ if(recTab)recTab.textContent='Captures ('+S.scr.recs.length+')';
+ if(S.tab==='screen'&&S.scr.subtab==='rec')render();
+}
+function scrDiagHtml(d){
+ if(!d)return '';
+ return `<b>Diagnostics</b> &middot; ${d.ok?'<span style="color:var(--ok)">Agent OK</span>':'<span style="color:var(--bad)">Agent Error</span>'} &middot; ABI: ${E((d.agent&&d.agent.abi)||'?')} &middot; SC:${d.agent&&d.agent.sc_api?'yes':'no'} DM:${d.agent&&d.agent.dm_api?'yes':'no'} &middot; Pref bridge: ${E(d.pref_bridge||'auto')}<br>Encoders: ${E(((d.agent&&d.agent.encoders)||[]).map(x=>x.name+(x.hw?'(HW)':'(SW)')).join(', ')||'none')}${d.last_err?'<br><span style="color:var(--warn)">Last note: '+E(d.last_err)+'</span>':''}`;
+}
+function syncScrUi(){
+ const c=S.scr;
+ const isPreset=k=>{const p=SCR_PRESETS[k];return c.size===p.size&&c.fps===p.fps&&c.bitrate===p.bitrate&&c.codec===p.codec&&!!c.screenOff===!!p.screenOff};
+ document.querySelectorAll('[data-act=scrpreset]').forEach(el=>el.classList.toggle('on',isPreset(el.dataset.v)));
+ document.querySelectorAll('[data-act=scrsrc]').forEach(el=>el.classList.toggle('on',c.source===el.dataset.v));
+ document.querySelectorAll('[data-act=scrsz]').forEach(el=>el.classList.toggle('on',c.size===el.dataset.v));
+ document.querySelectorAll('[data-act=scrfps]').forEach(el=>el.classList.toggle('on',c.fps===Number(el.dataset.v)));
+ document.querySelectorAll('[data-act=scrbps]').forEach(el=>el.classList.toggle('on',c.bitrate===Number(el.dataset.v)));
+ document.querySelectorAll('[data-act=scrcodec]').forEach(el=>el.classList.toggle('on',c.codec===el.dataset.v));
+ document.querySelectorAll('[data-act=scrtog]').forEach(el=>{const on=!!c[el.dataset.k];el.classList.toggle('g',!on);el.textContent=on?'ON':'Off'});
+ const sn=$('[data-act=scrsnap]');if(sn){sn.disabled=!!c.snapBusy;sn.textContent=c.snapBusy?'Saving...':'Snapshot'}
+ const eff=effectiveStreamCodec();
+ const mb=$('[data-act=scrmode]');if(mb)mb.textContent=eff==='h264-mse'?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG';
+ const rh=$('[data-act=scrretryh264]');if(rh)rh.style.display=c.runtimeFallback?'inline-flex':'none';
+ const wt=$('#scrwait');if(wt){const isOff=(!c.awake&&!c.screenOff)||c.paused;wt.style.display=(!isOff&&!c.hasFrame)?'flex':'none'}
+ const adbChip=$('#scradbchip');if(adbChip){adbChip.className='chip '+(c.adb5555?'ok':'');adbChip.textContent=c.adb5555?'ADB :5555 active':'ADB :5555 off'}
+ const adbBtn=$('[data-act=scradb]');if(adbBtn){adbBtn.disabled=!!c.adbBusy;adbBtn.className='mini '+(c.adb5555?'on':'');adbBtn.textContent=c.adbBusy?'Working...':(c.adb5555?'Disable :5555':'Enable :5555')}
+ const db=$('[data-act=scrdiag]');if(db){db.disabled=!!c.diagBusy;db.innerHTML=ic('activity','s')+' '+(c.diagBusy?'Probing encoders...':'Run Diagnostics')}
+ const dbox=$('#scrdiagbox');if(dbox){dbox.style.display=c.diag?'block':'none';if(c.diag)dbox.innerHTML=scrDiagHtml(c.diag)}
+}
+async function saveScreenCfg(restart){
+ const c=S.scr;
+ const seq=++c.cfgSeq;
+ c.cfgBusy=true;
+ if(restart){c.runtimeFallback='';c.hasFrame=false;if($('#scrstage'))syncScrUi()}
+ try{
+  const r=await api('/api/screen/config',scrConfigPayload(restart),6000);
+  if(seq!==c.cfgSeq)return;
+  if(r&&r.config)applyCfgFromServer(r.config);
+  if($('#scrstage'))syncScrUi();
+  if(restart){stopScreenStream(false,false);syncStreamSrc(true)}
+ }catch(e){if(seq===c.cfgSeq)toast(e.message,true)}
+ finally{if(seq===c.cfgSeq)c.cfgBusy=false}
+}
+function applyCfgFromServer(cf){
+ if(!cf)return;const c=S.scr;
+ if(cf.source)c.source=cf.source;
+ if(cf.size)c.size=String(cf.size);
+ if(cf.fps)c.fps=Number(cf.fps);
+ if(cf.bitrate)c.bitrate=Number(cf.bitrate);
+ if(cf.codec)c.codec=cf.codec;
+ if(cf.screen_off!==undefined)c.screenOff=!!cf.screen_off;
+ if(cf.show_touches!==undefined)c.showTouches=!!cf.show_touches;
+ if(cf.stay_awake!==undefined)c.stayAwake=!!cf.stay_awake;
+}
+async function loadScreenDiag(){
+ const c=S.scr;if(c.diagBusy)return;
+ c.diagBusy=true;
+ if($('#scrstage'))syncScrUi();else render();
+ try{c.diag=await api('/api/screen/diag?force=1',null,8000);toast('Diagnostics updated')}
+ catch(e){toast(e.message,true)}
+ finally{c.diagBusy=false;if(S.tab==='screen'){if($('#scrstage'))syncScrUi();else render()}}
+}
+async function loadScreenInfo(soft){
+ const c=S.scr;
+ if(c.busy)return;
+ c.busy=true;
+ const wasOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
+ let needRender=true;
+ try{
+  const r=await api('/api/screen/info'+(soft?'?fast=1':''),null,6000);
+  c.loaded=true;c.enabled=r.enabled;c.unlocked=r.unlocked;c.until=Date.now()+r.seconds_left*1000;
+  c.awake=r.awake;c.w=r.w||720;c.h=r.h||1560;c.gpu=!!r.gpu;c.ffmpeg=r.ffmpeg;c.engine=r.engine||'gpu';c.bridge=r.bridge||'';c.prefBridge=r.pref_bridge||'';c.enc=r.enc||'';c.note=r.note||'';c.err='';c.softErr=0;
+  c.txFps=r.tx_fps||0;c.txKbps=r.tx_kbps||0;c.txDrops=r.tx_drops||0;c.adb5555=!!r.adb5555;
+  if(r.device)c.device=r.device;
+  if(r.config&&!c.cfgBusy)applyCfgFromServer(r.config);
+  if(S.info.term)S.info.term.enabled=r.enabled;
+  S.term.enabled=r.enabled;S.term.unlocked=r.unlocked;S.term.until=c.until;
+  const nowOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
+  if(soft&&$('#scrstage')&&wasOk===nowOk){
+   const lbl=scrLabel();
+   const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
+   const sr=$('#scrres');if(sr)sr.textContent=c.w+'\u00d7'+c.h;
+   const fr=$('#scrfsres');if(fr)fr.textContent=c.w+'\u00d7'+c.h;
+   const sc=$('#scrstat');if(sc){sc.className='chip '+(nowOk?'ok':'warn');sc.textContent=lbl}
+   const fs=$('#scrfsstat');if(fs){fs.className='chip '+(nowOk?'ok':'warn');fs.textContent=lbl}
+   const eg=$('#screng');if(eg){const diag=[c.bridge,c.enc].filter(Boolean).join(' · ');eg.textContent=diag;eg.style.display=diag?'inline-flex':'none'}
+   const tx=$('#scrtx');if(tx){const txTxt=c.txKbps>0?('Server TX: '+c.txFps+' fps · '+fmtScrRate(c.txKbps)+(c.txDrops?' · '+c.txDrops+' drops':'')):'';tx.textContent=txTxt;tx.style.display=txTxt?'inline-flex':'none'}
+   syncScrUi();
+   if(nowOk){
+    const im=$('#scrimg'),cv=$('#scrcanvas'),vid=$('#scrvid'),bz=$('#scrbox');
+    if(bz){const aw=(vid&&vid.videoWidth>0&&vid.style.display!=='none')?vid.videoWidth:(cv&&cv.width>0&&cv.style.display!=='none')?cv.width:(im&&im.naturalWidth>0?im.naturalWidth:c.w),ah=(vid&&vid.videoHeight>0&&vid.style.display!=='none')?vid.videoHeight:(cv&&cv.height>0&&cv.style.display!=='none')?cv.height:(im&&im.naturalHeight>0?im.naturalHeight:c.h);bz.classList.toggle('land',aw>ah)}
+    syncStreamSrc(false);
+   }
+   needRender=false;
+  }
+ }catch(e){
+  if(e.message==='signin'){c.busy=false;return}
+  if(soft&&c.loaded&&c.unlocked&&$('#scrstage')){
+   c.softErr++;
+   const sc=$('#scrstat');if(sc&&c.softErr>=2){sc.className='chip warn';sc.textContent='Reconnecting...'}
+   needRender=false;
+  }else{
+   c.loaded=true;c.err=e.name==='AbortError'?'Timed out reaching the phone':e.message;
+  }
+ }finally{
+  c.busy=false;
+ }
+ if(needRender&&S.tab==='screen'&&!S.edit&&!S.pick)render();
+}
+function toggleScreenFull(forceState){
+ const c=S.scr;
+ const next=forceState===undefined?!c.full:!!forceState;
+ c.full=next;
+ const st=$('#scrstage');
+ if(st)st.classList.toggle('full',next);
+ if(next){
+  if(st&&!document.fullscreenElement&&!(document.webkitFullscreenElement)){
+   try{
+    if(st.requestFullscreen)st.requestFullscreen().catch(()=>{});
+    else if(st.webkitRequestFullscreen)st.webkitRequestFullscreen();
+   }catch(e){}
+  }
+ }else{
+  if(document.fullscreenElement||document.webkitFullscreenElement){
+   try{
+    if(document.exitFullscreen)document.exitFullscreen().catch(()=>{});
+    else if(document.webkitExitFullscreen)document.webkitExitFullscreen();
+   }catch(e){}
+  }
+ }
+}
+function showTapDot(nx,ny,cx,cy){
+ const bz=$('#scrbox');if(!bz)return;
+ const d=document.createElement('div');d.className='tapdot';
+ if(typeof cx==='number'&&typeof cy==='number'){
+  const br=bz.getBoundingClientRect();
+  d.style.left=Math.max(0,Math.min(br.width,cx-br.left))+'px';
+  d.style.top=Math.max(0,Math.min(br.height,cy-br.top))+'px';
+ }else{
+  d.style.left=(nx*100)+'%';d.style.top=(ny*100)+'%';
+ }
+ bz.appendChild(d);setTimeout(()=>d.remove(),450);
+}
+async function sendScreenInput(body,quiet){
+ const c=S.scr;
+ if(c.ctrlWs&&c.ctrlWs.readyState===1){
+  try{
+   c.ctrlWs.send(JSON.stringify(body));
+   return {ok:true,ws:true,live_drag:c.liveInput!==false};
+  }catch(e){}
+ }
+ try{
+  const r=await api('/api/screen/input',body,quiet?2500:6000);
+  if(r&&r.live_drag!==undefined)S.scr.liveInput=!!r.live_drag;
+  S.scr.until=Date.now()+r.seconds_left*1000;S.term.until=S.scr.until;
+  const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
+  if(!quiet&&r.awake!==undefined&&r.awake!==S.scr.awake&&!S.scr.screenOff){S.scr.awake=r.awake;render()}
+  return r;
+ }catch(x){
+  if(/locked|switched off/.test(x.message)){stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()}
+  else if(!quiet&&x.name!=='AbortError')toast(x.message,true);
+  return null;
+ }
+}
+function vScreen(){
+ const c=S.scr;
+ if(!c.loaded)return '<div class=empty>Loading...</div>';
+ if(c.err)return `<div class=card><span class="chip bad">Couldn't read screen status</span><div class=sub style="margin-top:8px">${E(c.err)}</div><div class=btns><button class="btn sm" data-act=scrretry>${ic('refresh','s')} Retry</button></div></div>`;
+ if(!c.enabled)return `<div class=card><div class=empty style="padding:12px"><div class=big>${ic('monitor','l')}</div><b>Remote Screen is switched off</b><div class=sub>It shares the Terminal security lock so nobody can see or tap your phone without unlocking.</div><div class=btns style="justify-content:center"><button class="btn sm" data-act=tab data-t=about>Open About tab</button></div></div></div>`;
+ if(!c.unlocked)return `<div class=card><div class=row><span class="ring" style="background:var(--warnbg);color:var(--warn)">${ic('shield','l')}</span><div class=grow><h2>Remote Screen is locked</h2>
+  <div class=sub style="margin:0">Enter your admin password to view and control the phone. Locks automatically after 10 idle minutes.</div></div></div>
+  <div style="margin-top:14px"><label>Password</label><input data-scr=pw type=password value="${E(c.pw)}" autocomplete=current-password></div>
+  <button class="btn big" data-act=scrunlock>${ic('key','s')} Unlock</button></div>`;
+ const dev=c.device||{};
+ const targetTxt=dev.model?`${E(dev.model)}${dev.release?' &bull; Android '+E(dev.release):''}${dev.sdk?' (API '+dev.sdk+')':''}`:'Target device';
+ const camAllowed=!dev.sdk||dev.sdk>=31;
+ const eff=effectiveStreamCodec();
+ const liveLbl=scrLabel();
+ const fsSizes=[['1080','1080p'],['720','720p'],['480','480p'],['auto','Auto']].map(s=>`<button class="mini ${c.size===s[0]?'on':''}" data-act=scrsz data-v="${s[0]}">${s[1]}</button>`).join('');
+ const isLand=c.w>c.h,isOff=(!c.awake&&!c.screenOff)||c.paused;
+ const over=(!c.awake&&!c.screenOff)?`<div class=scrover>${ic('moon','l')}<b>Phone display is asleep</b><div class=sub style="color:#94a3b8;margin:0">Capture is stopped (0% battery drain) unless Screen Off Mirror is enabled.</div><button class="btn sm" data-act=scrwake>${ic('power','s')} Wake display</button></div>`
+  :c.paused?`<div class=scrover>${ic('monitor','l')}<b>Stream paused</b><div class=sub style="color:#94a3b8;margin:0">Mirror capture stopped cleanly.</div><button class="btn sm" data-act=scrpause>${ic('zap','s')} Resume</button></div>`:'';
+ const waitOver=(!isOff&&!c.hasFrame)?'<div id=scrwait class=scrwait>Starting live stream...</div>':'';
+ const headerCard=`<div class=card style="padding:12px 14px"><div class=row style="flex-wrap:wrap;gap:8px">
+  <span id=scrstat class="chip ${c.paused||(!c.awake&&!c.screenOff)?'warn':'ok'}">${liveLbl}</span>
+  <span class=sub style="margin:0"><span id=scrres>${c.w}&times;${c.h}</span> &middot; <span id=scrtimer>${fmtLeft(scrLeft())}</span> left</span>
+  <div class=grow></div>
+  <button class="btn sm" data-act=scrfull>${ic('max','s')} Fullscreen</button>
+  <button class="btn g sm" data-act=scrsnap ${c.snapBusy?'disabled':''}>${c.snapBusy?'Saving...':'Snapshot'}</button>
+  <button class="btn g sm" data-act=scrmode title="Transport">${eff==='h264-mse'?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG'}</button>
+  <button class="btn sm" data-act=scrretryh264 style="${c.runtimeFallback?'':'display:none'}">${ic('refresh','s')} Retry H.264</button>
+  <button class="btn g sm" data-act=scrpause>${c.paused?'Resume':'Pause'}</button>
+  <button class="btn g sm" data-act=scrlock>${ic('shield','s')} Lock</button></div>
+  <div class=row style="margin-top:6px;flex-wrap:wrap;gap:6px"><div class=sub style="margin:0">Target: <b>${targetTxt}</b></div>
+   <span id=screng class=chip style="${(c.bridge||c.enc)?'':'display:none'}">${E([c.bridge,c.enc].filter(Boolean).join(' · '))}</span>
+   <span id=scrtx class=chip style="${c.txKbps>0?'':'display:none'}">${c.txKbps>0?'Server TX: '+c.txFps+' fps · '+fmtScrRate(c.txKbps)+(c.txDrops?' · '+c.txDrops+' drops':''):''}</span>
+   <span id=scradbchip class="chip ${c.adb5555?'ok':''}">${c.adb5555?'ADB :5555 active':'ADB :5555 off'}</span>
+   <button class="mini ${c.adb5555?'on':''}" data-act=scradb ${c.adbBusy?'disabled':''}>${c.adbBusy?'Working...':(c.adb5555?'Disable :5555':'Enable :5555')}</button></div>
+  ${(c.note||c.binErr)?`<div class=note style="margin-top:4px;color:var(--warn)">${E(c.note||c.binErr)}</div>`:''}
+  <div class=scrtabs>
+   <button class="${c.subtab==='cfg'?'on':''}" data-act=scrsub data-v=cfg>Configurator</button>
+   <button class="${c.subtab==='logs'?'on':''}" data-act=scrsub data-v=logs>Logs</button>
+   <button class="${c.subtab==='rec'?'on':''}" data-act=scrsub data-v=rec>Captures (${c.recs.length})</button>
+  </div></div>`;
+ if(c.subtab==='logs'){
+  const rows=c.logs.length?c.logs.map(r=>`<div class=entry><div class=grow><div class=m>${E(r.msg)}</div><div class=t>${E(r.t)}</div></div></div>`).join(''):'<div class=empty>No screen mirror or terminal events logged yet.</div>';
+  return headerCard+`<div class=card><div class=row style="margin-bottom:8px"><div class=sec style="margin:0">Mirror &amp; Stream Logs</div><div class=grow></div><button class=mini data-act=scrlogref>${ic('refresh','s')} Refresh</button></div>${rows}</div>`;
+ }
+ if(c.subtab==='rec'){
+  const rows=c.recs.length?c.recs.map(r=>`<div class=scrrec><span class="chip ${r.kind==='video'?'ac':'ok'}">${r.kind==='video'?'MP4':'PNG'}</span>
+   <div class=grow><div class=fname>${E(r.name)}</div><div class=sub style="margin:0">${fmtB(r.size)}</div></div>
+   <a class=mini href="/api/screen/download?file=${encodeURIComponent(r.name)}" download="${E(r.name)}">${ic('down','s')} Save</a>
+   <button class="mini bad" data-act=scrdel data-n="${E(r.name)}">${ic('trash','s')}</button></div>`).join(''):`<div class=empty><div class=big>${ic('film','l')}</div><b>No captures yet</b><div class=sub>Tap Snapshot above to capture a full-resolution frame to Pictures/RootSMB.</div></div>`;
+  return headerCard+`<div class=card><div class=row style="margin-bottom:8px"><div class=sec style="margin:0">Snapshots &amp; Recordings</div><div class=grow></div><button class=mini data-act=scrsnap>Take Snapshot</button><button class=mini data-act=scrrecref>${ic('refresh','s')}</button></div>${rows}</div>`;
+ }
+ const isPreset=k=>{const p=SCR_PRESETS[k];return c.size===p.size&&c.fps===p.fps&&c.bitrate===p.bitrate&&c.codec===p.codec&&!!c.screenOff===!!p.screenOff};
+ const presetBtns=[['smooth','Smooth 720p60'],['crisp','Crisp 1080p'],['turbo','Turbo 480p'],['saver','Battery Saver']].map(x=>`<button class="${isPreset(x[0])?'on':''}" data-act=scrpreset data-v="${x[0]}">${x[1]}</button>`).join('');
+ const srcBtns=[['screen','Screen'],['camera','Camera'],['virtual','Virtual Screen']].map(x=>{
+  const dis=x[0]==='camera'&&!camAllowed;
+  return `<button class="${c.source===x[0]?'on':''}" data-act=scrsrc data-v="${x[0]}" ${dis?'disabled':''}>${x[1]}</button>`;
+ }).join('');
+ const szBtns=[['1080','1080p'],['720','720p'],['480','480p'],['auto','Auto']].map(x=>`<button class="${c.size===x[0]?'on':''}" data-act=scrsz data-v="${x[0]}">${x[1]}</button>`).join('');
+ const fpsBtns=[60,30,15].map(x=>`<button class="${c.fps===x?'on':''}" data-act=scrfps data-v="${x}">${x} FPS</button>`).join('');
+ const bpsBtns=[[12000000,'12 Mbps'],[8000000,'8 Mbps'],[4000000,'4 Mbps'],[2000000,'2 Mbps']].map(x=>`<button class="${c.bitrate===x[0]?'on':''}" data-act=scrbps data-v="${x[0]}">${x[1]}</button>`).join('');
+ const cdcBtns=[['auto','Auto'],['h264','H.264 HW'],['gpu','GPU JPEG'],['mjpeg','MJPEG']].map(x=>`<button class="${c.codec===x[0]?'on':''}" data-act=scrcodec data-v="${x[0]}">${x[1]}</button>`).join('');
+ return headerCard+`<div class=scrwrap>
+  <div id=scrstage class="scrstage ${c.full?'full':''}">
+   <div id=scrbar class=scrbar>
+    <span id=scrfsstat class="chip ${c.paused||(!c.awake&&!c.screenOff)?'warn':'ok'}">${liveLbl}</span>
+    <span id=scrfsres class=chip style="background:rgba(255,255,255,.1);color:#cbd5e1">${c.w}&times;${c.h}</span>
+    <div class=scrbar-acts>
+     <button class=mini data-act=scrkey data-k=back title="Back">${ic('back','s')} Back</button>
+     <button class=mini data-act=scrkey data-k=home title="Home">${ic('home','s')} Home</button>
+     <button class=mini data-act=scrkey data-k=recents title="Apps">${ic('layers','s')} Apps</button>
+     <button class=mini data-act=scrkey data-k=notif title="Notifications">Notifs</button>
+     <button class=mini data-act=scrkey data-k=voldown title="Volume Down">${ic('voldown','s')}</button>
+     <button class=mini data-act=scrkey data-k=volup title="Volume Up">${ic('volup','s')}</button>
+     <button class="mini bad" data-act=scrkey data-k=power title="Power">${ic('power','s')}</button>
+    </div>
+    <div class=scrbar-q>${fsSizes}</div>
+    <div class=scrbar-txt>
+     <input data-scr=text value="${E(c.text)}" placeholder="Type text..." autocapitalize=off autocomplete=off spellcheck=false>
+     <button class="mini on" data-act=scrsend>Send</button>
+    </div>
+    <button class="btn sm" data-act=scrfull>${ic('min','s')} Exit</button>
+   </div>
+   <div id=scrbox class="scrbezel ${c.fit?'fit':''} ${isLand?'land':''} ${isOff&&!c.hasFrame?'off':''}" tabindex=0>
+    <video id=scrvid muted autoplay playsinline style="display:none"></video>
+    <canvas id=scrcanvas width="${Math.max(180,Math.round(c.w/2))}" height="${Math.max(240,Math.round(c.h/2))}"></canvas>
+    <img id=scrimg alt="Phone screen" draggable=false style="display:none">
+    ${waitOver}${over}
+   </div>
+   <div class="note scrhint" style="text-align:center">Tap/Drag/Wheel to control &middot; Type directly &middot; Ctrl+V paste &middot; Right-click / Esc = Back</div>
+  </div>
+  <div class=scrside>
+   <div class=card>
+    <div class=sec>scrcpy Wireless Configurator</div>
+    <div class=scrcfg-lbl>Quick Profiles</div>
+    <div class=scropts>${presetBtns}</div>
+    <div class=scrcfg-lbl>Video Source</div>
+    <div class=scropts>${srcBtns}</div>
+    ${camAllowed?'':`<div class=scrnotice>Camera requires Android 12+ (API 31). Device is API ${dev.sdk}.</div>`}
+    <div class=scrcfg-lbl>Max Size</div>
+    <div class=scropts>${szBtns}</div>
+    <div class=scrcfg-lbl>Frame Rate</div>
+    <div class=scropts>${fpsBtns}</div>
+    <div class=scrcfg-lbl>Bitrate</div>
+    <div class=scropts>${bpsBtns}</div>
+    <div class=scrcfg-lbl>Codec / Transport</div>
+    <div class=scropts>${cdcBtns}</div>
+    <div class=note style="margin-top:6px">${hasWebCodecs()?'Using zero-latency WebCodecs hardware H.264 over WebSocket.':hasMSE()?'Using hardware H.264 fMP4 over WebSocket + MSE (30-60 FPS on LAN).':'Streaming Turbo GPU JPEG over WebSocket.'}</div>
+    <div class="note scrtip"><span>Desktop scrcpy:</span><code>scrcpy --tcpip=${E(S.info.host||'phone-ip')}:5555</code><button class=mini data-copy="scrcpy --tcpip=${E(S.info.host||'phone-ip')}:5555">Copy</button></div>
+    <div class=btns style="margin-top:8px"><button class="btn g sm" data-act=scrdiag ${c.diagBusy?'disabled':''}>${ic('activity','s')} ${c.diagBusy?'Probing encoders...':'Run Diagnostics'}</button></div>
+    <div id=scrdiagbox class=note style="margin-top:8px;padding:8px;border:1px solid var(--ln);border-radius:8px;${c.diag?'':'display:none'}">${c.diag?scrDiagHtml(c.diag):''}</div>
+    <div style="margin-top:10px">
+     <div class=scrsw><span>Screen Off Mirror</span><button class="btn sm ${c.screenOff?'':'g'}" data-act=scrtog data-k=screenOff>${c.screenOff?'ON':'Off'}</button></div>
+     <div class=scrsw><span>Show Touches</span><button class="btn sm ${c.showTouches?'':'g'}" data-act=scrtog data-k=showTouches>${c.showTouches?'ON':'Off'}</button></div>
+     <div class=scrsw><span>Stay Awake</span><button class="btn sm ${c.stayAwake?'':'g'}" data-act=scrtog data-k=stayAwake>${c.stayAwake?'ON':'Off'}</button></div>
+    </div>
+   </div>
+   <div class=card><div class=sec>Navigation &amp; hardware keys</div>
+    <div class=hwgrid>
+     <button class="btn g" data-act=scrkey data-k=back>${ic('back','s')} Back</button>
+     <button class="btn g" data-act=scrkey data-k=home>${ic('home','s')} Home</button>
+     <button class="btn g" data-act=scrkey data-k=recents>${ic('layers','s')} Apps</button>
+     <button class="btn g" data-act=scrkey data-k=voldown>${ic('voldown','s')} Vol -</button>
+     <button class="btn g" data-act=scrkey data-k=volup>${ic('volup','s')} Vol +</button>
+     <button class="btn g" data-act=scrkey data-k=mute>Mute</button>
+     <button class="btn g" data-act=scrkey data-k=notif>Notifs</button>
+     <button class="btn g" data-act=scrkey data-k=media_play>Play/II</button>
+     <button class="btn danger" data-act=scrkey data-k=power>${ic('power','s')} Power</button>
+    </div>
+   </div>
+   <div class=card><div class=sec>Remote keyboard</div>
+    <div class=cmdrow style="margin-top:8px">
+     <input data-scr=text value="${E(c.text)}" placeholder="Type text to phone..." autocapitalize=off autocomplete=off spellcheck=false>
+     <button class=btn data-act=scrsend>Send</button>
+    </div>
+    <div class=btns style="margin-top:8px">
+     <button class="btn g sm" data-act=scrkey data-k=enter>Enter</button>
+     <button class="btn g sm" data-act=scrkey data-k=del>Backspace</button>
+     <button class="btn g sm" data-act=scrfit>${c.fit?'Full height':'Fit window'}</button>
+     <button class="btn g sm" data-act=scrfull>${ic('max','s')} Fullscreen</button>
+    </div>
+   </div>
+  </div>
+ </div>`;
+}
+
+/* ---------- about / account ---------- */
+function vAbout(){
+ const i=S.info,h=i.host,p=i.smb_port||445,ps=p===445?'':':'+p,a=S.acct;
+ const T=a.show?'text':'password';
+ const sw=[['blue','#3b82f6'],['green','#10b981'],['purple','#8b5cf6'],['orange','#f97316'],['pink','#ec4899']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=accent data-v="${c[0]}" title="${c[0]}"></button>`).join('');
+ return `<div class=card><div class=row><span class="ring ok" style="background:rgba(var(--acrgb),.13);color:var(--ac)">${ic('key','l')}</span><div class=grow><h2>Main login</h2>
+ <div class=sub style="margin:0">One username and password for SMB, the web page and this page.</div></div></div>
+ <div style="margin-top:14px"><label>Username</label><input data-acct=u value="${E(a.u)}" autocapitalize=off autocomplete=username spellcheck=false>
+ <label>Current password <span class=hint>(needed to save)</span></label><input data-acct=cur type="${T}" value="${E(a.cur)}" autocomplete=current-password>
+ <label>New password <span class=hint>(leave empty to keep it)</span></label><input data-acct=nw type="${T}" value="${E(a.nw)}" autocomplete=new-password autocapitalize=off>
+ <label>New password again</label><input data-acct=rep type="${T}" value="${E(a.rep)}" autocomplete=new-password autocapitalize=off></div>
+ <div class=note style="margin:0 0 10px">Username: letters, numbers and _ . - &middot; Password: 6-64 characters, letters, numbers and _ . @ # + = : , - &middot; Everyone is signed out afterwards.</div>
+ <div class=btns style="margin-top:4px"><button class=btn data-act=acctsave>${ic('check','s')} Save changes</button><button class="btn g" data-act=pweye>${a.show?'Hide':'Show'}</button></div></div>
+ <div class=card><div class=row><span class="ring" style="background:var(--chip);color:var(--mut)">${ic('terminal','l')}</span><div class=grow><h2>Terminal &amp; Remote Screen (advanced)</h2>
+ <div class=sub style="margin:0">Run Termux commands or mirror &amp; control the phone screen. Off by default.</div></div></div>
+ ${S.info.term&&S.info.term.enabled?`<div class=note>Terminal &amp; Remote Screen are ON. They ask for your password each time and lock after 10 idle minutes. Anyone who knows the admin password can control the phone - keep it private.</div>
+ <div class=btns><button class="btn danger sm" data-act=termoff>Switch off</button></div>`:
+ `<div class=note>Switching it on lets you unlock both Termux commands and the scrcpy-style Remote Screen viewer using your admin password. Streaming stops completely when paused, closed, or when the phone sleeps.</div>
+ <div style="margin-top:10px"><label>Your password</label><input data-term=epw type=password value="${E(S.term.epw)}" autocomplete=current-password></div>
+ <div class=btns style="margin-top:4px"><button class=btn data-act=termon>Switch on</button></div>`}</div>
+ <div class=card><div class=sec>Appearance</div>
+ <div class=seg style="display:flex;margin-top:8px">${[['auto','Auto'],['light','Light'],['dark','Dark']].map(t=>`<button class="${theme()===t[0]?'on':''}" data-act=theme data-v="${t[0]}">${t[1]}</button>`).join('')}</div>
+ <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div></div>
+ <div class=card><div class=sec>Main login details (full access)</div>${kv('Host',h)}${kv('Port',String(p))}${kv('Username',i.main)}
+ <div class=sub>Shares: ${E((i.shares||[]).join(', '))}</div></div>
+ <div class=card><div class=sec>Connecting</div><ul>
+ <li>Windows: Explorer address bar, type &nbsp;\\\\${E(h)}\\${E((i.shares||['a30s'])[0])}&nbsp; ${p===445?'':'(needs port 445 - use an app instead)'}</li>
+ <li>Mac / Linux: smb://${E(h+ps)}/${E((i.shares||['a30s'])[0])}</li>
+ <li>Android / iPhone: an app such as CX Explorer, Solid Explorer or Files, with the host, port and username above.</li>
+ <li>Web page: http://${E(h)}:${E(i.web_port)} (also works for extra users)</li></ul></div>
+ <div class=card><div class=sec>How extra users work</div><ul>
+ <li>Each extra user only sees the folders you give them, on SMB and on the web page, with the same password.</li>
+ <li>SMB read/write is per folder. The web page has one read/write setting per user.</li>
+ <li>They can't open the main shares (${E((i.shares||[]).join(', ')||'a30s')}) or each other's folders.</li>
+ <li>Disable keeps a user but blocks the login. Delete removes it.</li>
+ <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
+ <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
+ <div class=btns><button class="btn g sm" data-act=signout>${ic('out','s')} Sign out</button><button class="btn danger sm" data-act=signoutall>Sign out on every device</button></div></div>
+ <div class=sub style="text-align:center">smb ${E(i.version)} &middot; every change is in the Log tab</div>`}
+
+/* ---------- login ---------- */
+function vLogin(){
+ return `<div class="wrap loginbg"><div class=logo>A</div>
+ <div class=card><div style="text-align:center;margin-bottom:14px"><h1 style="font-size:22px">Sign in</h1><div class=sub>User admin for your phone's file server</div></div>
+ <label>Username</label><input data-lg=u value="${E(S.lg.u)}" autocapitalize=off autocomplete=username spellcheck=false>
+ <label>Password</label><input data-lg=p type=password value="${E(S.lg.p)}" autocomplete=current-password>
+ <label class=chk><input type=checkbox data-lg=r ${S.lg.r?'checked':''}> Keep me signed in on this device (30 days)</label>
+ ${S.loginNote?`<div class="msg ok">${E(S.loginNote)}</div>`:''}${S.loginErr?`<div class="msg bad">${E(S.loginErr)}</div>`:''}
+ <button class="btn big" data-act=dologin>Sign in</button></div></div>`}
+
+function modal(){
+ const c=S.confirm;if(!c)return '';
+ return `<div class=modal><div class=card><h2>${E(c.title)}</h2><div class=sub>${E(c.text)}</div>
+ <div class=btns><button class="btn ${c.danger?'danger':''}" data-act=yes>${E(c.label)}</button><button class="btn g" data-act=noask>Cancel</button></div></div></div>`}
+
+function render(){
+ clearTimeout(S.timer);
+ const appEl=$('#app');
+ let fSel=null,fS=null,fE=null;
+ const ae=document.activeElement;
+ if(ae&&appEl&&appEl.contains(ae)&&ae.dataset){
+  for(const k of ['bind','lg','acct','term','scr']){if(ae.dataset[k]){fSel='[data-'+k+'="'+ae.dataset[k]+'"]';break}}
+  if(!fSel&&('logq' in ae.dataset))fSel='[data-logq]';
+  if(fSel&&typeof ae.selectionStart==='number'){fS=ae.selectionStart;fE=ae.selectionEnd}
+ }
+ const sy=window.scrollY||0;
+ appEl.className=S._anim?'anim':'';S._anim=false;
+ let b;
+ if(S.login){stopScreenStream(true);toggleScreenFull(false);appEl.innerHTML=vLogin();return}
+ if(S.tab!=='screen'||S.edit||S.pick){stopScreenStream(true);if(S.scr.full)toggleScreenFull(false)}
+ if(S.pick)b=vPick();else if(S.edit)b=vEdit();
+ else{const v=S.tab==='users'?vUsers():S.tab==='conn'?vConn():S.tab==='status'?vStatus():S.tab==='movies'?vMovies():S.tab==='log'?vLog():S.tab==='screen'?vScreen():S.tab==='term'?vTerm():vAbout();
+  b=`<div class=wrap>${head()}${v}</div>`+nav()}
+ appEl.innerHTML=b+modal();
+ if(sy>0)try{window.scrollTo(0,sy)}catch(e){}
+ if(fSel){const nf=$(fSel);if(nf){try{nf.focus({preventScroll:true})}catch(e){try{nf.focus()}catch(e2){}}if(fS!==null&&nf.setSelectionRange)try{nf.setSelectionRange(fS,fE)}catch(e){}}}
+ if(!S.edit&&!S.pick){
+  if(S.tab==='log'&&!S.log.loaded)loadLog();
+  if(S.tab==='movies'&&!S.mv.data&&!S.mv.err)loadMovies();
+  if(S.tab==='term'&&!S.term.loaded)loadTerm();
+  if(S.tab==='screen'&&!S.scr.loaded)loadScreenInfo();
+  if(S.tab==='screen'){bindScreenEvents();syncStreamSrc()}
+  if(S.tab==='screen'&&S.scr.unlocked&&!S.scr.tick)S.scr.tick=setInterval(()=>{const e=$('#scrtimer');if(e){const n=scrLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.scr.tick);S.scr.tick=null;stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()}}},1000);
+  if(S.tab!=='screen'&&S.scr.tick){clearInterval(S.scr.tick);S.scr.tick=null}
+  if(S.tab==='term'&&S.term.unlocked&&!S.term.tick)S.term.tick=setInterval(()=>{const e=$('#tleft');if(e){const n=termLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.term.tick);S.term.tick=null;S.term.unlocked=false;S.scr.unlocked=false;render()}}},1000);
+  if(S.tab!=='term'&&S.term.tick){clearInterval(S.term.tick);S.term.tick=null}
+  S.timer=setTimeout(()=>{S.tab==='conn'?loadConn():S.tab==='status'?loadStatus():S.tab==='movies'?loadMovies():S.tab==='log'?loadLog(true):S.tab==='screen'?loadScreenInfo(true):S.tab==='term'?loadTerm():loadAll()},S.tab==='conn'?6000:S.tab==='status'?10000:S.tab==='screen'?12000:S.tab==='movies'?(mvBusy()?2500:15000):S.tab==='log'?8000:S.tab==='term'?20000:30000)}}
+
+/* ---------- actions ---------- */
+async function openPick(p,mode){
+ S._anim=true;try{const r=await api('/api/ls?path='+encodeURIComponent(p));r.mode=mode||'';S.pick=r}catch(e){toast(e.message,true)}render()}
+function addFolder(p){
+ if(!S.edit.folders.some(f=>f.path===p)){S.edit.folders.push({path:p,rw:false});toast('Added: '+pretty(p))}render()}
+function goLogin(note,user){stopScreenStream(true);toggleScreenFull(false);S.login=true;S._anim=true;S.users=[];S.conn=null;S.status=null;S.edit=null;S.pick=null;S.open=null;S.log.loaded=false;
+ S.lg={u:user||'',p:'',r:false};S.loginErr='';S.loginNote=note||'';S.acct={u:'',cur:'',nw:'',rep:'',show:false};
+ clearTimeout(S.term.poll);S.term.loaded=false;S.term.unlocked=false;S.term.job=null;S.term.jobs=[];S.term.pw='';S.term.epw='';
+ S.scr.loaded=false;S.scr.unlocked=false;S.scr.hasFrame=false;S.scr.pw='';S.scr.text='';render()}
+let scrPtr=null,scrWheelT=null,scrWheelDy=0,scrMoveBusy=false;
+function bindScreenEvents(){
+ const bz=$('#scrbox'),cv=$('#scrcanvas'),im=$('#scrimg'),vid=$('#scrvid');if(!bz||(!cv&&!im&&!vid)||bz.dataset.bound)return;
+ bz.dataset.bound='1';
+ const targetEl=()=>{if(vid&&vid.style.display!=='none'&&vid.videoWidth>0)return vid;if(im&&im.style.display!=='none'&&im.naturalWidth>0&&im.width>0)return im;if(cv&&cv.style.display!=='none'&&cv.width>0)return cv;return bz};
+ const contentRect=()=>{
+  const el=targetEl(),r=el.getBoundingClientRect();
+  let mw=0,mh=0;
+  if(el===vid&&vid.videoWidth>0){mw=vid.videoWidth;mh=vid.videoHeight}
+  else if(el===im&&im.naturalWidth>0){mw=im.naturalWidth;mh=im.naturalHeight}
+  else if(el===cv&&cv.width>0){mw=cv.width;mh=cv.height}
+  if(!mw||!mh||r.width<=0||r.height<=0)return r;
+  const ma=mw/mh,ba=r.width/r.height;
+  if(Math.abs(ma-ba)<0.015)return r;
+  if(ba>ma){const w=r.height*ma;return{left:r.left+(r.width-w)/2,top:r.top,width:w,height:r.height}}
+  const h=r.width/ma;return{left:r.left,top:r.top+(r.height-h)/2,width:r.width,height:h};
+ };
+ const norm=e=>{const r=contentRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/Math.max(1,r.width))),y:Math.max(0,Math.min(1,(e.clientY-r.top)/Math.max(1,r.height))),cx:e.clientX,cy:e.clientY}};
+ bz.addEventListener('pointerenter',()=>{S.scr.hover=true});
+ bz.addEventListener('pointerleave',()=>{S.scr.hover=false});
+ bz.addEventListener('contextmenu',e=>{
+  if(!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;
+  e.preventDefault();
+  sendScreenInput({type:'key',key:'back'},false);
+ });
+ bz.addEventListener('pointerdown',e=>{
+  if(e.button===2||!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;
+  try{bz.setPointerCapture(e.pointerId)}catch(x){}
+  const p=norm(e),canLive=S.scr.liveInput!==false;
+  scrPtr={x:p.x,y:p.y,cx:p.cx,cy:p.cy,t:Date.now(),id:e.pointerId,moved:false,lastMoveT:0,sentDown:canLive};
+  if(canLive)sendScreenInput({type:'down',x:p.x,y:p.y},true).then(r=>{if(scrPtr&&scrPtr.id===e.pointerId&&(!r||!r.live_drag))scrPtr.sentDown=false});
+ });
+ bz.addEventListener('pointermove',e=>{
+  if(!scrPtr||scrPtr.id!==e.pointerId)return;
+  const p=norm(e),dist=Math.hypot(p.cx-scrPtr.cx,p.cy-scrPtr.cy);
+  if(dist>=4)scrPtr.moved=true;
+  if(!scrPtr.sentDown||S.scr.liveInput!==true)return;
+  const now=Date.now();
+  if(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1){
+   if(now-scrPtr.lastMoveT<9)return;
+   scrPtr.lastMoveT=now;
+   sendScreenInput({type:'move',x:p.x,y:p.y},true);
+   return;
+  }
+  if(scrMoveBusy||now-scrPtr.lastMoveT<28)return;
+  scrPtr.lastMoveT=now;
+  scrMoveBusy=true;
+  sendScreenInput({type:'move',x:p.x,y:p.y},true).finally(()=>{scrMoveBusy=false});
+ });
+ const finishPtr=e=>{
+  if(!scrPtr||scrPtr.id!==e.pointerId)return;
+  const end=norm(e),dt=Date.now()-scrPtr.t,dist=Math.hypot(end.cx-scrPtr.cx,end.cy-scrPtr.cy),st=scrPtr;
+  scrPtr=null;
+  if(st.sentDown&&S.scr.liveInput===true){
+   if(!st.moved)showTapDot(end.x,end.y,end.cx,end.cy);
+   sendScreenInput({type:'up',x:end.x,y:end.y},false);
+  }else if(dist<10){
+   showTapDot(end.x,end.y,end.cx,end.cy);
+   sendScreenInput({type:'tap',x:end.x,y:end.y},false);
+  }else{
+   showTapDot(end.x,end.y,end.cx,end.cy);
+   sendScreenInput({type:'swipe',x1:st.x,y1:st.y,x2:end.x,y2:end.y,ms:Math.max(80,Math.min(900,dt))},false);
+  }
+ };
+ bz.addEventListener('pointerup',finishPtr);
+ bz.addEventListener('pointercancel',e=>{if(scrPtr&&scrPtr.id===e.pointerId&&scrPtr.sentDown&&S.scr.liveInput===true){const end=norm(e);sendScreenInput({type:'up',x:end.x,y:end.y},true)}scrPtr=null});
+ bz.addEventListener('wheel',e=>{if(!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;e.preventDefault();scrWheelDy+=e.deltaY;clearTimeout(scrWheelT);
+  scrWheelT=setTimeout(()=>{const d=scrWheelDy;scrWheelDy=0;if(Math.abs(d)<4)return;const down=d>0;sendScreenInput({type:'swipe',x1:.5,y1:down?.68:.32,x2:.5,y2:down?.32:.68,ms:180},false)},85)},{passive:false});
+ if(im){
+  im.addEventListener('load',()=>{markScrFrame(im.naturalWidth,im.naturalHeight)});
+  im.addEventListener('error',()=>{im.setAttribute('src','');S.scr.streamMode='';if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
+   clearTimeout(S.scr.retryT);const d=Math.min(4000,900*(++S.scr.errN));
+   S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}});
+ }
+}
+const acts={
+ tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo();render()},
+ refresh:()=>{S.log.loaded=false;loadAll()},
+ new:()=>{S._anim=true;S.edit={isNew:true,name:'',pw:'',show:false,web:'auto',folders:[]};render()},
+ edit:d=>{S._anim=true;const u=S.users.find(x=>x.name===d.n);S.edit={isNew:false,name:u.name,pw:'',show:false,web:u.web.mode,folders:JSON.parse(JSON.stringify(u.folders))};render()},
+ cancel:()=>{S._anim=true;S.edit=null;S.pick=null;render()},
+ eye:()=>{S.edit.show=!S.edit.show;render()},
+ web:d=>{S.edit.web=d.v;render()},
+ gen:()=>{S.edit.pw=genPw();S.edit.show=true;render();toast('Password generated - write it down before saving')},
+ pick:()=>openPick('/storage/emulated/0').then(()=>{}),
+ go:d=>openPick(d.p,S.pick&&S.pick.mode),
+ addp:d=>addFolder(d.p),
+ donepick:()=>{S._anim=true;S.pick=null;render()},
+ rw:d=>{S.edit.folders[+d.i].rw=d.v==='1';render()},
+ rm:d=>{S.edit.folders.splice(+d.i,1);render()},
+ save:async()=>{
+  const e=S.edit;if(e.saving)return;e.saving=true;render();
+  try{const r=await api('/api/save',{name:e.name,password:e.pw,folders:e.folders,web:e.web});
+   S.edit=null;await loadUsers();render();toast(r.warning||'Saved',!!r.warning)}
+  catch(x){e.saving=false;render();toast(x.message,true)}},
+ info:d=>{S.open=S.open===d.n?null:d.n;render()},
+ toggle:async d=>{const u=S.users.find(x=>x.name===d.n);
+  try{const r=await api('/api/toggle',{name:d.n,disabled:!u.disabled});await loadUsers();render();toast(r.warning||(u.disabled?'Enabled':'Disabled'),!!r.warning)}
+  catch(x){toast(x.message,true)}},
+ ask:d=>{S.confirm={title:'Delete '+d.n+'?',text:'Their login and access are removed and any open connection is dropped. Files are not touched.',label:'Delete',danger:true,fn:'del',arg:d.n};render()},
+ logclear:()=>{S.confirm={title:'Clear the log?',text:'All recorded sign-ins, changes and restarts are erased. This cannot be undone.',label:'Clear log',danger:true,fn:'logwipe'};render()},
+ noask:()=>{S.confirm=null;render()},
+ yes:async()=>{const c=S.confirm;S.confirm=null;
+  if(c.fn==='del'){try{const r=await api('/api/delete',{name:c.arg});await loadUsers();render();toast(r.warning||'Deleted',!!r.warning)}catch(x){render();toast(x.message,true)}}
+  else if(c.fn==='termconfirm'){c.arg.confirm=true;termGo(c.arg)}
+  else if(c.fn==='logwipe'){try{await api('/api/log-clear',{});S.log.loaded=false;await loadLog();toast('Log cleared')}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='svcstop'){S.svcBusy[c.arg.id]=true;render();try{const r=await api('/api/service',{id:c.arg.id,act:'stop'});toast((c.arg.id==='smb'?'SMB server':'Web page')+' stopped');await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy[c.arg.id];render()}}
+   else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='mvgo'){try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths});toast('Started: '+r.n+' movie'+(r.n===1?'':'s'));await loadMovies()}catch(x){render();toast(x.message,true)}}},
+ mvpick:()=>openPick(S.mv.folder||'/storage/emulated/0','movies'),
+ usemv:d=>{S.mv.folder=d.p;S.pick=null;render()},
+ mvcheck:async()=>{try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;await loadMovies()}catch(x){toast(x.message,true)}},
+ mvtoggle:d=>{S.mv.sel[d.p]=!S.mv.sel[d.p];render()},
+ mvall:()=>{S.mv.sel={};((S.mv.data&&S.mv.data.scan.items)||[]).forEach(i=>{if(mvDo(i))S.mv.sel[i.path]=true});render()},
+ mvnone:()=>{S.mv.sel={};render()},
+ mvstart:()=>{const its=((S.mv.data&&S.mv.data.scan.items)||[]).filter(i=>mvDo(i)&&S.mv.sel[i.path]),nre=its.filter(i=>i.action==='convert').length;
+  S.confirm={title:'Make web copies of '+its.length+' movie'+(its.length===1?'':'s')+'?',text:'Each copy is saved next to its original as Name.web.mp4 and the original is never changed.'+(nre?' '+nre+' of them need a full re-encode, which is slow and makes the phone warm: keep it charging.':' This should be quick.')+' It keeps going in the background and you can stop it any time.',label:'Start',fn:'mvgo'};render()},
+ mvstop:async()=>{try{const r=await api('/api/movies-stop',{});toast(r.msg);await loadMovies()}catch(x){toast(x.message,true)}},
+ wask:d=>{S.confirm={title:'Sign out '+d.n+'?',text:'The web page can only sign everybody out at once, so this signs out every web page visitor, not just '+d.n+'. They can log in again straight away and uploads in progress are interrupted. To keep '+d.n+' out, switch them off on the Users tab.',label:'Sign everyone out',danger:true,fn:'wsignout'};render()},
+ kick:async d=>{try{await api('/api/kick',{pid:+d.pid});toast('Disconnected');setTimeout(loadConn,800)}catch(x){toast(x.message,true)}},
+ svcact:async d=>{
+  const id=d.id,act=d.sact,lbl=id==='smb'?'SMB server':'Web page';
+  if(act==='stop'){S.confirm={title:'Stop '+lbl+'?',text:'Connections to '+lbl+' will close until you start it again. The other services stay running.',label:'Stop '+lbl,danger:true,fn:'svcstop',arg:{id}};render();return}
+  S.svcBusy[id]=true;render();
+  try{const r=await api('/api/service',{id,act});toast(lbl+' '+(act==='start'?'started':'restarted')+(r.detail?' ('+r.detail+')':''));await Promise.all([loadInfo(),loadStatus()])}
+  catch(x){toast(x.message,true)}finally{delete S.svcBusy[id];render()}},
+ wakelock:async()=>{if(S.wkBusy)return;S.wkBusy=true;const next=!(S.status&&S.status.wakelock&&S.status.wakelock.held);render();
+  try{const r=await api('/api/wakelock',{on:next});if(S.status)S.status.wakelock=r;toast(r.held?'Wake lock ON':'Wake lock released')}
+  catch(x){toast(x.message,true)}finally{S.wkBusy=false;await loadStatus()}},
+ wd:async()=>{try{await api('/api/watchdog',{on:!S.status.watchdog.on});await loadStatus();toast(S.status.watchdog.on?'Watchdog is on':'Watchdog paused')}catch(x){toast(x.message,true)}},
+ logcat:d=>{S.log.cat=d.c;S.log.limit=60;S.log.loaded=false;render()},
+ logmore:()=>{S.log.limit+=60;loadLog(true)},
+ theme:d=>{try{localStorage.setItem('a30s_theme',d.v)}catch(e){}applyTheme();render()},
+ accent:d=>{try{localStorage.setItem('a30s_accent',d.v)}catch(e){}applyTheme();render()},
+ pweye:()=>{S.acct.show=!S.acct.show;render()},
+ acctsave:async()=>{const a=S.acct;
+  if(a.nw!==a.rep){toast('The new password and the repeat do not match',true);return}
+  if(!a.cur){toast('Enter your current password to save',true);return}
+  try{const r=await api('/api/account',{current:a.cur,username:a.u,new:a.nw});
+   goLogin('Login changed'+(r.warning?' (note: '+r.warning+')':'')+'. Sign in with the new details.',a.u)}
+  catch(x){toast(x.message,true)}},
+ termon:async()=>{try{await api('/api/term-enable',{on:true,password:S.term.epw});S.term.epw='';S.info.term={enabled:true};S.term.loaded=false;S.scr.loaded=false;toast('Terminal & Remote Screen switched on');S.tab='term';render()}catch(x){toast(x.message,true)}},
+ termoff:async()=>{try{await api('/api/term-enable',{on:false});stopScreenStream(true);toggleScreenFull(false);S.info.term={enabled:false};S.term.enabled=false;S.term.unlocked=false;S.term.job=null;S.scr.enabled=false;S.scr.unlocked=false;if(S.tab==='term'||S.tab==='screen')S.tab='about';toast('Switched off');render()}catch(x){toast(x.message,true)}},
+ termunlock:async()=>{try{await api('/api/term-unlock',{password:S.term.pw});S.term.pw='';S.term.loaded=false;S.scr.loaded=false;await loadTerm()}catch(x){S.term.pw='';render();toast(x.message,true)}},
+ termlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.term.unlocked=false;S.scr.unlocked=false;S.term.job=null;clearTimeout(S.term.poll);render()},
+ scrunlock:async()=>{try{await api('/api/term-unlock',{password:S.scr.pw});S.scr.pw='';S.scr.loaded=false;S.term.loaded=false;await loadScreenInfo()}catch(x){S.scr.pw='';render();toast(x.message,true)}},
+ scrlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()},
+ scrretry:()=>{S.scr.loaded=false;S.scr.err='';S.scr.hasFrame=false;loadScreenInfo();render()},
+ scrpause:()=>{S.scr.paused=!S.scr.paused;if(S.scr.paused)stopScreenStream(true);render()},
+ scrsub:d=>{if(d.v!=='cfg')stopScreenStream(true);S.scr.subtab=d.v;if(d.v==='logs')loadScreenLogs();if(d.v==='rec')loadScreenRecordings();render()},
+ scrsrc:d=>{S.scr.source=d.v;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrsz:d=>{S.scr.size=d.v;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrfps:d=>{S.scr.fps=Number(d.v);saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrbps:d=>{S.scr.bitrate=Number(d.v);saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrcodec:d=>{S.scr.codec=d.v;S.scr.mode=d.v==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrpreset:d=>{const p=SCR_PRESETS[d.v];if(!p)return;Object.assign(S.scr,p);S.scr.mode='auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrretryh264:()=>{S.scr.runtimeFallback='';S.scr.binErr='';S.scr.hasFrame=false;S.scr.codec='auto';S.scr.mode='auto';saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrdiag:()=>loadScreenDiag(),
+ scradb:async()=>{if(S.scr.adbBusy)return;S.scr.adbBusy=true;const en=!S.scr.adb5555;syncScrUi();try{const r=await api('/api/screen/adb',{enable:en},6000);S.scr.adb5555=!!r.adb5555;toast(S.scr.adb5555?'ADB :5555 enabled':'ADB :5555 disabled')}catch(x){toast(x.message,true)}finally{S.scr.adbBusy=false;if($('#scrstage'))syncScrUi();else render()}},
+ scrtog:d=>{const k=d.k;S.scr[k]=!S.scr[k];saveScreenCfg(k==='screenOff');if($('#scrstage'))syncScrUi();else render()},
+ scrsnap:async()=>{if(S.scr.snapBusy)return;S.scr.snapBusy=true;if($('#scrstage'))syncScrUi();else render();try{const r=await api('/api/screen/snapshot',{});toast('Saved '+r.name);await loadScreenRecordings()}catch(x){toast(x.message,true)}finally{S.scr.snapBusy=false;if($('#scrstage'))syncScrUi();else render()}},
+ scrdel:async d=>{try{await api('/api/screen/delete-capture',{name:d.n});toast('Deleted '+d.n);await loadScreenRecordings()}catch(x){toast(x.message,true)}},
+ scrlogref:()=>loadScreenLogs(),
+ scrrecref:()=>loadScreenRecordings(),
+ scrq:d=>{S.scr.q=d.v;try{localStorage.setItem('a30s_scr_q',d.v)}catch(e){}if($('#scrstage'))syncScrUi();else render();syncStreamSrc(true)},
+ scrmode:()=>{const order=['auto','gpu','mjpeg'];const cur=order.indexOf(S.scr.codec);const next=order[(cur+1)%order.length];S.scr.codec=next;S.scr.mode=next==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrfull:()=>{toggleScreenFull()},
+ scrfit:()=>{S.scr.fit=!S.scr.fit;const bz=$('#scrbox');if(bz){bz.classList.toggle('fit',S.scr.fit);const b=document.querySelector('[data-act=scrfit]');if(b)b.textContent=S.scr.fit?'Full height':'Fit window'}else render()},
+ scrkey:d=>{sendScreenInput({type:'key',key:d.k})},
+ scrwake:async()=>{await sendScreenInput({type:'key',key:'power'});setTimeout(()=>loadScreenInfo(),450)},
+ scrsend:()=>{const s=S.scr.text;if(!s)return;S.scr.text='';document.querySelectorAll('[data-scr=text]').forEach(el=>el.value='');sendScreenInput({type:'text',text:s})},
+ termroot:d=>{S.term.root=d.v==='1';render()},
+ termbtn:d=>{termGo({button:d.b})},
+ termrun:()=>{const t=S.term;if(!t.cmd.trim()){toast('Type a command first',true);return}termGo({cmd:t.cmd,root:t.root})},
+ termstop:async()=>{try{await api('/api/term-kill',{id:S.term.job.id});toast('Stopping...')}catch(x){toast(x.message,true)}},
+ termcopy:()=>{if(S.term.job)copy(clean(S.term.job.out))},
+ termclear:()=>{clearTimeout(S.term.poll);S.term.job=null;render()},
+ termopen:async d=>{try{const r=await api('/api/term-job?id='+d.id+'&from=0');clearTimeout(S.term.poll);S.term.job={id:r.id,cmd:r.cmd,root:r.root,out:r.out,pos:r.pos,done:r.done,rc:r.rc,err:0};render();if(!r.done)pollJob()}catch(x){toast(x.message,true)}},
+ dologin:async()=>{const g=S.lg;S.loginErr='';S.loginNote='';
+  try{await api('/api/login',{username:g.u,password:g.p,remember:g.r});S.login=false;g.p='';await loadAll()}
+  catch(e){S.loginErr=e.message;g.p='';render()}},
+ signout:async()=>{try{await api('/api/logout',{})}catch(e){}goLogin('',S.lg.u)},
+ signoutall:async()=>{try{await api('/api/logout-all',{})}catch(e){}goLogin('',S.lg.u)}
+};
+document.addEventListener('click',e=>{
+ const c=e.target.closest('[data-copy]');if(c){copy(c.dataset.copy);return}
+ const b=e.target.closest('[data-act]');if(b&&acts[b.dataset.act])acts[b.dataset.act](b.dataset)});
+document.addEventListener('input',e=>{const d=e.target.dataset||{};
+ if(d.bind&&S.edit)S.edit[d.bind]=e.target.value;
+ if(d.lg&&d.lg!=='r')S.lg[d.lg]=e.target.value;
+ if(d.acct)S.acct[d.acct]=e.target.value;
+ if(d.term)S.term[d.term]=e.target.value;
+ if(d.scr){S.scr[d.scr]=e.target.value;if(d.scr==='text')document.querySelectorAll('[data-scr=text]').forEach(el=>{if(el!==e.target)el.value=e.target.value})}
+ if('logq' in d){S.log.q=e.target.value;clearTimeout(S.log.qt);S.log.qt=setTimeout(()=>{S.log.limit=60;loadLog(true)},300)}});
+document.addEventListener('change',e=>{const d=e.target.dataset||{};if(d.lg==='r')S.lg.r=e.target.checked});
+document.addEventListener('fullscreenchange',()=>{const isFs=!!document.fullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
+document.addEventListener('webkitfullscreenchange',()=>{const isFs=!!document.webkitFullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
+document.addEventListener('keydown',e=>{
+ const tag=e.target&&e.target.tagName;
+ if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.hover||S.scr.full||document.activeElement===$('#scrbox'))&&tag!=='INPUT'&&tag!=='TEXTAREA'&&!S.confirm){
+  if(e.key==='Escape'){e.preventDefault();if(S.scr.full)toggleScreenFull(false);else sendScreenInput({type:'key',key:'back'},false);return}
+  if(!e.ctrlKey&&!e.metaKey&&!e.altKey){
+   const kmap={Home:'home',End:'end_key',PageUp:'pgup',PageDown:'pgdn',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Backspace:'del',Tab:'tab',Enter:'enter',' ':'space'};
+   if(kmap[e.key]){e.preventDefault();sendScreenInput({type:'key',key:kmap[e.key]},true);return}
+   if(e.key.length===1){e.preventDefault();sendScreenInput({type:'text',text:e.key},true);return}
+  }
+ }
+ if(e.key!=='Enter')return;const d=(e.target&&e.target.dataset)||{};
+ if(S.login){e.preventDefault();acts.dologin()}
+ else if(d.term==='cmd'){e.preventDefault();acts.termrun()}
+ else if(d.term==='pw'){e.preventDefault();acts.termunlock()}
+ else if(d.term==='epw'){e.preventDefault();acts.termon()}
+ else if(d.scr==='pw'){e.preventDefault();acts.scrunlock()}
+ else if(d.scr==='text'){e.preventDefault();acts.scrsend()}});
+document.addEventListener('paste',e=>{
+ const tag=e.target&&e.target.tagName;
+ if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.hover||S.scr.full||document.activeElement===$('#scrbox'))&&tag!=='INPUT'&&tag!=='TEXTAREA'&&!S.confirm){
+  const t=(e.clipboardData||window.clipboardData)&&((e.clipboardData||window.clipboardData).getData('text')||'');
+  if(t){e.preventDefault();sendScreenInput({type:'text',text:t.slice(0,300)},false);toast('Pasted to phone')}
+ }});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopScreenStream(true);else if(S.tab==='screen')loadScreenInfo(true)});
+window.addEventListener('pagehide',()=>stopScreenStream(true));
+try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme)}catch(e){}
+loadAll();
+</script></body></html>
+"""
+
+
+def api_ls(q):
+    p = clean_folder((q.get("path") or [STORAGE])[0] or STORAGE)
+    try:
+        dirs = sorted((n for n in os.listdir(p)
+                       if not n.startswith(".") and n != "self" and os.path.isdir(os.path.join(p, n))),
+                      key=str.lower)
+    except OSError:
+        dirs = []
+    return {"path": p, "parent": os.path.dirname(p) if p != STORAGE else None, "dirs": dirs}
+
+
+def smb_port():
+    for port in (445, int(cfg().get("fallback_port") or 8445)):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return port
+        except OSError:
+            pass
+    return None
+
+
+def api_info(host):
+    c = cfg()
+    try:
+        sd = sd_paths()
+    except OSError:
+        sd = []
+    shares = [c.get("share", "a30s")] + ([c.get("sd_share", "sdcard")] if sd else [])
+    return {"main": c["user"], "server": c.get("server_name", ""), "host": host, "smb_port": smb_port(),
+            "web_port": c.get("web_port", 8080), "web_up": port_ok(c.get("web_port", 8080)),
+            "shares": shares, "sd": sd, "version": c.get("version", ""), "rev": c.get("rev", ""),
+            "lockdown": lockdown_reason(), "mode": get_mode(), "web": web_info(),
+            "wake": wakelock_state(),
+            "term": {"enabled": term_enabled()}}
+
+
+def api_users():
+    users, have, out = load_db(), pdb_accounts(), []
+    try:
+        if fb_backend() == "quantum":
+            wl = {str(k).lower() for k in (load_json(QB_WEBPW, {}) or {})}
+        else:
+            wl = {str(x.get("username", "")).lower() for x in fb_list()} if fb_backend() == "filebrowser" else None
+    except (FBError, OSError):
+        wl = None
+    for name in sorted(users, key=str.lower):
+        u = users[name]
+        out.append({"name": name, "folders": u.get("folders", []), "disabled": bool(u.get("disabled")),
+                    "web": {"mode": u.get("web_rw") or "auto", "kind": web_kind(u),
+                            "has": None if (wl is None or web_kind(u) == "none") else name.lower() in wl},
+                    "has_pw": True if have is None else u["acct"].lower() in have,
+                    "shares": [{"name": s, "path": f["path"], "rw": bool(f.get("rw"))}
+                               for s, f in share_rows(name, u, set())]})
+    return {"users": out}
+
+
+def api_connected():
+    out = {"web": web_sessions(), "web_window": WEB_ACTIVE_SECS}
+    rows = sessions()
+    if rows is None:
+        out.update(rows=None, error="smbstatus isn't available (is Samba running?)")
+        return out
+    who = login_names(load_db())
+    for r in rows:
+        r["name"] = who.get(r["user"], r["user"])
+    out["rows"] = rows
+    return out
+
+
+def api_kick(pid):
+    rows = sessions() or []
+    row = next((r for r in rows if r["pid"] == pid), None)
+    if not row:
+        raise ValueError("That connection is already gone")
+    os.kill(pid, signal.SIGTERM)
+    audit("disconnected %s (%s)" % (login_names(load_db()).get(row["user"], row["user"]), row["machine"]), "users")
+    return {"ok": True}
+
+
+def tok_hash(tok):
+    return hashlib.sha256((tok or "").encode()).hexdigest()
+
+
+def sess_save():
+    try:
+        write_atomic(SESS_FILE, json.dumps(SESS), 0o600)
+    except OSError:
+        pass
+
+
+def sess_load():
+    now = time.time()
+    for k, v in load_json(SESS_FILE, {}).items():
+        if isinstance(v, list) and len(v) == 2 and v[0] > now:
+            SESS[k] = v
+
+
+def sess_new(ttl):
+    tok = secrets.token_urlsafe(32)
+    now = time.time()
+    with SESS_LOCK:
+        for k in [k for k, v in SESS.items() if v[0] < now]:
+            del SESS[k]
+        if len(SESS) >= 50:
+            SESS.pop(min(SESS, key=lambda k: SESS[k][0]))
+        SESS[tok_hash(tok)] = [now + ttl, ttl]
+        sess_save()
+    return tok
+
+
+def sess_ok(tok):
+    now, h = time.time(), tok_hash(tok)
+    with SESS_LOCK:
+        e = SESS.get(h) if tok else None
+        if e and e[0] > now:
+            e[0] = now + e[1]            # sliding: stays alive while you use it
+            return True
+        if tok and SESS.pop(h, None) is not None:
+            sess_save()
+        return False
+
+
+def sess_drop(tok):
+    with SESS_LOCK:
+        SESS.pop(tok_hash(tok), None)
+        sess_save()
+
+
+def sess_clear():
+    with SESS_LOCK:
+        SESS.clear()
+        sess_save()
+
+
+def is_locked(ip):
+    f = FAILS.get(ip)
+    return bool(f and f[0] >= 8 and time.time() - f[2] < 60)
+
+
+def note_fail(ip):
+    now = time.time()
+    f = FAILS.get(ip)
+    if not f or now - f[1] > 300:
+        FAILS[ip] = [1, now, now]
+    else:
+        f[0], f[2] = f[0] + 1, now
+    n = FAILS[ip][0]
+    audit("wrong login attempt (%d)" % n, "security", "warn")
+    if n == 8:
+        audit("too many wrong passwords from this device: blocked for a minute", "security", "error")
+
+
+def check_login(user, pw):
+    c = cfg()
+    return (hmac.compare_digest(str(user).lower(), c["user"].lower())
+            and hmac.compare_digest(pw_hash(str(pw), c["salt"]), c["hash"]))
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json", extra=()):
+        b = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b)
+
+    def err(self, code, msg):
+        if getattr(self, "command", "") == "POST":
+            self.close_connection = True
+        self.send(code, json.dumps({"error": msg}))
+
+    def token(self):
+        try:
+            m = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+        except Exception:
+            return ""
+        return m.value if m else ""
+
+    def auth(self):
+        """True if signed in (cookie from the login page, or Basic for curl/scripts); else sends the error itself."""
+        ip = self.client_address[0]
+        CTX.ip = ip
+        if is_locked(ip):
+            self.err(429, "Too many wrong passwords - wait a minute and try again")
+            return False
+        if sess_ok(self.token()):
+            return True
+        h = self.headers.get("Authorization", "")
+        if h.startswith("Basic "):
+            try:
+                u, p = base64.b64decode(h[6:]).decode().split(":", 1)
+                if check_login(u, p):
+                    FAILS.pop(ip, None)
+                    return True
+            except Exception:
+                pass
+            note_fail(ip)
+        self.err(401, "Please sign in")      # no WWW-Authenticate header: the browser must not show its own password popup
+        return False
+
+    def do_GET(self):
+        CTX.ip = self.client_address[0]
+        u = urlparse(self.path)
+        if u.path == "/":
+            return self.send(200, PAGE, "text/html")
+        if not self.auth():
+            return
+        host = (self.headers.get("Host") or "").split(":")[0] or "127.0.0.1"
+        try:
+            if u.path == "/api/info":
+                return self.send(200, json.dumps(api_info(host)))
+            if u.path == "/api/users":
+                return self.send(200, json.dumps(api_users()))
+            if u.path == "/api/connected":
+                return self.send(200, json.dumps(api_connected()))
+            if u.path == "/api/movies":
+                return self.send(200, json.dumps(api_movies()))
+            if u.path == "/api/status":
+                return self.send(200, json.dumps(api_status()))
+            if u.path == "/api/log":
+                q = parse_qs(u.query)
+                g = lambda k, d: (q.get(k) or [d])[0]
+                ents, total = read_log(g("cat", "all"), g("q", ""), max(1, min(int(g("limit", "60")), 500)), max(0, int(g("offset", "0"))))
+                return self.send(200, json.dumps({"entries": ents, "total": total, "summary": log_summary()}))
+            if u.path == "/api/term-info":
+                return self.send(200, json.dumps(api_term_info(unlock_key(self.token()))))
+            if u.path == "/api/term-job":
+                term_check(unlock_key(self.token()))
+                q = parse_qs(u.query)
+                info = job_info((q.get("id") or [""])[0], int((q.get("from") or ["0"])[0]))
+                if not info["done"]:
+                    term_touch(unlock_key(self.token()))
+                return self.send(200, json.dumps(info))
+            if u.path == "/api/term-jobs":
+                term_check(unlock_key(self.token()))
+                return self.send(200, json.dumps({"jobs": list_jobs()}))
+            if u.path == "/api/log.txt":
+                lines = ["%s  [%s]  %-9s %s" % (r["t"], r.get("ip", ""), r.get("cat", ""), r.get("msg", ""))
+                         for r in reversed(read_log("all", "", 100000)[0])]
+                return self.send(200, "\n".join(lines) + "\n", "text/plain",
+                                 extra=[("Content-Disposition", 'attachment; filename="a30s-activity-log.txt"')])
+            if u.path == "/api/ls":
+                return self.send(200, json.dumps(api_ls(parse_qs(u.query))))
+            if u.path == "/api/screen/info":
+                q = parse_qs(u.query)
+                fast = (q.get("fast") or ["0"])[0] == "1"
+                return self.send(200, json.dumps(api_screen_info(unlock_key(self.token()), fast=fast)))
+            if u.path == "/api/screen/diag":
+                q = parse_qs(u.query)
+                force = (q.get("force") or ["0"])[0] == "1"
+                return self.send(200, json.dumps(api_screen_diag(unlock_key(self.token()), force=force)))
+            if u.path == "/api/screen/recordings":
+                term_check(unlock_key(self.token()))
+                return self.send(200, json.dumps(api_screen_recordings()))
+            if u.path == "/api/screen/download":
+                term_check(unlock_key(self.token()))
+                q = parse_qs(u.query)
+                name = os.path.basename((q.get("file") or [""])[0])
+                rec = next((it for it in api_screen_recordings()["items"] if it["name"] == name), None)
+                if not rec or not os.path.isfile(rec["path"]):
+                    return self.err(404, "Capture not found")
+                ctype = "video/mp4" if name.lower().endswith(".mp4") else ("image/png" if name.lower().endswith(".png") else "image/jpeg")
+                try:
+                    fsize = os.path.getsize(rec["path"])
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(fsize))
+                    self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    with open(rec["path"], "rb") as rf:
+                        while True:
+                            chunk = rf.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    self.wfile.flush()
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            if u.path == "/api/screen/frame":
+                key = unlock_key(self.token())
+                term_check(key)
+                q = parse_qs(u.query)
+                ctype, data = _capture_single_frame(screen_ffmpeg(), (q.get("q") or ["balanced"])[0])
+                w, h, _ = screen_dims()
+                return self.send(200, data, ctype, extra=[("X-Screen-W", str(w)), ("X-Screen-H", str(h))])
+            if u.path in ("/api/screen/stream", "/api/screen/vstream", "/api/screen/mp4", "/api/screen/ws", "/api/screen/ctrl"):
+                q = parse_qs(u.query)
+                self.close_connection = True
+                if u.path == "/api/screen/ctrl":
+                    return ws_screen_ctrl(self, unlock_key(self.token()))
+                ovr = {
+                    "source": (q.get("source") or [None])[0],
+                    "size": (q.get("size") or [None])[0],
+                    "fps": (q.get("fps") or [None])[0],
+                    "bitrate": (q.get("bitrate") or [None])[0],
+                    "codec": (q.get("codec") or [None])[0],
+                    "screen_off": ((q.get("screen_off") or [None])[0] == "1") if "screen_off" in q else None,
+                }
+                try:
+                    if u.path == "/api/screen/ws":
+                        return ws_screen_video(
+                            self,
+                            unlock_key(self.token()),
+                            (q.get("q") or ["balanced"])[0],
+                            cg=(q.get("cg") or ["0"])[0],
+                            override=ovr,
+                            mode=(q.get("mode") or ["bin"])[0],
+                        )
+                    if u.path == "/api/screen/mp4":
+                        return stream_screen_mp4(
+                            self,
+                            unlock_key(self.token()),
+                            (q.get("q") or ["balanced"])[0],
+                            cg=(q.get("cg") or ["0"])[0],
+                            override=ovr,
+                        )
+                    return stream_screen(
+                        self,
+                        unlock_key(self.token()),
+                        (q.get("q") or ["balanced"])[0],
+                        binary=(u.path == "/api/screen/vstream"),
+                        cg=(q.get("cg") or ["0"])[0],
+                        override=ovr,
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+        except PermissionError as e:
+            return self.err(403, str(e))
+        except ValueError as e:
+            return self.err(400, str(e))
+        except Exception as e:
+            return self.err(500, "%s: %s" % (type(e).__name__, e))
+        self.err(404, "not found")
+
+    def do_POST(self):
+        ip = self.client_address[0]
+        CTX.ip = ip
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self.err(415, "JSON requests only")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 100000:
+                return self.err(413, "request too large")
+            d = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(d, dict):
+                return self.err(400, "A JSON object is expected")
+            if self.path == "/api/login":
+                if is_locked(ip):
+                    return self.err(429, "Too many wrong passwords - wait a minute and try again")
+                if not check_login(d.get("username", ""), d.get("password", "")):
+                    note_fail(ip)
+                    return self.err(401, "Wrong username or password")
+                FAILS.pop(ip, None)
+                remember = bool(d.get("remember"))
+                ttl = 30 * 86400 if remember else 12 * 3600
+                tok = sess_new(ttl)
+                audit("signed in from %s%s" % (device_name(self.headers.get("User-Agent")), " (kept for 30 days)" if remember else ""), "signin")
+                ck = "%s=%s; Path=/; HttpOnly; SameSite=Strict" % (COOKIE, tok) + ("; Max-Age=%d" % ttl if remember else "")
+                return self.send(200, json.dumps({"ok": True}), extra=[("Set-Cookie", ck)])
+            if self.path == "/api/logout":
+                sess_drop(self.token())
+                audit("signed out", "signin")
+                return self.send(200, json.dumps({"ok": True}),
+                                 extra=[("Set-Cookie", "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" % COOKIE)])
+            if not self.auth():
+                return
+            if self.path == "/api/logout-all":
+                sess_clear()
+                audit("signed out on every device", "signin", "warn")
+                return self.send(200, json.dumps({"ok": True}),
+                                 extra=[("Set-Cookie", "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" % COOKIE)])
+            if self.path.startswith("/api/term-"):
+                key = unlock_key(self.token())
+                if self.path == "/api/term-enable":
+                    if d.get("on"):
+                        if not check_login(cfg()["user"], d.get("password", "")):
+                            note_fail(ip)
+                            return self.err(400, "Wrong password")
+                        write_atomic(TERM_ON_FILE, "on\n")
+                        UNLOCK[key] = time.time() + UNLOCK_SECS
+                        audit("the terminal was switched ON", "terminal", "warn")
+                    else:
+                        try:
+                            os.remove(TERM_ON_FILE)
+                        except OSError:
+                            pass
+                        UNLOCK.clear()
+                        stop_screen_stream(stop_input=True)
+                        audit("the terminal was switched off", "terminal", "info")
+                    return self.send(200, json.dumps({"ok": True}))
+                if self.path == "/api/term-unlock":
+                    if not term_enabled():
+                        return self.err(403, "The terminal is switched off (About tab)")
+                    if not check_login(cfg()["user"], d.get("password", "")):
+                        note_fail(ip)
+                        return self.err(400, "Wrong password")
+                    UNLOCK[key] = time.time() + UNLOCK_SECS
+                    audit("the terminal was unlocked", "terminal", "info")
+                    return self.send(200, json.dumps({"ok": True}))
+                if self.path == "/api/term-lock":
+                    UNLOCK.pop(key, None)
+                    stop_screen_stream(stop_input=True)
+                    return self.send(200, json.dumps({"ok": True}))
+                if self.path == "/api/term-run":
+                    try:
+                        jid = term_run(key, str(d.get("cmd") or ""), bool(d.get("root")), bool(d.get("confirm")), str(d.get("button") or ""))
+                    except NeedConfirm as e:
+                        return self.send(409, json.dumps({"error": "Please confirm", "confirm": str(e)}))
+                    return self.send(200, json.dumps({"id": jid}))
+                if self.path == "/api/term-kill":
+                    term_check(key)
+                    return self.send(200, json.dumps({"ok": kill_job(str(d.get("id") or ""))}))
+            if self.path == "/api/screen/config":
+                term_check(unlock_key(self.token()))
+                saved = save_screen_cfg(d, apply_sys=True)
+                if d.get("restart_stream"):
+                    stop_screen_stream(bump_gen=True)
+                return self.send(200, json.dumps({"ok": True, "config": saved}))
+            if self.path == "/api/screen/snapshot":
+                return self.send(200, json.dumps(api_screen_snapshot(unlock_key(self.token()))))
+            if self.path == "/api/screen/delete-capture":
+                term_check(unlock_key(self.token()))
+                name = os.path.basename(str(d.get("name") or ""))
+                rec = next((it for it in api_screen_recordings()["items"] if it["name"] == name), None)
+                if not rec:
+                    return self.err(404, "Capture not found")
+                os.remove(rec["path"])
+                return self.send(200, json.dumps({"ok": True}))
+            if self.path == "/api/screen/stop":
+                stop_screen_stream(bump_gen=True, target_cg=d.get("cg"))
+                return self.send(200, json.dumps({"ok": True}))
+            if self.path == "/api/screen/adb":
+                term_check(unlock_key(self.token()))
+                return self.send(200, json.dumps(_set_adb_tcp(bool(d.get("enable", True)), 5555)))
+            if self.path == "/api/screen/input":
+                return self.send(200, json.dumps(screen_input(unlock_key(self.token()), d)))
+            if self.path == "/api/log-clear":
+                try:
+                    os.remove(ACT_FILE)
+                except OSError:
+                    pass
+                audit("the log was cleared", "system", "warn")
+                return self.send(200, json.dumps({"ok": True}))
+            if self.path == "/api/service":
+                det = control_service(str(d.get("id") or ""), str(d.get("act") or ""))
+                return self.send(200, json.dumps({"ok": True, "detail": det, "services": services()}))
+            if self.path == "/api/wakelock":
+                res = set_wakelock(bool(d.get("on")))
+                return self.send(200, json.dumps({"ok": True, **res}))
+            if self.path == "/api/watchdog":
+                if d.get("on"):
+                    try:
+                        os.remove(WD_OFF_FILE)
+                    except OSError:
+                        pass
+                    event("watchdog turned on")
+                else:
+                    write_atomic(WD_OFF_FILE, "paused\n")
+                    event("watchdog paused")
+                return self.send(200, json.dumps({"ok": True, "on": not os.path.exists(WD_OFF_FILE)}))
+            if self.path in ("/api/password", "/api/account"):
+                if not check_login(cfg()["user"], d.get("current", "")):
+                    note_fail(ip)
+                    return self.err(400, "The current password is wrong")
+                warns = set_main_account(str(d.get("current", "")), str(d.get("username") or "") or None,
+                                         str(d.get("new") or "") or None)
+                sess_clear()               # everyone has to sign in again with the new password
+                return self.send(200, json.dumps({"ok": True, "warning": " ".join(warns)}),
+                                 extra=[("Set-Cookie", "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" % COOKIE)])
+            if self.path == "/api/save":
+                warns, shares = set_user(d.get("name", ""), d.get("password", ""), d.get("folders", []),
+                                         d.get("web", "auto"))
+                return self.send(200, json.dumps({"ok": True, "shares": shares, "warning": " ".join(warns)}))
+            if self.path == "/api/toggle":
+                return self.send(200, json.dumps({"ok": True, "warning": " ".join(
+                    toggle_user(d.get("name", ""), d.get("disabled")))}))
+            if self.path == "/api/delete":
+                return self.send(200, json.dumps({"ok": True, "warning": " ".join(del_user(d.get("name", "")))}))
+            if self.path == "/api/kick":
+                return self.send(200, json.dumps(api_kick(int(d.get("pid", 0)))))
+            if self.path == "/api/web-signout":
+                return self.send(200, json.dumps(web_signout()))
+            if self.path == "/api/movies-scan":
+                return self.send(200, json.dumps(api_movies_scan(d.get("folder"))))
+            if self.path == "/api/movies-convert":
+                return self.send(200, json.dumps(api_movies_convert(d.get("paths"))))
+            if self.path == "/api/movies-stop":
+                return self.send(200, json.dumps(api_movies_stop()))
+        except PermissionError as e:
+            return self.err(403, str(e))
+        except (ValueError, TypeError) as e:
+            return self.err(400, str(e))
+        except Exception as e:
+            return self.err(500, "%s: %s" % (type(e).__name__, e))
+        self.err(404, "not found")
+
+
+# ---------------------------------------------------------------- command line (used by the smb script)
+
+def opt(args, flag, default=""):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else "serve"
+    if cmd == "init":
+        pw = sys.stdin.readline().rstrip("\n")
+        fb_pass = sys.stdin.readline().rstrip("\n")
+        salt = secrets.token_hex(8)
+        c = {"user": opt(a, "--user"), "port": int(opt(a, "--port", "8081")), "conf": opt(a, "--conf"),
+             "usermap": opt(a, "--usermap"), "prefix": opt(a, "--prefix"),
+             "server_name": opt(a, "--server-name"), "share": opt(a, "--share", "a30s"),
+             "sd_share": opt(a, "--sd-share", "sdcard"), "fallback_port": int(opt(a, "--fallback-port", "8445")),
+             "web_port": int(opt(a, "--web-port", "8080")), "version": opt(a, "--version"), "rev": opt(a, "--rev"),
+             "share_path": opt(a, "--share-path", STORAGE + "/emulated/0"),
+             "web_root": opt(a, "--web-root", STORAGE), "backend_file": opt(a, "--backend-file"),
+             "home": opt(a, "--home"), "fb_bin": opt(a, "--fb-bin"), "fb_db": opt(a, "--fb-db"), "web_dir": opt(a, "--web-dir"),
+             "web_log": opt(a, "--web-log"),
+             "salt": salt, "hash": pw_hash(pw, salt)}
+        old = load_json(CFG_FILE, {})
+        c["fb_user"] = opt(a, "--fb-user") or old.get("fb_user", "")
+        c["fb_pass"] = fb_pass or old.get("fb_pass", "")
+        write_atomic(CFG_FILE, json.dumps(c, indent=1), 0o600)
+    elif cmd == "render":
+        for w in render():
+            print(w)
+        print("-> %d extra user(s) loaded." % len(load_db()))
+    elif cmd == "health":
+        print(health_text())
+    elif cmd == "set-main-password":
+        pw = sys.stdin.readline().rstrip("\n")
+        try:
+            for w in set_main_password(pw):
+                print(w)
+        except (ValueError, FBError) as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
+        print("-> main password changed (SMB, web page, admin page).")
+    elif cmd == "web-diag":
+        web_diag()
+    elif cmd == "movies":
+        sys.exit(movies_cli(a[1:]))
+    elif cmd == "qb-start":
+        pw = sys.stdin.readline().rstrip("\n")
+        try:
+            for w in qb_boot(a, pw):
+                print(w)
+        except (FBError, ValueError, OSError) as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
+    elif cmd == "web-sync" and fb_backend() == "quantum":
+        notes = []
+        try:
+            qb_reload(notes)
+        except FBError as e:
+            notes.append("Web page: %s" % e)
+        for w in notes:
+            print(w)
+        print("-> web page logins checked for %d extra user(s)." % len(load_db()))
+    elif cmd == "web-sync":
+        users = load_db()
+        for name in sorted(users, key=str.lower):
+            for w in web_warn(fb_apply, name, users[name], None):
+                print(w)
+        print("-> web page logins checked for %d extra user(s)." % len(users))
+    elif cmd == "web":
+        if len(a) > 1 and a[1] == "off":
+            write_atomic(WEBOFF_FILE, "web logins of the extra users are switched off\n")
+            for name in sorted(load_db(), key=str.lower):
+                for w in web_warn(fb_remove, name):
+                    print(w)
+            print("-> extra web logins are SWITCHED OFF")
+        else:
+            try:
+                os.remove(WEBOFF_FILE)
+            except OSError:
+                pass
+            users = load_db()
+            for name in sorted(users, key=str.lower):
+                for w in web_warn(fb_apply, name, users[name], None):
+                    print(w)
+            print("-> extra web logins are on")
+    elif cmd == "mode":
+        try:
+            set_mode(a[1])
+        except (ValueError, IndexError) as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
+        for w in apply_changes():
+            print(w)
+        print("-> protection method: %s" % get_mode())
+    elif cmd == "lockdown":
+        if len(a) > 1 and a[1] == "on":
+            write_atomic(LOCK_FILE, "the safety check found that extra users could open the main shares\n")
+        else:
+            try:
+                os.remove(LOCK_FILE)
+            except OSError:
+                pass
+        for w in apply_changes():
+            print(w)
+        print("-> extra users are %s" % ("SWITCHED OFF" if lockdown_reason() else "on"))
+    elif cmd == "list":
+        users = load_db()
+        if lockdown_reason():
+            print("   !! EXTRA USERS ARE SWITCHED OFF: %s" % lockdown_reason())
+        for name in sorted(users, key=str.lower):
+            print("%s%s   (password slot: %s)   web page: %s" % (
+                name, "  [DISABLED]" if users[name].get("disabled") else "", users[name]["acct"],
+                {"none": "no access", "ro": "read only", "rw": "read & write"}[web_kind(users[name])]))
+            for f in users[name].get("folders", []):
+                print("     %s  [%s]" % (f["path"], "read/write" if f.get("rw") else "read-only"))
+            if not users[name].get("folders"):
+                print("     (no folders yet)")
+        if not users:
+            print("   (no extra users yet -- add them on the admin page)")
+    elif cmd == "user-set":
+        folders = []
+        for i, x in enumerate(a):
+            if x == "--folder" and i + 1 < len(a):
+                p = a[i + 1]
+                rw = p.endswith(":rw")
+                folders.append({"path": p[:-3] if rw else p, "rw": rw})
+        pw = sys.stdin.readline().rstrip("\n")
+        try:
+            warns, shares = set_user(a[1], pw, folders, opt(a, "--web", "auto"))
+        except ValueError as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
+        for s in shares:
+            print("share: " + s)
+        for w in warns:
+            print(w)
+    elif cmd == "user-del":
+        try:
+            for w in del_user(a[1]):
+                print(w)
+        except ValueError as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
+    elif cmd == "serve":
+        c = cfg()
+        with open(PID_FILE, "w") as f:
+            f.write(str(os.getpid()))
+        CTX.ip = "server"
+        audit("user admin page started on port %d" % c["port"], "system")
+        sess_load()
+        threading.Thread(target=watchdog_loop, daemon=True).start()
+        class ThreadedHTTP(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+            request_queue_size = 32
+        ThreadedHTTP(("0.0.0.0", c["port"]), H).serve_forever()
+    else:
+        sys.exit("unknown command: " + cmd)
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 644 "$ADMIN_PY"
+}
+
+ensure_python() {
+    local pybin
+    pybin=$(tool_bin python3 2>/dev/null || true)
+    [ -n "$pybin" ] && [ -x "$pybin" ] && ! is_host_shim "$pybin" && return 0
+    log "-> Installing Python (needed for the user admin page)..."
+    pkg_install python || return 1
+    pybin=$(tool_bin python3 2>/dev/null || true)
+    [ -n "$pybin" ] && [ -x "$pybin" ] && ! is_host_shim "$pybin" || { log "ERROR: Python didn't install."; return 1; }
+}
+
+# run the admin program as root
+admin_cmd() {
+    local pybin
+    pybin=$(tool_bin python3)
+    as_root "$LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") $*"
+}
+
+admin_ready() {
+    local pybin
+    pybin=$(tool_bin python3 2>/dev/null || true)
+    [ -n "$pybin" ] && [ -x "$pybin" ] && ! is_host_shim "$pybin" && [ -f "$ADMIN_PY" ] && as_root "test -f $ADMIN_DIR/admin.json"
+}
+
+# gives the admin page the same login as everything else (password goes in via stdin)
+admin_init() {
+    local out pybin
+    pybin=$(tool_bin python3)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3101" 2>&1)
+    if [ $? -ne 0 ]; then
+        log "ERROR: couldn't set up the admin page login:"
+        echo "$out" | sed 's/^/     /'
+        return 1
+    fi
+}
+
+stop_admin() {
+    local i apid qdir
+    qdir=$(shq "$ADMIN_DIR")
+    if [ -d "$ADMIN_DIR" ]; then
+        apid=$(as_root "cat $qdir/admin.pid 2>/dev/null" 2>/dev/null | tr -dc '0-9')
+        as_root "touch $qdir/stop" >/dev/null 2>&1
+    fi
+    as_root "pkill -f '[a]30s-adminloop'; pkill -f '[s]mbadmin.py serve'" >/dev/null 2>&1
+    [ -n "$apid" ] && as_root "kill $apid 2>/dev/null" >/dev/null 2>&1
+    for i in 1 2 3 4 5; do
+        port_listening "$ADMIN_PORT" || break
+        sleep 1
+    done
+    as_root "pkill -9 -f '[s]mbadmin.py serve'" >/dev/null 2>&1
+    [ -n "$apid" ] && as_root "kill -9 $apid 2>/dev/null" >/dev/null 2>&1
+    as_root "rm -f $qdir/admin.pid" >/dev/null 2>&1
+    sleep 0.5
+    ! port_listening "$ADMIN_PORT"
+}
+
+wait_admin() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        port_listening "$ADMIN_PORT" && return 0
+        sleep 1
+    done
+    log "ERROR: the user admin page didn't start. Its log says:"
+    as_root "tail -n 15 $(shq "$ADMIN_LOG")" 2>&1 | sed 's/^/     /'
+    stop_admin >/dev/null 2>&1
+    return 1
+}
+
+start_admin() {
+    local do_sync="${1:-no}" out qdir qlog qpy qpybin launcher
+    mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp"
+    echo "== Setting up the user admin page =="
+    if ! ensure_python; then
+        log "ERROR: Python isn't available, so the user admin page can't run (SMB and the web page are not affected)."
+        return 1
+    fi
+    write_admin_app
+    svc_clear_stopped admin
+    if ! stop_admin; then
+        log "ERROR: something else is using port $ADMIN_PORT. Change ADMIN_PORT at the top of the script."
+        return 1
+    fi
+    admin_init || return 1
+    out=$(admin_cmd render 2>&1)
+    [ -n "$out" ] && echo "$out" | sed 's/^/   /'
+    if [ "$do_sync" = "sync" ]; then
+        out=$(admin_cmd web-sync 2>&1)
+        [ -n "$out" ] && echo "$out" | sed 's/^/   /'
+    fi
+    log "-> Starting the user admin page..."
+    local pybin_raw
+    pybin_raw=$(tool_bin python3)
+    qdir=$(shq "$ADMIN_DIR"); qlog=$(shq "$ADMIN_LOG"); qpy=$(shq "$ADMIN_PY"); qpybin=$(shq "$pybin_raw")
+    if [ -n "$NOHUP" ] && [ -x "$NOHUP" ] && ! is_host_shim "$NOHUP"; then
+        launcher="$(shq "$NOHUP")"
+    else
+        launcher=""
+    fi
+    # run it under a detached session loop so callers never hang on inherited stdout/stderr pipes
+    as_root "rm -f $qdir/stop $qdir/admin.pid; : > $qlog"
+    local setsid_bin=""
+    setsid_bin=$(command -v setsid 2>/dev/null || true)
+    if [ -n "$setsid_bin" ] && [ -x "$setsid_bin" ]; then
+        as_root "$LDP $ADMIN_ENV $(shq "$setsid_bin") sh -c 'trap \"\" HUP; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+    elif [ -n "$launcher" ]; then
+        as_root "$LDP $ADMIN_ENV $launcher sh -c 'while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+    else
+        as_root "$LDP $ADMIN_ENV sh -c 'trap \"\" HUP; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+    fi
+    wait_admin || return 1
+    log "-> User admin page is up on port $ADMIN_PORT (login: $SMB_USER)."
+}
+
+cmd_admin() {
+    local sub="${1:-restart}" addr out
+    case "$sub" in
+        start|restart)
+            check_login_text || return 1
+            check_root || return 1
+            start_admin no || return 1
+            grep -q "^include = $ADMIN_INC" "$CONF" 2>/dev/null \
+                || echo "NOTE: smb.conf is from an older version -- run: smb smb restart   (once) so the extra users' shares load."
+            addr=$(get_ip)
+            echo
+            echo "User admin:  http://${addr:-<phone-ip>}:$ADMIN_PORT   (login: $SMB_USER, same password)"
+            ;;
+        stop)
+            check_root || return 1
+            svc_mark_stopped admin
+            if stop_admin; then echo "User admin page stopped."; else echo "ERROR: something still answers on port $ADMIN_PORT."; return 1; fi
+            ;;
+        sync)
+            check_root || return 1
+            admin_ready || { echo "The user admin isn't set up yet -- run: smb admin start"; return 1; }
+            out=$(admin_cmd render 2>&1); [ -n "$out" ] && echo "$out"
+            out=$(admin_cmd web-sync 2>&1); [ -n "$out" ] && echo "$out"
+            ;;
+        status)
+            echo "== User admin page =="
+            if port_listening "$ADMIN_PORT"; then
+                addr=$(get_ip)
+                echo "   UP on port $ADMIN_PORT  (http://${addr:-127.0.0.1}:$ADMIN_PORT)"
+            elif svc_is_stopped admin; then
+                echo "   STOPPED intentionally (start with: smb admin start)"
+            else
+                echo "   DOWN (start with: smb admin start)"
+                return 1
+            fi
+            ;;
+        *)
+            echo "Use: smb admin [start|stop|restart|status|sync]"
+            return 1
+            ;;
+    esac
+}
+
+cmd_users() {
+    admin_ready || { echo "The user admin isn't set up yet -- run: smb start"; return 1; }
+    admin_cmd list
+}
+
+test_admin_page() {
+    local code
+    port_listening "$ADMIN_PORT" || { echo "FAIL  the user admin page isn't running -- run: smb admin   (smb logs admin)"; return 1; }
+    curl_works || { echo "??    curl isn't working -- can't test the admin page login"; return 1; }
+    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -u "$SMB_USER:$SMB_PASS" "http://127.0.0.1:$ADMIN_PORT/api/users")
+    if [ "$code" != 200 ]; then
+        echo "FAIL  user admin page: login gave HTTP $code (expected 200) -- smb logs admin"
+        return 1
+    fi
+    echo "PASS  user admin page: logging in as $SMB_USER works"
+    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ADMIN_PORT/api/users")
+    if [ "$code" = 401 ]; then
+        echo "PASS  user admin page: anonymous access is refused"
+    else
+        echo "FAIL  user admin page: anonymous access gave HTTP $code (expected 401)"
+        return 1
+    fi
+}
+
+# smbc SHARE USER PASSWORD  -> output of "ls" on that share (exit status = smbclient's)
+smbc() {
+    local sc_bin
+    sc_bin=$(tool_bin smbclient)
+    as_root "$LDP $(shq "$sc_bin") -s /dev/null //127.0.0.1/$1 -p $PORT_UNDER_TEST -U '$2%$3' -c ls" 2>&1
+}
+
+# refused RC OUTPUT -> true if smbclient was turned away with an NT_STATUS error
+refused() { [ "$1" -ne 0 ] && echo "$2" | grep -q NT_STATUS; }
+
+# One round of isolation checks using the two throw-away users. Fills ISO_OUT with PASS/FAIL lines;
+# returns 1 if anything failed.
+iso_checks() {
+    local out rc s ok=0
+    ISO_OUT=""
+    out=$(smbc "$T1SHARE" zz_test "$TP1"); rc=$?
+    if [ $rc -eq 0 ] && echo "$out" | grep -q hello.txt; then
+        ISO_OUT+="PASS  an extra user can open the folder it was given"$'\n'
+    else
+        ok=1; ISO_OUT+="FAIL  an extra user could NOT open its own folder: $(echo "$out" | tail -1)"$'\n'
+    fi
+    for s in "$SHARE_NAME" $(sdcard_in_conf && echo "$SDCARD_SHARE"); do
+        out=$(smbc "$s" zz_test "$TP1"); rc=$?
+        if refused $rc "$out"; then
+            ISO_OUT+="PASS  an extra user is kept out of the $s share"$'\n'
+        else
+            ok=1; ISO_OUT+="FAIL  an extra user CAN open the $s share (it should be refused)"$'\n'
+        fi
+    done
+    out=$(smbc "$T1SHARE" zz_test2 "$TP2"); rc=$?
+    if refused $rc "$out"; then
+        ISO_OUT+="PASS  an extra user is kept out of another extra user's folder"$'\n'
+    else
+        ok=1; ISO_OUT+="FAIL  an extra user CAN open another extra user's folder (it should be refused)"$'\n'
+    fi
+    out=$(smbc "$SHARE_NAME" zz_test "wrong$TP1"); rc=$?
+    if refused $rc "$out"; then
+        ISO_OUT+="PASS  an extra user with a wrong password is refused"$'\n'
+    else
+        ok=1; ISO_OUT+="FAIL  a wrong password was accepted for an extra user"$'\n'
+    fi
+    for s in "$SHARE_NAME" $(sdcard_in_conf && echo "$SDCARD_SHARE"); do
+        out=$(smbc "$s" "$SMB_USER" "$SMB_PASS"); rc=$?
+        if [ $rc -eq 0 ]; then
+            ISO_OUT+="PASS  $SMB_USER still opens the $s share"$'\n'
+        else
+            ok=1; ISO_OUT+="FAIL  $SMB_USER can no longer open the $s share: $(echo "$out" | tail -1)"$'\n'
+        fi
+    done
+    return $ok
+}
+
+# The web page (File Browser) side of the same checks, with the two throw-away users:
+# zz_test has READ-ONLY web access to its one folder, zz_test2 has READ & WRITE. Prints PASS/FAIL lines.
+# If anything is wrong the extra users' web logins are switched off (Tony's web login is not touched).
+web_checks() {
+    local base="http://127.0.0.1:$WEB_PORT" t1 t2 out code ok=0 j='Content-Type: application/json'
+    [ "$(web_backend)" = quantum ] && { echo "??    the web page is FileBrowser Quantum -- its extra logins are built by the admin page and not probed by this test"; return 0; }
+    [ "$(web_backend)" = filebrowser ] || { echo "??    the web page isn't File Browser or Quantum -- extra users have no web login"; return 0; }
+    port_listening "$WEB_PORT" && curl_works || { echo "??    the web page isn't answering -- skipped the web login check"; return 0; }
+    t1=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test\",\"password\":\"$TP1\"}" "$base/api/login")
+    t2=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test2\",\"password\":\"$TP2\"}" "$base/api/login")
+    case "$t1$t2" in
+        eyJ*eyJ*) ;;
+        *) echo "FAIL  web page: an extra user can't log in (the same password as SMB)"
+           printf '%s\n%s\n' "$W1" "$W2" | grep '^Web page:' | sed 's/^/        /'
+           echo "      what the web page answers:"
+           admin_cmd web-diag 2>&1 | sed 's/^/        /'
+           admin_cmd web off >/dev/null 2>&1; return 1 ;;
+    esac
+    echo "PASS  web page: extra users log in with their own password"
+    out=$(curl -s -m 8 -H "X-Auth: $t1" "$base/api/resources/")
+    if echo "$out" | grep -q hello.txt && ! echo "$out" | grep -q '"Android"'; then
+        echo "PASS  web page: an extra user sees only the folder it was given"
+    else
+        ok=1; echo "FAIL  web page: an extra user's view is wrong (it should show only its own folder)"
+    fi
+    out=$(curl -s -m 8 -H "X-Auth: $t1" --path-as-is "$base/api/resources/../")
+    if echo "$out" | grep -q '"Android"'; then ok=1; echo "FAIL  web page: an extra user can climb out of its folder"; fi
+    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -X POST -H "X-Auth: $t1" -d x "$base/api/resources/zz_probe.txt")
+    if [ "$code" = 403 ]; then
+        echo "PASS  web page: read-only is enforced"
+    else
+        ok=1; echo "FAIL  web page: a read-only extra user could write (HTTP $code)"
+        as_root "rm -f '$SHARE_PATH/.a30s-smbtest1/zz_probe.txt'" >/dev/null 2>&1
+    fi
+    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -X POST -H "X-Auth: $t2" -d x "$base/api/resources/zz_probe.txt")
+    if [ "$code" = 200 ] || [ "$code" = 201 ]; then
+        echo "PASS  web page: read & write is enforced too"
+        curl -s -m 8 -o /dev/null -X DELETE -H "X-Auth: $t2" "$base/api/resources/zz_probe.txt"
+    else
+        ok=1; echo "FAIL  web page: a read & write extra user couldn't write (HTTP $code)"
+    fi
+    if [ $ok -ne 0 ]; then
+        echo "      what the web page answers:"
+        admin_cmd web-diag 2>&1 | sed 's/^/        /'
+        admin_cmd web off >/dev/null 2>&1
+        echo "      -> the extra users' web logins are SWITCHED OFF (SMB is not affected). Send this output so it can be fixed."
+        return 1
+    fi
+    return 0
+}
+
+# Makes two throw-away extra users, each limited to its own hidden folder, and checks that each can open
+# its folder but nothing else, and that Tony still opens everything. It tries the ways of protecting the main
+# shares one by one and keeps the first that passes. If none passes, the extra users are SWITCHED OFF
+# (nobody but Tony can log in) instead of leaving a hole open. Cleans up after itself.
+test_users() {
+    local port=$1 m out chosen="" first="" tdir1 tdir2 sc_bin pybin
+    PORT_UNDER_TEST=$port
+    sc_bin=$(tool_bin smbclient 2>/dev/null || true)
+    [ -n "$sc_bin" ] && [ -x "$sc_bin" ] && ! is_host_shim "$sc_bin" || return 0
+    if ! admin_ready; then
+        echo "??    the user admin isn't set up (run: smb start) -- skipped the extra-user check"
+        return 0
+    fi
+    pybin=$(tool_bin python3)
+    admin_cmd lockdown off >/dev/null 2>&1       # judge the current setup afresh
+    admin_cmd web on >/dev/null 2>&1
+    TP1=$(tr -dc 'a-z0-9' </dev/urandom | head -c 14)
+    TP2=$(tr -dc 'a-z0-9' </dev/urandom | head -c 14)
+    tdir1="$SHARE_PATH/.a30s-smbtest1"
+    tdir2="$SHARE_PATH/.a30s-smbtest2"
+    admin_cmd user-del zz_test >/dev/null 2>&1
+    admin_cmd user-del zz_test2 >/dev/null 2>&1
+    as_root "rm -rf '$tdir1' '$tdir2'; mkdir -p '$tdir1' '$tdir2' && echo ok > '$tdir1/hello.txt' && echo ok > '$tdir2/hello.txt'" >/dev/null 2>&1
+    out=$(as_root "printf '%s\n' '$TP1' | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") user-set zz_test --folder '$tdir1' --web ro" 2>&1)
+    T1SHARE=$(echo "$out" | sed -n 's/^share: //p' | head -n1)
+    W1=$(echo "$out" | grep -v '^share: ')
+    out=$(as_root "printf '%s\n' '$TP2' | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") user-set zz_test2 --folder '$tdir2' --web rw" 2>&1)
+    T2SHARE=$(echo "$out" | sed -n 's/^share: //p' | head -n1)
+    W2=$(echo "$out" | grep -v '^share: ')
+    if [ -z "$T1SHARE" ] || [ -z "$T2SHARE" ]; then
+        echo "FAIL  couldn't create the test extra users:"
+        echo "$out" | tail -4 | sed 's/^/        /'
+        admin_cmd user-del zz_test >/dev/null 2>&1; admin_cmd user-del zz_test2 >/dev/null 2>&1
+        as_root "rm -rf '$tdir1' '$tdir2'" >/dev/null 2>&1
+        return 1
+    fi
+
+    for m in path lists denylist; do
+        admin_cmd mode $m >/dev/null 2>&1
+        sleep 2
+        if iso_checks; then chosen=$m; break; fi
+        [ -z "$first" ] && first=$ISO_OUT
+        echo "-> protection method '$m' did not pass the check, trying the next one..."
+    done
+
+    if [ -n "$chosen" ]; then
+        printf '%s' "$ISO_OUT"
+        echo "      (protection method in use: $chosen)"
+    else
+        printf '%s' "$first"
+        admin_cmd lockdown on >/dev/null 2>&1
+        echo "FAIL  no protection method kept the extra users out, so the extra users are SWITCHED OFF."
+        echo "      Only $SMB_USER can log in now. Nothing is exposed. Send this output so it can be fixed:"
+        echo "      smb conf   (and: smb logs admin)"
+    fi
+
+    web_checks || { chosen=""; }
+
+    admin_cmd user-del zz_test >/dev/null 2>&1
+    admin_cmd user-del zz_test2 >/dev/null 2>&1
+    as_root "rm -rf '$tdir1' '$tdir2'" >/dev/null 2>&1
+    [ -n "$chosen" ]
+}
+
+# Change the main password from Termux (useful if you forgot it and can't sign in to the admin page).
+cmd_passwd() {
+    local p1 p2 out
+    admin_ready || { echo "The user admin isn't set up yet -- run: smb start"; return 1; }
+    printf 'New password for %s (6-64 characters: letters, numbers and _ . @ # + = : , -): ' "$SMB_USER"
+    read -rs p1; echo
+    printf 'Again: '
+    read -rs p2; echo
+    [ "$p1" = "$p2" ] || { echo "Those two don't match -- nothing changed."; return 1; }
+    case "$p1" in
+        ""|*[!A-Za-z0-9_.@#+=:,-]*) echo "Only letters, numbers and _ . @ # + = : , - are allowed -- nothing changed."; return 1 ;;
+    esac
+    if [ ${#p1} -lt 6 ] || [ ${#p1} -gt 64 ]; then echo "It must be 6 to 64 characters -- nothing changed."; return 1; fi
+    local pybin
+    pybin=$(tool_bin python3)
+    out=$(as_root "printf '%s\n' '$p1' | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") set-main-password" 2>&1)
+    if [ $? -ne 0 ]; then echo "$out" | sed 's/^/   /'; return 1; fi
+    echo "$out" | sed 's/^/   /'
+    echo "Done. You don't need to run smb start. Sign in again on the web pages with the new password."
+}
+
+# ---------- starting by itself after a reboot (new in v11) ----------
+
+# Called by the boot script or Android BootCompletedReceiver: waits until storage & network are ready, then starts everything once.
+cmd_boot() {
+    local i lockdir="$ADMIN_DIR/boot.lock" lockpid
+    mk "$ADMIN_DIR" 2>/dev/null || true
+    if ! mkdir "$lockdir" 2>/dev/null; then
+        lockpid=$(cat "$lockdir/pid" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$lockpid" ] && kill -0 "$lockpid" 2>/dev/null; then
+            echo "$(date): boot start already in progress (pid=$lockpid)"
+            return 0
+        fi
+        rm -rf "$lockdir" 2>/dev/null || true
+        mkdir "$lockdir" 2>/dev/null || true
+    fi
+    echo "$$" > "$lockdir/pid" 2>/dev/null || true
+    trap 'rm -rf "$lockdir" 2>/dev/null || true' EXIT
+
+    if ! is_alpine; then
+        command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
+    fi
+    echo "$(date): boot start requested ($(is_alpine && echo Standalone || echo Termux))"
+    # Wait until storage is decrypted/mounted after device unlock.
+    for i in $(seq 1 180); do
+        as_root "test -d '$SHARE_PATH/Android'" && break
+        sleep 5
+    done
+    for i in $(seq 1 24); do
+        [ -n "$(get_ip)" ] && break
+        sleep 5
+    done
+    sleep 3
+    if active_port >/dev/null && port_listening "$WEB_PORT" && port_listening "$ADMIN_PORT"; then
+        echo "$(date): already running -- nothing to do"
+        return 0
+    fi
+    cmd_start
+}
+
+cmd_install() {
+    local self dest="$PREFIX/bin/smb" tmp
+    self=$(readlink -f "$0" 2>/dev/null)
+    [ -n "$self" ] || self=$0
+    if [ "$self" = "$(readlink -f "$dest" 2>/dev/null)" ]; then
+        echo "This is already the installed smb command."
+        return 0
+    fi
+    if [ -x "$PREFIX/bin/bash" ] || [ -x /bin/bash ]; then
+        local bash_check="/bin/bash"
+        [ -x "$bash_check" ] || bash_check="$PREFIX/bin/bash"
+        if ! "$bash_check" -n "$self"; then
+            echo "ERROR: script failed syntax check; refusing to install."
+            return 1
+        fi
+    fi
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+    tmp="${dest}.new.$$"
+    [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
+    if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
+        echo "Installed: the  smb  command is now this version (v31, rev 3101)."
+    else
+        rm -f "$tmp" 2>/dev/null || true
+        echo "ERROR: couldn't copy the script to $dest"
+        return 1
+    fi
+}
+
+termux_boot_app() { as_root "pm list packages com.termux.boot 2>/dev/null" | grep -q 'com.termux.boot'; }
+
+autostart_remove() {
+    rm -f "$BOOT_TERMUX"
+    as_root "rm -f $BOOT_MAGISK $BOOT_ROOTSMB" >/dev/null 2>&1
+}
+
+autostart_termux() {
+    mkdir -p "$(dirname "$BOOT_TERMUX")"
+    cat > "$BOOT_TERMUX" <<EOF
+#!$PREFIX/bin/bash
+# written by: smb autostart on   (remove it with: smb autostart off)
+export PATH="$PREFIX/bin:\$PATH"
+exec "$PREFIX/bin/bash" "$PREFIX/bin/smb" boot >> "$BOOT_LOG" 2>&1
+EOF
+    chmod 755 "$BOOT_TERMUX"
+    echo "-> Autostart set up with the Termux:Boot app."
+    termux_boot_app || echo "   NOTE: the Termux:Boot app isn't installed yet (free, from F-Droid). Install it and open it ONCE."
+}
+
+autostart_magisk() {
+    local tmp="$PREFIX/tmp/a30s-boot.sh" dest="$BOOT_MAGISK" run_cmd="\"$PREFIX/bin/bash\" \"$PREFIX/bin/smb\" boot"
+    mkdir -p "$PREFIX/tmp"
+    if is_alpine; then
+        dest="$BOOT_ROOTSMB"
+        run_cmd="\"$PREFIX/bin/smb-chroot\" /bin/bash \"$PREFIX/bin/smb\" boot"
+    fi
+    cat > "$tmp" <<EOF
+#!/system/bin/sh
+# written by: smb autostart on   (remove it with: smb autostart off)
+export PREFIX="$PREFIX" HOME="$HOME" TMPDIR="$PREFIX/tmp"
+export PATH="$PREFIX/bin:/system/bin:/system/xbin:/vendor/bin"
+(
+  until [ "\$(getprop sys.boot_completed)" = "1" ] && [ -d /storage/emulated/0/Android ] && [ -x "$PREFIX/bin/smb" ]; do sleep 5; done
+  sleep 3
+  exec $run_cmd >> "$BOOT_LOG" 2>&1
+) >/dev/null 2>&1 &
+EOF
+    if as_root "cp '$tmp' $dest && chmod 755 $dest"; then
+        echo "-> Autostart set up with root boot script ($dest)."
+    else
+        echo "ERROR: couldn't write $dest"
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+}
+
+cmd_autostart() {
+    local how=$2
+    case "$1" in
+        on)
+            cmd_install || return 1
+            if [ -z "$how" ]; then
+                if is_alpine; then
+                    how=magisk
+                elif termux_boot_app; then
+                    how=termux
+                elif as_root "test -d /data/adb/service.d"; then
+                    how=magisk
+                else
+                    echo "Autostart needs Magisk/KernelSU /data/adb/service.d or RootSMB App Receiver (already enabled in app)."
+                    return 1
+                fi
+            fi
+            autostart_remove
+            case "$how" in
+                termux) autostart_termux ;;
+                magisk)
+                    if is_alpine && ! as_root "test -d /data/adb/service.d"; then
+                        echo "-> /data/adb/service.d not found; RootSMB's built-in Android Boot Receiver will handle boot auto-start."
+                    else
+                        autostart_magisk
+                    fi
+                    ;;
+                *) echo "Use: smb autostart on [termux|magisk]"; return 1 ;;
+            esac
+            echo "   After a reboot, unlock the screen once and servers will start automatically (log: $BOOT_LOG)."
+            ;;
+        off)
+            autostart_remove
+            echo "Autostart removed."
+            ;;
+        *)
+            echo "== Autostart =="
+            if is_alpine; then
+                echo "   RootSMB Boot Receiver: built-in"
+            fi
+            [ -f "$BOOT_TERMUX" ] && echo "   on, via the Termux:Boot app ($BOOT_TERMUX)"
+            as_root "test -f $BOOT_ROOTSMB" && echo "   on, via root service.d script ($BOOT_ROOTSMB)"
+            as_root "test -f $BOOT_MAGISK" && echo "   on, via legacy Magisk script ($BOOT_MAGISK)"
+            [ -f "$BOOT_TERMUX" ] || as_root "test -f $BOOT_MAGISK || test -f $BOOT_ROOTSMB" || is_alpine || echo "   off -- turn on with: smb autostart on"
+            return 0
+            ;;
+    esac
+}
+
+# ---------- commands ----------
+
+ensure_samba_installed() {
+    local smbd_bin
+    echo "== Checking samba install =="
+    smbd_bin=$(tool_bin smbd 2>/dev/null || true)
+    if [ -n "$smbd_bin" ] && [ -x "$smbd_bin" ] && ! is_host_shim "$smbd_bin"; then
+        echo "-> Samba is already installed."
+        return 0
+    fi
+    echo "-> Installing Samba (the SMB file server -- needs internet, takes a minute)..."
+    pkg_install samba
+    smbd_bin=$(tool_bin smbd 2>/dev/null || true)
+    [ -n "$smbd_bin" ] && [ -x "$smbd_bin" ] && ! is_host_shim "$smbd_bin" && return 0
+    echo "ERROR: Samba didn't install, so there's nothing to share with. Check the internet connection and run this again."
+    return 1
+}
+
+# Sets Active SMB port in ACTIVE_SMB_PORT on success.
+start_smb_daemons() {
+    local diag nmbd_bin
+    ACTIVE_SMB_PORT=""
+    echo "== Starting nmbd (LAN name broadcast, best-effort) =="
+    nmbd_bin=$(tool_bin nmbd)
+    as_root "$LDP $(shq "$nmbd_bin") -D --configfile=$(shq "$CONF")" >/dev/null 2>&1
+
+    echo "== Starting smbd =="
+    start_smbd ""
+    sleep 1
+    if port_listening 445; then
+        ACTIVE_SMB_PORT=445
+        echo "-> Listening on 445 (default SMB port)."
+        return 0
+    fi
+    echo "-> 445 is blocked on this phone -- using $FALLBACK_PORT instead."
+    diag=$(as_root "logcat -b kernel -d 2>/dev/null | grep -iE 'denied.*(bind|capability)' | tail -3" 2>/dev/null)
+    [ -n "$diag" ] && { echo "   Android's reason:"; echo "$diag" | sed 's/^/     /'; }
+    kill_procs smbd
+    sleep 2
+    start_smbd "-p $FALLBACK_PORT"
+    sleep 1
+    if port_listening "$FALLBACK_PORT"; then
+        ACTIVE_SMB_PORT=$FALLBACK_PORT
+        echo "-> Listening on $FALLBACK_PORT."
+        return 0
+    fi
+    echo "ERROR: smbd didn't start. Run: smb logs"
+    return 1
+}
+
+# Manage ONLY the SMB server (smbd/nmbd), leaving the web page & admin page untouched.
+cmd_smb() {
+    local sub="${1:-restart}" out port addr
+    case "$sub" in
+        start|restart)
+            check_login_text || return 1
+            check_root || return 1
+            mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null
+            fix_share_path || return 1
+            ensure_samba_installed || return 1
+            echo "== Writing config =="
+            write_config
+            svc_clear_stopped smb
+            svc_hold smb
+            echo "== Stopping any previous SMB server =="
+            if ! stop_daemons; then
+                svc_unhold smb
+                echo "ERROR: something is still answering on 445/$FALLBACK_PORT and won't stop."
+                return 1
+            fi
+            as_root "hostname $(shq "$SERVER_NAME")" >/dev/null 2>&1
+            echo "== Setting login =="
+            set_login
+            if admin_ready; then
+                out=$(admin_cmd render 2>&1)
+                [ -n "$out" ] && echo "$out" | sed 's/^/   /'
+            fi
+            start_smb_daemons || { svc_unhold smb; return 1; }
+            svc_unhold smb
+            port=$ACTIVE_SMB_PORT
+            addr=$(get_ip)
+            echo
+            echo "SMB server is UP on ${addr:-127.0.0.1}:$port  (share: $SHARE_NAME, login: $SMB_USER)"
+            ;;
+        stop)
+            check_root || return 1
+            svc_mark_stopped smb
+            if stop_daemons; then echo "SMB server stopped."; else echo "ERROR: something still answers on 445/$FALLBACK_PORT."; return 1; fi
+            ;;
+        status)
+            echo "== SMB server =="
+            if port=$(active_port); then
+                addr=$(get_ip)
+                echo "   UP on port $port  (smb://${addr:-127.0.0.1}:$port/$SHARE_NAME)"
+            elif svc_is_stopped smb; then
+                echo "   STOPPED intentionally (start with: smb smb start)"
+            else
+                echo "   DOWN (start with: smb smb start)"
+                return 1
+            fi
+            ;;
+        *)
+            echo "Use: smb smb [start|stop|restart|status]"
+            return 1
+            ;;
+    esac
+}
+
+cmd_start() {
+    local target="${1:-all}" port out
+    case "$target" in
+        smb)   cmd_smb start; return $? ;;
+        web)   cmd_web start; return $? ;;
+        admin) cmd_admin start; return $? ;;
+        all|"") ;;
+        *)     echo "Use: smb start [all|smb|web|admin]"; return 1 ;;
+    esac
+
+    preflight || return 1
+    ensure_samba_installed || return 1
+
+    echo "== Writing config =="
+    write_config
+
+    svc_clear_stopped all
+    svc_hold smb
+    svc_hold web
+
+    # stop the admin page first so start_admin installs/reloads the newest smbadmin.py cleanly
+    stop_admin >/dev/null 2>&1
+    echo "== Stopping any previous server =="
+    if ! stop_daemons; then
+        svc_unhold smb; svc_unhold web
+        echo "ERROR: something is still answering on 445/$FALLBACK_PORT and won't stop."
+        echo "   Reboot the phone, then run: smb start"
+        return 1
+    fi
+
+    as_root "hostname $(shq "$SERVER_NAME")" >/dev/null 2>&1
+
+    echo "== Setting login =="
+    set_login
+
+    # the web page is separate from SMB: if it has a problem, SMB still starts
+    start_web || echo "ERROR: web page problem (see above) -- SMB will still start."
+    svc_unhold web
+
+    # the user admin page is separate too (it also loads the extra users into Samba's files)
+    if [ "$(web_backend)" = filebrowser ]; then
+        start_admin sync || echo "ERROR: user admin page problem (see above) -- SMB will still start."
+    else
+        start_admin no || echo "ERROR: user admin page problem (see above) -- SMB will still start."
+    fi
+
+    start_smb_daemons || { svc_unhold smb; return 1; }
+    svc_unhold smb
+    port=$ACTIVE_SMB_PORT
+
+    echo
+    print_connect_info "$port"
+    echo
+    if ! cmd_test; then
+        echo
+        echo "== Last log lines (this is where the reason shows up) =="
+        cmd_logs 25
+    fi
+    echo
+    finish_up
+    echo
+    echo "Handy: smb status | smb who | smb smb | smb web | smb admin | smb stop"
+}
+
+# ---------- movies that browsers can't play (new in v22): smb movies check|convert|status|stop ----------
+
+ensure_ffmpeg() {
+    if (command -v ffmpeg >/dev/null 2>&1 || [ -x /usr/bin/ffmpeg ] || [ -x "$PREFIX/bin/ffmpeg" ]) && \
+       (command -v ffprobe >/dev/null 2>&1 || [ -x /usr/bin/ffprobe ] || [ -x "$PREFIX/bin/ffprobe" ]); then
+        return 0
+    fi
+    log "-> Installing ffmpeg (the video tool -- a big download, can take several minutes)..."
+    pkg_install ffmpeg || return 1
+    (command -v ffprobe >/dev/null 2>&1 || [ -x /usr/bin/ffprobe ] || [ -x "$PREFIX/bin/ffprobe" ]) || { log "ERROR: ffmpeg didn't install."; return 1; }
+}
+
+cmd_movies() {
+    local sub=${1:-} a qargs=""
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        check|convert|status|stop|setup) ;;
+        *)
+            cat <<'MVUSAGE'
+Movies that some browsers can't play (VLC plays them, a browser may not). You can also do all of this on the admin page (Movies tab).
+  smb movies setup               install the video tool (ffmpeg) once -- needed before check/convert or the Movies tab
+  smb movies check [FOLDER]      which movies won't play everywhere, and why (changes nothing)
+  smb movies convert [FOLDER]    make a web-friendly copy of each one next to it: Movie.mkv -> Movie.web.mp4
+                                 (originals are never touched; slow ones take a while -- it runs in the background)
+  smb movies status              how far the conversion is
+  smb movies stop                stop it (finished copies are kept; run convert again to carry on)
+Options for convert:  --only audio,remux,convert   (pick which kinds of fix to do)   --dry-run   (just show the plan)
+FOLDER defaults to the Movies folder of the phone's storage; for the SD card use e.g. /storage/XXXX-XXXX/Movies
+MVUSAGE
+            return 1 ;;
+    esac
+    check_root || return 1
+    if [ "$sub" = setup ]; then
+        ensure_ffmpeg || return 1
+        echo "-> The movie tools are ready. Open the Movies tab on the admin page, or use:  smb movies check"
+        return 0
+    fi
+    ensure_python || return 1
+    case "$sub" in check|convert) ensure_ffmpeg || return 1 ;; esac
+    mk "$ADMIN_DIR" 2>/dev/null
+    write_admin_app
+    for a in "$@"; do qargs="$qargs $(shq "$a")"; done
+    local pybin
+    pybin=$(tool_bin python3)
+    as_root "$LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") movies $sub --prefix $(shq "$PREFIX") --default $(shq "$SHARE_PATH/Movies")$qargs"
+}
+
+# smb web: starts/stops/restarts ONLY the web page without killing the admin panel or SMB.
+cmd_web() {
+    local sub="${1:-restart}" rc addr
+    case "$sub" in
+        start|restart)
+            check_login_text || return 1
+            check_root || return 1
+            mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null
+            svc_clear_stopped web
+            svc_hold web
+            start_web; rc=$?
+            if [ $rc -eq 0 ] && [ "$(web_backend)" = filebrowser ] && admin_ready; then
+                admin_init >/dev/null 2>&1
+                admin_cmd web-sync >/dev/null 2>&1
+            fi
+            svc_unhold web
+            if [ $rc -eq 0 ]; then
+                addr=$(get_ip)
+                echo "Web page:    http://${addr:-<phone-ip>}:$WEB_PORT   (login: $SMB_USER, same password)"
+            fi
+            return $rc
+            ;;
+        stop)
+            check_root || return 1
+            svc_mark_stopped web
+            if stop_web; then echo "Web page stopped."; else echo "ERROR: something still answers on port $WEB_PORT."; return 1; fi
+            ;;
+        status)
+            echo "== Web page =="
+            if port_listening "$WEB_PORT"; then
+                addr=$(get_ip)
+                echo "   UP ($(web_backend || echo unknown)) on port $WEB_PORT  (http://${addr:-127.0.0.1}:$WEB_PORT)"
+            elif svc_is_stopped web; then
+                echo "   STOPPED intentionally (start with: smb web start)"
+            else
+                echo "   DOWN (start with: smb web start)"
+                return 1
+            fi
+            ;;
+        *)
+            echo "Use: smb web [start|stop|restart|status]"
+            return 1
+            ;;
+    esac
+}
+
+# smb webupdate: fetch the newest FileBrowser Quantum; if that fails keep the one that works (leaves SMB & Admin running)
+cmd_webupdate() {
+    local rc old_ver new_ver
+    check_login_text || return 1
+    check_root || return 1
+    old_ver=""
+    [ -x "$QB_BIN" ] && old_ver=$("$QB_BIN" version 2>/dev/null | head -n1)
+    svc_clear_stopped web
+    svc_hold web
+    stop_web >/dev/null 2>&1
+    [ -f "$QB_BIN" ] && mv -f "$QB_BIN" "$QB_BIN.old"
+    start_web; rc=$?
+    if [ ! -x "$QB_BIN" ] && [ -f "$QB_BIN.old" ]; then
+        mv -f "$QB_BIN.old" "$QB_BIN"
+        echo "-> The update didn't work out: keeping the version you had."
+        start_web; rc=$?
+    else
+        rm -f "$QB_BIN.old"
+        new_ver=""
+        [ -x "$QB_BIN" ] && new_ver=$("$QB_BIN" version 2>/dev/null | head -n1)
+        if [ -n "$new_ver" ]; then
+            if [ -n "$old_ver" ] && [ "$old_ver" != "$new_ver" ]; then
+                echo "-> FileBrowser Quantum updated: $old_ver -> $new_ver"
+            else
+                echo "-> FileBrowser Quantum version: $new_ver"
+            fi
+        fi
+    fi
+    svc_unhold web
+    return $rc
+}
+
+cmd_restart() {
+    local target="${1:-all}"
+    case "$target" in
+        smb)    cmd_smb restart ;;
+        web)    cmd_web restart ;;
+        admin)  cmd_admin restart ;;
+        all|"") cmd_start ;;
+        *)      echo "Use: smb restart [all|smb|web|admin]"; return 1 ;;
+    esac
+}
+
+cmd_stop() {
+    local target="${1:-all}" rc=0
+    case "$target" in
+        smb)   cmd_smb stop; return $? ;;
+        web)   cmd_web stop; return $? ;;
+        admin) cmd_admin stop; return $? ;;
+        all|"") ;;
+        *)     echo "Use: smb stop [all|smb|web|admin]"; return 1 ;;
+    esac
+    check_root || return 1
+    svc_mark_stopped admin
+    svc_mark_stopped web
+    svc_mark_stopped smb
+    stop_admin >/dev/null 2>&1      # first, so the watchdog can't restart what is being stopped
+    if stop_web; then echo "Web page stopped."; else echo "ERROR: something still answers on port $WEB_PORT."; rc=1; fi
+    if ! port_listening "$ADMIN_PORT"; then echo "User admin page stopped."; else echo "ERROR: something still answers on port $ADMIN_PORT."; rc=1; fi
+    if stop_daemons; then echo "SMB server stopped."; else echo "ERROR: something still answers on 445/$FALLBACK_PORT."; rc=1; fi
+    return $rc
+}
+
+cmd_status() {
+    local port p sd
+    echo "== Processes (smbd/nmbd = SMB, fbquantum/filebrowser/miniserve = web page, python3 = user admin page) =="
+    as_root '(ps -A 2>/dev/null || ps -ef 2>/dev/null || ps) | grep -E " (smbd|nmbd|fbquantum|filebrowser|miniserve|python3)"' || echo "   none running"
+    echo
+    echo "== Ports (this phone, TCP) =="
+    for p in 445 "$FALLBACK_PORT" "$WEB_PORT" "$ADMIN_PORT"; do
+        if port_listening "$p"; then echo "   $p  open"; else echo "   $p  closed"; fi
+    done
+    echo "   web page program: $(web_backend || true)"
+    echo
+    echo "== Extra users (the user admin page) =="
+    if admin_ready; then
+        admin_cmd list 2>&1 | sed 's/^/   /'
+    else
+        echo "   not set up yet -- run: smb start"
+    fi
+    cmd_autostart status | sed 's/^/ /'
+    echo
+    echo "== Health (watchdog on the user admin page) =="
+    if admin_ready; then
+        admin_cmd health 2>&1
+    else
+        echo "   not set up yet -- run: smb start"
+    fi
+    echo
+    echo "== SD card =="
+    if sd=$(find_sdcard); then
+        if sdcard_in_conf; then
+            echo "   detected at $sd, shared as $SDCARD_SHARE"
+        else
+            echo "   detected at $sd, but the server was last started before it was inserted"
+            echo "   -> run: smb smb restart   to share it"
+        fi
+    else
+        if sdcard_in_conf; then
+            echo "   not detected now (card removed?) -- a share for it still exists from before"
+        else
+            echo "   none detected"
+        fi
+    fi
+    echo
+    echo "== Login entry ($SMB_USER is stored on the root account) =="
+    local pdb_bin
+    pdb_bin=$(tool_bin pdbedit 2>/dev/null || true)
+    if [ -n "$pdb_bin" ] && [ -x "$pdb_bin" ] && ! is_host_shim "$pdb_bin"; then
+        as_root "$LDP $(shq "$pdb_bin") -L -s $(shq "$CONF")" 2>&1 | sed 's/^/   /'
+    else
+        echo "   pdbedit not found"
+    fi
+    echo
+    if port=$(active_port); then
+        echo "== Server is UP =="
+        print_connect_info "$port"
+    else
+        echo "== SMB server is DOWN -- run: smb start (or: smb smb start) =="
+        return 1
+    fi
+}
+
+# returns 0 only if logins work AND anonymous is refused (SMB and web page)
+cmd_test() {
+    local port out ok=0 sc_bin
+    port=$(active_port) || { echo "Server isn't running -- run: smb start"; return 1; }
+    sc_bin=$(tool_bin smbclient 2>/dev/null || true)
+    if [ -z "$sc_bin" ] || [ ! -x "$sc_bin" ] || is_host_shim "$sc_bin"; then
+        echo "smbclient isn't installed, so the phone can't test SMB itself."
+        echo "Test from another device instead (address: smb status)."
+        return 1
+    fi
+    echo "== Self-test against 127.0.0.1:$port =="
+
+    out=$(as_root "$LDP $(shq "$sc_bin") -s /dev/null //127.0.0.1/$SHARE_NAME -p $port -U '$SMB_USER%$SMB_PASS' -c ls" 2>&1)
+    if [ $? -eq 0 ]; then
+        echo "PASS  logging in as $SMB_USER works and the $SHARE_NAME share opens"
+    else
+        ok=1
+        echo "FAIL  logging in as $SMB_USER did not work:"
+        echo "$out" | tail -3 | sed 's/^/        /'
+    fi
+
+    if sdcard_in_conf; then
+        out=$(as_root "$LDP $(shq "$sc_bin") -s /dev/null //127.0.0.1/$SDCARD_SHARE -p $port -U '$SMB_USER%$SMB_PASS' -c ls" 2>&1)
+        if [ $? -eq 0 ]; then
+            echo "PASS  the $SDCARD_SHARE share opens too"
+        else
+            ok=1
+            echo "FAIL  the $SDCARD_SHARE share did not open:"
+            echo "$out" | tail -3 | sed 's/^/        /'
+        fi
+    fi
+
+    out=$(as_root "$LDP $(shq "$sc_bin") -s /dev/null //127.0.0.1/$SHARE_NAME -p $port -N -c ls" 2>&1)
+    if [ $? -eq 0 ]; then
+        ok=1
+        echo "FAIL  anonymous access still works -- an old server is probably still up"
+        echo "      -> run: smb stop   then   smb start"
+    elif echo "$out" | grep -q NT_STATUS; then
+        echo "PASS  anonymous access is refused"
+    else
+        ok=1
+        echo "??    couldn't tell about anonymous access:"
+        echo "$out" | tail -2 | sed 's/^/        /'
+    fi
+
+    test_users "$port" || ok=1
+    test_admin_page || ok=1
+    test_web || ok=1
+    echo
+    if [ $ok -eq 0 ]; then echo "All checks passed."; else echo "Some checks FAILED -- see the FAIL lines above."; fi
+    return $ok
+}
+
+cmd_who() {
+    local st_bin
+    st_bin=$(tool_bin smbstatus 2>/dev/null || true)
+    if [ -z "$st_bin" ] || [ ! -x "$st_bin" ] || is_host_shim "$st_bin"; then
+        echo "smbstatus not found."
+        return 1
+    fi
+    active_port >/dev/null || echo "(server isn't running -- run: smb start)"
+    as_root "$LDP $(shq "$st_bin") -b -s $(shq "$CONF")"
+}
+
+# smb logs [web|install] [lines]   |   smb logs [lines]
+cmd_logs() {
+    local file=$LOGFILE n=40
+    case "$1" in
+        web)     file=$WEB_LOG;     n=${2:-40} ;;
+        install) file=$INSTALL_LOG; n=${2:-200} ;;
+        admin)   file=$ADMIN_LOG;   n=${2:-40} ;;
+        *)       n=${1:-40} ;;
+    esac
+    if [ -z "$(as_root "ls $file 2>/dev/null")" ]; then
+        echo "No log yet ($file) -- run: smb start"
+        return 1
+    fi
+    as_root "tail -n $n $file"
+}
+
+cmd_follow() {
+    local file=$LOGFILE
+    [ "$1" = web ] && file=$WEB_LOG
+    [ "$1" = admin ] && file=$ADMIN_LOG
+    echo "Watching $file -- Ctrl+C to stop."
+    as_root "tail -n 0 -f $file"
+}
+
+cmd_conf() {
+    echo "--- SMB settings in use (only the non-default ones) ---"
+    testparm -s "$CONF" 2>/dev/null
+    echo "--- login name mapping ($USERMAP) ---"
+    cat "$USERMAP" 2>/dev/null || echo "(missing -- run: smb start)"
+    echo "--- web page ---"
+    echo "program: $(web_backend || true), port $WEB_PORT, shows $(web_root), login $SMB_USER, log $WEB_LOG"
+    echo "--- user admin page ---"
+    echo "port $ADMIN_PORT, login $SMB_USER, saved users in $ADMIN_DIR, log $ADMIN_LOG"
+    echo "--- extra users' shares ($ADMIN_INC) ---"
+    cat "$ADMIN_INC" 2>/dev/null || echo "(none)"
+    echo "--- rule inside the main shares ($ADMIN_MAIN_A, $ADMIN_MAIN_S) ---"
+    cat "$ADMIN_MAIN_A" "$ADMIN_MAIN_S" 2>/dev/null || echo "(none)"
+    echo "--- protection method: $(cat "$ADMIN_DIR/mode" 2>/dev/null || echo path)   switched off: $([ -f "$ADMIN_DIR/lockdown" ] && echo YES || echo no)"
+}
+
+cmd_doctor() {
+    local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
+    local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
+    echo "============================================================"
+    echo " RootSMB Doctor  (v31 / rev 3101)"
+    echo "============================================================"
+    uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
+    ip=$(get_ip 2>/dev/null || echo "unknown")
+    echo "  Root UID       : ${uid:-unavailable}  $([ "$uid" = "0" ] && echo "[OK]" || echo "[WARN]")"
+    echo "  Runtime Mode   : $(is_alpine && echo "Standalone Alpine" || echo "Legacy Termux")"
+    echo "  LAN IP         : ${ip:-none}"
+    echo "  Runtime PREFIX : $PREFIX"
+    bash_ok=$( ([ -x /bin/bash ] || [ -x "$PREFIX/bin/bash" ]) && echo "OK" || echo "MISSING")
+    py_bin=$(tool_bin python3 2>/dev/null || true)
+    py_ver=$([ -n "$py_bin" ] && [ -x "$py_bin" ] && ! is_host_shim "$py_bin" && "$py_bin" --version 2>&1 | head -n 1 || echo "MISSING")
+    echo "  bash / python3 : $bash_ok / ${py_ver:-MISSING}"
+    echo "  Active config  : user=$SMB_USER  share=$SHARE_NAME  ports=SMB:445 Web:$WEB_PORT Admin:$ADMIN_PORT"
+    echo
+    echo "-- Services & Ports --"
+    smb_pid=$(pgrep -x smbd 2>/dev/null | tr '\n' ' ' || true)
+    nmb_pid=$(pgrep -x nmbd 2>/dev/null | tr '\n' ' ' || true)
+    web_pid=$(as_root "pgrep -f '[f]bquantum|[f]ilebrowser|[m]iniserve'" 2>/dev/null | tr '\n' ' ' || true)
+    adm_pid=$(as_root "cat $(shq "$ADMIN_DIR/admin.pid") 2>/dev/null" 2>/dev/null | tr -dc '0-9')
+    echo "  SMB (:445)     : $(port_listening 445 && echo "LISTENING" || echo "DOWN")  smbd=[${smb_pid:-none}] nmbd=[${nmb_pid:-none}]"
+    echo "  Web (:$WEB_PORT)    : $(port_listening "$WEB_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${web_pid:-none}]"
+    echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
+    if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
+        adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3101" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+    else
+        echo "  admin.json rev : missing"
+    fi
+    echo
+    echo "-- Device & Mirror Readiness --"
+    adb_port=$(getprop service.adb.tcp.port 2>/dev/null || echo "")
+    echo "  ADB TCP :5555  : $(port_listening 5555 && echo "LISTENING (prop=${adb_port:-?})" || echo "OFF (prop=${adb_port:-unset})")"
+    wl_state=$(as_root "grep -oE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null" 2>/dev/null || true)
+    echo "  Wake Lock      : $([ -n "$wl_state" ] && echo "HELD (kernel: $wl_state)" || echo "NOT HELD (kernel)")"
+    if [ -f "$ADMIN_DIR/ScreenAgent.apk" ]; then
+        sc_agent="staged ($ADMIN_DIR/ScreenAgent.apk)"
+    elif [ -f "$ADMIN_DIR/ScreenAgent.dex" ]; then
+        sc_agent="cached ($ADMIN_DIR/ScreenAgent.dex)"
+    else
+        sc_agent="not cached yet"
+    fi
+    echo "  ScreenAgent    : $sc_agent"
+    int_free=$(df -h "$SHARE_PATH" 2>/dev/null | awk 'NR==2 {print $4 " free of " $2}')
+    echo "  Internal Free  : ${int_free:-unknown}"
+    if sd_path=$(find_sdcard); then
+        sd_free=$(df -h "$sd_path" 2>/dev/null | awk 'NR==2 {print $4 " free of " $2}')
+        echo "  SD Card        : $sd_path (${sd_free:-unknown})"
+    else
+        echo "  SD Card        : none detected"
+    fi
+    echo
+    if [ -f "$ADMIN_LOG" ]; then
+        echo "-- Last 5 Admin Log Lines --"
+        as_root "tail -n 5 $(shq "$ADMIN_LOG")" 2>/dev/null | sed 's/^/  /'
+    fi
+    echo "============================================================"
+}
+
+usage() {
+    cat <<EOF
+smb start    [all|smb|web|admin]         set up and start everything, or only one service
+smb stop     [all|smb|web|admin]         stop everything, or only one service
+smb restart  [all|smb|web|admin]         restart everything, or only one service
+smb smb      [start|stop|restart|status] control ONLY the SMB server (smbd/nmbd)
+smb web      [start|stop|restart|status] control ONLY the web page (keeps Admin & SMB up)
+smb admin    [start|stop|restart|status|sync] control ONLY the user admin page (:8081)
+smb wakelock [on|off|status]             hold or release kernel + app wake lock
+smb doctor                               one-shot health check (ports, PIDs, storage, wake lock, agent)
+smb webupdate get the newest FileBrowser Quantum (keeps the old one if the update fails)
+smb movies    setup | check | convert | status | stop -- make movies playable in browsers (also: the Movies tab on the admin page)
+smb status    what's running, ports, shares, addresses
+smb test      log in from the phone itself (SMB and web)
+smb who       devices connected to SMB now
+smb logs      SMB log  (smb logs web = web page, smb logs install = download log)
+smb follow    watch the SMB log live (smb follow web = web page log)
+smb conf      the settings the servers are really using
+smb users     list the extra users and their folders
+smb autostart on|off|status    start everything by itself after a reboot
+smb install   make this file the 'smb' command
+smb passwd    change the main password (SMB, web page and admin page together)
+smb logs admin / smb follow admin    the user admin page's log
+EOF
+}
+
+case "${1:-start}" in
+    start)          cmd_start "$2" ;;
+    restart)        cmd_restart "$2" ;;
+    stop)           cmd_stop "$2" ;;
+    smb)            cmd_smb "$2" ;;
+    web)            cmd_web "$2" ;;
+    wakelock|wake)  cmd_wakelock "$2" ;;
+    webupdate|update-web) cmd_webupdate ;;
+    movies)         shift; cmd_movies "$@" ;;
+    status)         cmd_status ;;
+    doctor|diag)    cmd_doctor ;;
+    test)           cmd_test ;;
+    who)            cmd_who ;;
+    logs|log)       cmd_logs "$2" "$3" ;;
+    follow)         cmd_follow "$2" ;;
+    conf|config)    cmd_conf ;;
+    admin)          cmd_admin "$2" ;;
+    users)          cmd_users ;;
+    autostart)      cmd_autostart "$2" "$3" ;;
+    boot)           cmd_boot ;;
+    install)        cmd_install ;;
+    passwd)         cmd_passwd ;;
+    version|-v|--version) echo "smb v31" ;;
+    *)              usage ;;
+esac

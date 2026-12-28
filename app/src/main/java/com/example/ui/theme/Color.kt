@@ -67,3 +67,6 @@ val TerminalSystem = Color(0xFF56D4FF)
 val TerminalSuccess = Color(0xFF3FB950)
 val TerminalWarn = Color(0xFFE3B341)
 val TerminalPrompt = Color(0xFF34D399)
+val TerminalComment = Color(0xFF6E8199)
+val TerminalKeyword = Color(0xFFC084FC)
+
