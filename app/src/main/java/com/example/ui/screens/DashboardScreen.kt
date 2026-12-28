@@ -87,7 +87,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -114,6 +116,7 @@ import com.example.data.model.ServiceHealth
 import com.example.ui.ExecutionTarget
 import com.example.ui.MainUiState
 import com.example.ui.components.GlowHeroSurface
+import com.example.ui.components.KillJobPillButton
 import com.example.ui.components.PulseStatusDot
 import com.example.ui.components.SectionHeaderRow
 import com.example.ui.components.StatusBadge
@@ -126,6 +129,7 @@ import com.example.ui.theme.TerminalStdout
 import com.example.ui.theme.TerminalSuccess
 import com.example.ui.theme.TerminalSystem
 import com.example.ui.theme.TerminalWarn
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -216,49 +220,73 @@ fun DashboardScreen(
             }
         }
 
-        // Running job live strip
+        // Running job live strip with elapsed timer + prominent Kill button
         item(key = "running_job_strip") {
             AnimatedVisibility(visible = state.activeJob?.isRunning == true) {
                 val job = state.activeJob
                 if (job != null) {
-                    Surface(
-                        onClick = onGoToConsole,
+                    var nowMs by remember(job.id) { mutableLongStateOf(System.currentTimeMillis()) }
+                    LaunchedEffect(job.id, job.isRunning) {
+                        while (job.isRunning) {
+                            nowMs = System.currentTimeMillis()
+                            delay(500)
+                        }
+                    }
+                    val elapsedSec = ((nowMs - job.startedAtMs).coerceAtLeast(0L)) / 1000.0
+                    GlowHeroSurface(
+                        glowColor = MaterialTheme.colorScheme.secondary,
+                        borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.62f),
                         shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        Surface(
+                            onClick = onGoToConsole,
+                            color = Color.Transparent,
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.secondary,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "Running: ${job.title}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                                Text(
-                                    job.commandDisplay,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconButton(
-                                onClick = onCancelProcess,
-                                colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                modifier = Modifier.testTag("dashboard_stop_job_button"),
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.cd_stop_process))
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            job.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        StatusBadge(
+                                            label = "%.1fs".format(elapsedSec),
+                                            active = true,
+                                            accentColor = MaterialTheme.colorScheme.secondary,
+                                        )
+                                    }
+                                    Text(
+                                        job.commandDisplay,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                KillJobPillButton(
+                                    isCancelling = state.isCancellingJob,
+                                    onClick = onCancelProcess,
+                                    compact = true,
+                                    modifier = Modifier.testTag("dashboard_stop_job_button"),
+                                )
                             }
                         }
                     }
@@ -681,6 +709,54 @@ private fun RootHeroCard(
             }
 
             if (info.isGranted) {
+                val smbUp = state.telemetry.services.firstOrNull { it.id == "smb" }?.running == true
+                val webUp = state.telemetry.services.firstOrNull { it.id == "web" }?.running == true
+                val adminUp = state.telemetry.services.firstOrNull { it.id == "admin" }?.running == true
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        "SMB" to smbUp,
+                        "Web" to webUp,
+                        "Admin" to adminUp,
+                    ).forEach { (label, up) ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (up) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (up) MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                PulseStatusDot(
+                                    color = if (up) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    active = up,
+                                    size = 7.dp,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "$label ${if (up) "ON" else "OFF"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (up) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1355,7 +1431,7 @@ private fun ServiceTelemetryCard(
                                     )
                                 }
                             } else {
-                                Spacer(Modifier.height(40.dp))
+                                Spacer(Modifier.height(48.dp))
                             }
                         }
                     }
@@ -1628,11 +1704,12 @@ private fun ActionTile(
         enabled = enabled,
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.36f else 0.14f)),
+        tonalElevation = 2.dp,
+        shadowElevation = if (enabled) 1.dp else 0.dp,
+        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.40f else 0.14f)),
         modifier = modifier
-            .heightIn(min = 60.dp)
-            .alpha(if (enabled) 1f else 0.55f)
+            .heightIn(min = 64.dp)
+            .alpha(if (enabled) 1f else 0.52f)
             .testTag("action_${action.id}"),
     ) {
         Row(
@@ -1640,12 +1717,13 @@ private fun ActionTile(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = tint.copy(alpha = 0.14f),
-                modifier = Modifier.size(36.dp),
+                shape = RoundedCornerShape(11.dp),
+                color = tint.copy(alpha = 0.15f),
+                border = BorderStroke(0.75.dp, tint.copy(alpha = 0.28f)),
+                modifier = Modifier.size(38.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
                 }
             }
             Spacer(Modifier.width(10.dp))

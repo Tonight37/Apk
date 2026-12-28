@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,15 +34,14 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -71,6 +71,7 @@ import com.example.data.model.ConsoleFilter
 import com.example.data.model.LogStream
 import com.example.ui.MainUiState
 import com.example.ui.components.GlowHeroSurface
+import com.example.ui.components.KillJobPillButton
 import com.example.ui.components.PulseStatusDot
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.formatShortTime
@@ -184,19 +185,22 @@ fun ConsoleScreen(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Active Job Banner / Toolbar
+        // Active Job Banner with dedicated Kill button (never cramped next to utility icons)
         GlowHeroSurface(
             glowColor = headerGlow,
             borderColor = if (job?.isRunning == true) {
-                TerminalSystem.copy(alpha = 0.55f)
+                TerminalSystem.copy(alpha = 0.58f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant
             },
             shape = MaterialTheme.shapes.medium,
         ) {
             Row(
-                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (job?.isRunning == true) {
                     val elapsedSec = ((nowMs - job.startedAtMs).coerceAtLeast(0L)) / 1000.0
@@ -205,17 +209,15 @@ fun ConsoleScreen(
                         strokeWidth = 2.dp,
                         color = TerminalSystem,
                     )
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            PulseStatusDot(color = TerminalSystem, active = true, size = 7.dp)
                             Text(
                                 job.title,
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
@@ -235,21 +237,19 @@ fun ConsoleScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    IconButton(
+                    KillJobPillButton(
+                        isCancelling = state.isCancellingJob,
                         onClick = onCancelProcess,
-                        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        compact = true,
                         modifier = Modifier.testTag("console_stop_button"),
-                    ) {
-                        Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.cd_stop_process))
-                    }
+                    )
                 } else {
                     PulseStatusDot(
                         color = headerGlow,
                         active = false,
                         size = 8.dp,
                     )
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -264,9 +264,13 @@ fun ConsoleScreen(
                             )
                             if (job != null) {
                                 StatusBadge(
-                                    label = "EXIT ${job.exitCode}",
+                                    label = if (job.wasCancelled) "KILLED" else "EXIT ${job.exitCode}",
                                     active = true,
-                                    accentColor = if (job.exitCode == 0) TerminalSuccess else TerminalStderr,
+                                    accentColor = when {
+                                        job.wasCancelled -> TerminalWarn
+                                        job.exitCode == 0 -> TerminalSuccess
+                                        else -> TerminalStderr
+                                    },
                                 )
                             }
                         }
@@ -276,28 +280,12 @@ fun ConsoleScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                }
-
-                IconButton(onClick = onOpenHistory, modifier = Modifier.testTag("console_history_button")) {
-                    Icon(Icons.Filled.History, contentDescription = "Execution history")
-                }
-                IconButton(
-                    onClick = {
-                        val text = onCopyLogs()
-                        if (text.isNotEmpty()) {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("RootSMB Logs", text))
-                            onNotify("Copied console output")
-                        } else {
-                            onNotify("No console lines to copy")
-                        }
-                    },
-                    modifier = Modifier.testTag("console_copy_button"),
-                ) {
-                    Icon(Icons.Filled.ContentCopy, contentDescription = stringResource(R.string.cd_copy))
-                }
-                IconButton(onClick = onClearConsole, modifier = Modifier.testTag("console_clear_button")) {
-                    Icon(Icons.Filled.DeleteSweep, contentDescription = stringResource(R.string.cd_clear_console))
+                    if (job != null && job.durationMs > 0L) {
+                        StatusBadge(
+                            label = if (job.durationMs >= 1000L) "%.1fs".format(job.durationMs / 1000.0) else "${job.durationMs}ms",
+                            active = false,
+                        )
+                    }
                 }
             }
         }
@@ -334,7 +322,7 @@ fun ConsoleScreen(
             )
         }
 
-        // Live Terminal Output View
+        // Live Terminal Output View with crisp session chrome bar
         Surface(
             shape = MaterialTheme.shapes.medium,
             color = TerminalCanvas,
@@ -343,51 +331,126 @@ fun ConsoleScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            if (filteredLogs.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    contentAlignment = Alignment.Center,
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(TerminalBorder.copy(alpha = 0.28f))
+                        .padding(start = 12.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(TerminalStdout.copy(alpha = 0.08f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Filled.Terminal,
-                                contentDescription = null,
-                                tint = TerminalStdout.copy(alpha = 0.45f),
-                                modifier = Modifier.size(28.dp),
-                            )
-                        }
-                        Text(
-                            "No ${state.consoleFilter.label.lowercase()} output yet",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = TerminalStdout.copy(alpha = 0.72f),
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(TerminalStderr.copy(alpha = 0.85f)))
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(TerminalWarn.copy(alpha = 0.85f)))
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(TerminalSuccess.copy(alpha = 0.85f)))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (state.consoleCommandModeIsRawRoot) "root@android:#" else "rootsmb:${if (state.isStandaloneMode) "alpine" else "termux"}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.5.sp,
+                        color = TerminalStdout.copy(alpha = 0.65f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = onOpenHistory,
+                        modifier = Modifier.testTag("console_history_button"),
+                    ) {
+                        Icon(
+                            Icons.Filled.History,
+                            contentDescription = "Execution history",
+                            tint = TerminalStdout.copy(alpha = 0.78f),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Text(
-                            "Tap a quick command below (try 'doctor' or 'status')\nor run any action from Control.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TerminalStdout.copy(alpha = 0.45f),
-                            textAlign = TextAlign.Center,
+                    }
+                    IconButton(
+                        onClick = {
+                            val text = onCopyLogs()
+                            if (text.isNotEmpty()) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("RootSMB Logs", text))
+                                onNotify("Copied console output")
+                            } else {
+                                onNotify("No console lines to copy")
+                            }
+                        },
+                        modifier = Modifier.testTag("console_copy_button"),
+                    ) {
+                        Icon(
+                            Icons.Filled.ContentCopy,
+                            contentDescription = stringResource(R.string.cd_copy),
+                            tint = TerminalStdout.copy(alpha = 0.78f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onClearConsole,
+                        modifier = Modifier.testTag("console_clear_button"),
+                    ) {
+                        Icon(
+                            Icons.Filled.DeleteSweep,
+                            contentDescription = stringResource(R.string.cd_clear_console),
+                            tint = TerminalStdout.copy(alpha = 0.78f),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("console_log_list"),
-                ) {
+                HorizontalDivider(color = TerminalBorder.copy(alpha = 0.8f))
+
+                if (filteredLogs.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(TerminalPrompt.copy(alpha = 0.10f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Terminal,
+                                    contentDescription = null,
+                                    tint = TerminalPrompt.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(28.dp),
+                                )
+                            }
+                            Text(
+                                "No ${state.consoleFilter.label.lowercase()} output yet",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TerminalStdout.copy(alpha = 0.82f),
+                            )
+                            Text(
+                                "Tap a quick command below (try 'doctor' or 'status')\nor run any action from Control.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TerminalStdout.copy(alpha = 0.50f),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("console_log_list"),
+                    ) {
                     items(filteredLogs, key = { it.id }) { line ->
                         val color = when (line.stream) {
                             LogStream.STDOUT -> TerminalStdout
@@ -457,6 +520,7 @@ fun ConsoleScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                    }
                     }
                 }
             }

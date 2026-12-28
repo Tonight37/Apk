@@ -179,7 +179,7 @@ fun RootSmbAppScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
                                     Text(
                                         text = stringResource(R.string.app_name),
@@ -189,7 +189,7 @@ fun RootSmbAppScreen(
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                                     ) {
                                         Text(
                                             text = RootInfo.BUNDLED_SCRIPT_VERSION,
@@ -207,20 +207,23 @@ fun RootSmbAppScreen(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         PulseStatusDot(
-                                            color = if (activeServiceCount > 0) MaterialTheme.colorScheme.primary
+                                            color = if (jobRunning) MaterialTheme.colorScheme.secondary
+                                            else if (activeServiceCount > 0) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.outline,
-                                            active = activeServiceCount > 0,
+                                            active = jobRunning || activeServiceCount > 0,
                                             size = 6.dp,
                                         )
                                         Text(
-                                            text = if (state.telemetry.ipAddress.isNotEmpty()) {
-                                                "${state.telemetry.ipAddress} • $activeServiceCount/3 up"
-                                            } else {
-                                                "$activeServiceCount/3 services up"
+                                            text = when {
+                                                jobRunning -> "Running command…"
+                                                state.telemetry.ipAddress.isNotEmpty() ->
+                                                    "${state.telemetry.ipAddress} • $activeServiceCount/3 online"
+                                                else -> "$activeServiceCount/3 services online"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (jobRunning) MaterialTheme.colorScheme.secondary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -248,10 +251,10 @@ fun RootSmbAppScreen(
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            containerColor = MaterialTheme.colorScheme.surface,
                         ),
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f))
                 }
             },
             bottomBar = {
@@ -333,24 +336,39 @@ fun RootSmbAppScreen(
                         Spacer(Modifier.weight(1f))
                         AppTab.entries.forEach { tab ->
                             val selected = state.activeTab == tab
+                            val showDot = (tab == AppTab.CONSOLE && jobRunning) ||
+                                (tab == AppTab.SCREEN && state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated)
+                            val showEditDot = (tab == AppTab.CONFIG && state.hasUnsavedConfigChanges) ||
+                                (tab == AppTab.EDITOR && state.hasUnsavedEditorChanges)
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(tab) },
                                 icon = {
-                                    Box {
-                                        Icon(tabIcon(tab, selected), contentDescription = tab.label)
-                                        if (tab == AppTab.CONSOLE && jobRunning) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .align(Alignment.TopEnd)
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.secondary),
-                                            )
+                                    if (showDot || showEditDot) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(
+                                                    containerColor = when {
+                                                        tab == AppTab.CONSOLE && jobRunning -> MaterialTheme.colorScheme.secondary
+                                                        tab == AppTab.SCREEN -> MaterialTheme.colorScheme.tertiary
+                                                        else -> MaterialTheme.colorScheme.primary
+                                                    },
+                                                    modifier = Modifier.size(7.dp),
+                                                )
+                                            }
+                                        ) {
+                                            Icon(tabIcon(tab, selected), contentDescription = tab.label)
                                         }
+                                    } else {
+                                        Icon(tabIcon(tab, selected), contentDescription = tab.label)
                                     }
                                 },
-                                label = { Text(tab.label) },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    )
+                                },
                                 colors = NavigationRailItemDefaults.colors(
                                     selectedIconColor = MaterialTheme.colorScheme.primary,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,

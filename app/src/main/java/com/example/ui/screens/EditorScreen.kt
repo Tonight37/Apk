@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -46,6 +47,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -190,8 +193,8 @@ fun EditorScreen(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             // Header & Validation Strip
             GlowHeroSurface(
@@ -200,8 +203,8 @@ fun EditorScreen(
                 shape = MaterialTheme.shapes.medium,
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -213,31 +216,35 @@ fun EditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)),
-                                contentAlignment = Alignment.Center,
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.30f)),
+                                modifier = Modifier.size(36.dp),
                             ) {
-                                Icon(
-                                    Icons.Filled.Code,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Filled.Code,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                             Column {
                                 Text(
                                     "Script Studio",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "$lineCount lines • ${formatBytes(byteCount)}" +
-                                        if (useLazyViewer) " • Tap any line to edit block" else " • Raw edit",
+                                    "$lineCount lines • ${formatBytes(byteCount)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -249,24 +256,24 @@ fun EditorScreen(
                             )
                             if (state.hasUnsavedEditorChanges) {
                                 StatusBadge(
-                                    "MODIFIED",
+                                    "MOD",
                                     active = true,
                                     accentColor = MaterialTheme.colorScheme.tertiary,
                                 )
                             }
                             when {
                                 state.validation.isLikelyTruncated -> StatusBadge(
-                                    "TRUNCATED",
+                                    "CUT",
                                     active = true,
                                     accentColor = MaterialTheme.colorScheme.error,
                                 )
                                 state.validation.bashSyntaxOk == true -> StatusBadge(
-                                    "SYNTAX OK",
+                                    "OK",
                                     active = true,
                                     accentColor = MaterialTheme.colorScheme.primary,
                                 )
                                 state.validation.bashSyntaxOk == false -> StatusBadge(
-                                    "SYNTAX ERR",
+                                    "ERR",
                                     active = true,
                                     accentColor = MaterialTheme.colorScheme.error,
                                 )
@@ -374,26 +381,6 @@ fun EditorScreen(
                 )
             }
 
-            // Section Quick-Jumps in Fast Viewer when not filtering
-            if (useLazyViewer && searchQuery.isBlank() && sectionIndices.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    sectionIndices.forEach { (label, lineIdx) ->
-                        AssistChip(
-                            onClick = {
-                                scope.launch { lazyListState.animateScrollToItem(lineIdx) }
-                            },
-                            label = { Text("↳ $label", fontSize = 11.sp) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        )
-                    }
-                }
-            }
-
             // Syntax Feedback Banner
             AnimatedVisibility(visible = state.validation.bashSyntaxMessage.isNotBlank()) {
                 val ok = state.validation.bashSyntaxOk == true
@@ -476,7 +463,7 @@ fun EditorScreen(
                 }
             }
 
-            // Monospace Code Editor Canvas
+            // Monospace Code Editor Canvas with unified session chrome bar
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = TerminalCanvas,
@@ -485,83 +472,142 @@ fun EditorScreen(
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                if (useLazyViewer) {
-                    val hScroll = rememberScrollState()
-                    LazyColumn(
-                        state = lazyListState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .testTag("script_code_editor")
-                            .padding(vertical = 8.dp),
-                    ) {
-                        itemsIndexed(displayedLines, key = { _, item -> item.lineNumber }) { idx, item ->
-                            val isSearchMatch = searchQuery.isNotBlank() &&
-                                item.text.contains(searchQuery, ignoreCase = true)
-                            val isActiveMatch = isSearchMatch && idx == activeMatchIdx
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        val start = (item.lineNumber - 10).coerceAtLeast(1)
-                                        val end = (item.lineNumber + 10).coerceAtMost(allLines.size)
-                                        focusedEditRange = start..end
-                                    }
-                                    .background(
-                                        when {
-                                            isActiveMatch -> TerminalPrompt.copy(alpha = 0.22f)
-                                            isSearchMatch -> TerminalSystem.copy(alpha = 0.12f)
-                                            else -> TerminalCanvas
-                                        }
-                                    )
-                                    .then(if (wordWrap) Modifier else Modifier.horizontalScroll(hScroll))
-                                    .padding(horizontal = 10.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = "%4d  ".format(item.lineNumber),
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    color = TerminalStdout.copy(alpha = 0.35f),
-                                )
-                                HighlightedScriptLine(
-                                    line = item.text,
-                                    softWrap = wordWrap,
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    val vScroll = rememberScrollState()
-                    val hScroll = rememberScrollState()
+                Column(modifier = Modifier.fillMaxSize()) {
                     Row(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(vScroll)
-                            .padding(vertical = 10.dp),
+                            .fillMaxWidth()
+                            .background(TerminalBorder.copy(alpha = 0.28f))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val editModifier = if (wordWrap) {
-                            Modifier
-                                .weight(1f)
-                                .padding(horizontal = 12.dp)
-                        } else {
-                            Modifier
-                                .weight(1f)
-                                .horizontalScroll(hScroll)
-                                .padding(horizontal = 12.dp)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(TerminalComment.copy(alpha = 0.65f)))
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(TerminalSystem.copy(alpha = 0.65f)))
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(TerminalPrompt.copy(alpha = 0.75f)))
                         }
-                        BasicTextField(
-                            value = state.editorScript,
-                            onValueChange = onTextChange,
-                            textStyle = TextStyle(
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
-                                color = TerminalStdout,
-                                fontWeight = FontWeight.Normal,
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            modifier = editModifier.testTag("script_code_editor"),
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "smb_script.sh • ${if (useLazyViewer) "indexed" else "raw"}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.sp,
+                            color = TerminalStdout.copy(alpha = 0.68f),
+                            modifier = Modifier.weight(1f),
                         )
+                        Text(
+                            text = if (wordWrap) "WRAP" else "NO WRAP",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (wordWrap) TerminalPrompt else TerminalComment,
+                        )
+                    }
+                    HorizontalDivider(color = TerminalBorder.copy(alpha = 0.75f))
+
+                    if (useLazyViewer) {
+                        val hScroll = rememberScrollState()
+                        val hasQuickJumps = searchQuery.isBlank() && sectionIndices.isNotEmpty()
+                        LazyColumn(
+                            state = lazyListState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .testTag("script_code_editor")
+                                .padding(vertical = 4.dp),
+                        ) {
+                            if (hasQuickJumps) {
+                                item(key = "section_quick_jumps") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        sectionIndices.forEach { (label, lineIdx) ->
+                                            AssistChip(
+                                                onClick = {
+                                                    scope.launch { lazyListState.animateScrollToItem(lineIdx + 1) }
+                                                },
+                                                label = { Text("↳ $label", fontSize = 11.sp) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            itemsIndexed(displayedLines, key = { _, item -> item.lineNumber }) { idx, item ->
+                                val isSearchMatch = searchQuery.isNotBlank() &&
+                                    item.text.contains(searchQuery, ignoreCase = true)
+                                val isActiveMatch = isSearchMatch && idx == activeMatchIdx
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            val start = (item.lineNumber - 10).coerceAtLeast(1)
+                                            val end = (item.lineNumber + 10).coerceAtMost(allLines.size)
+                                            focusedEditRange = start..end
+                                        }
+                                        .background(
+                                            when {
+                                                isActiveMatch -> TerminalPrompt.copy(alpha = 0.22f)
+                                                isSearchMatch -> TerminalSystem.copy(alpha = 0.12f)
+                                                else -> TerminalCanvas
+                                            }
+                                        )
+                                        .then(if (wordWrap) Modifier else Modifier.horizontalScroll(hScroll))
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "%5d  ".format(item.lineNumber),
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        color = TerminalStdout.copy(alpha = 0.35f),
+                                    )
+                                    HighlightedScriptLine(
+                                        line = item.text,
+                                        softWrap = wordWrap,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val vScroll = rememberScrollState()
+                        val hScroll = rememberScrollState()
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(vScroll)
+                                .padding(vertical = 10.dp),
+                        ) {
+                            val editModifier = if (wordWrap) {
+                                Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 12.dp)
+                            } else {
+                                Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(hScroll)
+                                    .padding(horizontal = 12.dp)
+                            }
+                            BasicTextField(
+                                value = state.editorScript,
+                                onValueChange = onTextChange,
+                                textStyle = TextStyle(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                    color = TerminalStdout,
+                                    fontWeight = FontWeight.Normal,
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                modifier = editModifier.testTag("script_code_editor"),
+                            )
+                        }
                     }
                 }
             }

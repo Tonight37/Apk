@@ -571,19 +571,20 @@ private fun ConfigSectionCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(accentColor.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center,
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = accentColor.copy(alpha = 0.14f),
+                        border = BorderStroke(0.75.dp, accentColor.copy(alpha = 0.30f)),
+                        modifier = Modifier.size(36.dp),
                     ) {
-                        Icon(
-                            icon,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                icon,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                     Column {
                         Text(

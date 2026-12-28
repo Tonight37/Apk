@@ -81,6 +81,7 @@ data class MainUiState(
     val executionTarget: ExecutionTarget = ExecutionTarget.STAGED_SCRIPT,
     val autoOpenConsole: Boolean = true,
     val activeJob: ExecutionJob? = null,
+    val isCancellingJob: Boolean = false,
     val consoleLogs: List<LogLine> = emptyList(),
     val consoleFilter: ConsoleFilter = ConsoleFilter.ALL,
     val consoleAutoScroll: Boolean = true,
@@ -525,7 +526,12 @@ class MainViewModel private constructor(
     }
 
     fun updateTermuxPrefix(newPrefix: String) {
-        repo.termuxPrefix = newPrefix
+        val trimmed = newPrefix.trim()
+        if (trimmed.isEmpty()) {
+            showMessage("Runtime PREFIX cannot be empty")
+            return
+        }
+        repo.termuxPrefix = trimmed
         val clean = repo.termuxPrefix
         val standalone = repo.isStandaloneMode(clean)
         val wasGranted = _uiState.value.rootInfo.isGranted
@@ -920,6 +926,10 @@ class MainViewModel private constructor(
         super.onCleared()
         telemetryPollingJob?.cancel()
         telemetryPollingJob = null
+        logFlusherJob?.cancel()
+        logFlusherJob = null
+        runningJob?.cancel()
+        runningJob = null
         runCatching {
             if (appWakeLock?.isHeld == true) appWakeLock?.release()
         }
@@ -1781,11 +1791,14 @@ class MainViewModel private constructor(
                 val isStopAll = commandDisplay.trimEnd().endsWith("stop") &&
                     !commandDisplay.contains("smb stop") &&
                     !commandDisplay.contains("web stop") &&
-                    !commandDisplay.contains("admin stop")
-                if (isStopAll && resultSummary.exitCode == 0) {
+                    !commandDisplay.contains("admin stop") &&
+                    !commandDisplay.contains("movies stop")
+                if (isStopAll && resultSummary.exitCode == 0 && !resultSummary.wasCancelled) {
                     RootSmbKeepAliveService.stopKeepAlive(getApplication())
                     _uiState.update { it.copy(keepAliveActive = false) }
-                } else if (resultSummary.exitCode == 0 && (commandDisplay.contains(" start") || commandDisplay.contains(" restart"))) {
+                } else if (resultSummary.exitCode == 0 && !resultSummary.wasCancelled &&
+                    (commandDisplay.contains(" start") || commandDisplay.contains(" restart"))
+                ) {
                     val ip = _uiState.value.telemetry.ipAddress.ifBlank { "LAN" }
                     val cfg = _uiState.value.savedConfig
                     RootSmbKeepAliveService.startKeepAlive(
@@ -1820,9 +1833,29 @@ class MainViewModel private constructor(
     }
 
     fun cancelActiveJob() {
+        val current = _uiState.value
+        if (current.isCancellingJob) return
+        if (current.activeJob?.isRunning != true) return
+        _uiState.update { it.copy(isCancellingJob = true) }
         viewModelScope.launch {
-            appendLog(LogStream.SYSTEM, "Sending SIGTERM/SIGKILL to background root process tree...")
-            rootEngine.cancelRunningProcess(repo.pidFile.absolutePath)
+            try {
+                appendLog(LogStream.SYSTEM, "Sending SIGTERM/SIGKILL to running command process tree…")
+                val killed = rootEngine.cancelRunningProcess(repo.pidFile.absolutePath)
+                if (killed) {
+                    appendLog(LogStream.SYSTEM, "Kill signal sent — waiting for command stream to close…")
+                } else if (_uiState.value.activeJob?.isRunning == true) {
+                    appendLog(
+                        LogStream.STDERR,
+                        "Could not match an active root PID (check su access or wait for exit).",
+                    )
+                    showMessage("Kill signal could not find active process — check root access")
+                }
+            } catch (t: Throwable) {
+                appendLog(LogStream.STDERR, "Kill failed: ${t.message ?: t.javaClass.simpleName}")
+                showMessage("Failed to kill command: ${t.message ?: "unknown error"}")
+            } finally {
+                _uiState.update { it.copy(isCancellingJob = false) }
+            }
         }
     }
 

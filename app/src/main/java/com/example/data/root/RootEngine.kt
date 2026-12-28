@@ -91,6 +91,15 @@ class LibsuRootEngine : RootEngine {
     private var cancelRequested = false
 
     @Volatile
+    private var activeJobScriptName: String? = null
+
+    @Volatile
+    private var activeJobToken: String? = null
+
+    @Volatile
+    private var activeJobPidFile: String? = null
+
+    @Volatile
     private var detectedSuBinary: String? = null
 
     private fun isStandalonePrefix(prefix: String): Boolean =
@@ -550,11 +559,17 @@ class LibsuRootEngine : RootEngine {
         val safeHome = shellQuote(termuxHome)
         val safePidFile = shellQuote(pidFilePath)
 
-        // Use a dedicated temp script file per execution so overlapping/rapid runs never collide.
+        // Use a dedicated temp script file + unique token per execution so rapid runs never collide
+        // and cancellation can reliably match the job and all descendant/chroot processes.
+        val jobNonce = "${System.nanoTime()}"
+        val jobToken = "rs_$jobNonce"
         val uniqueJobFile = File(
             jobScriptFile.parentFile ?: jobScriptFile.absoluteFile.parentFile,
-            "rootsmb_job_${System.nanoTime()}.sh",
+            "rootsmb_job_${jobNonce}.sh",
         )
+        activeJobScriptName = uniqueJobFile.name
+        activeJobToken = jobToken
+        activeJobPidFile = pidFilePath
 
         val standalone = isStandalonePrefix(termuxPrefix)
         val envHeader = if (useTermuxEnv && standalone) {
@@ -589,9 +604,11 @@ class LibsuRootEngine : RootEngine {
             """.trimIndent()
         }
 
+        val safeJobToken = shellQuote(jobToken)
         val scriptBody = buildString {
             appendLine("#!/system/bin/sh")
             appendLine("echo \$\$ > $safePidFile")
+            appendLine("export ROOTSMB_JOB_TOKEN=$safeJobToken")
             appendLine(envHeader)
             appendLine(command)
             appendLine("RC=\$?")
@@ -642,9 +659,10 @@ class LibsuRootEngine : RootEngine {
                 .add(runCmd)
                 .to(stdoutList, stderrList)
                 .exec()
+            val wasCancelled = cancelRequested
             ExecutionResult(
-                exitCode = if (cancelRequested && result.code == 0) 130 else result.code,
-                wasCancelled = cancelRequested,
+                exitCode = if (wasCancelled && (result.code == 0 || result.code == -1)) 130 else result.code,
+                wasCancelled = wasCancelled,
                 stdoutCount = stdoutCount.get(),
                 stderrCount = stderrCount.get(),
             )
@@ -660,6 +678,11 @@ class LibsuRootEngine : RootEngine {
                 stderrCount = stderrCount.get(),
             )
         } finally {
+            if (activeJobToken == jobToken) {
+                activeJobScriptName = null
+                activeJobToken = null
+                activeJobPidFile = null
+            }
             runCatching { File(pidFilePath).delete() }
             runCatching { uniqueJobFile.delete() }
         }
@@ -667,44 +690,86 @@ class LibsuRootEngine : RootEngine {
 
     override suspend fun cancelRunningProcess(pidFilePath: String): Boolean = withContext(Dispatchers.IO) {
         cancelRequested = true
-        val safePidFile = shellQuote(pidFilePath)
-        // Walk /proc PPIDs recursively so child processes (bash, curl, tail, etc.) are stopped too.
-        val killCmd = """
-            kill_tree() {
-              _p="${'$'}1"
-              _sig="${'$'}2"
-              for _d in /proc/[0-9]*; do
-                [ -r "${'$'}_d/stat" ] || continue
-                _cpid="${'$'}{_d#/proc/}"
-                [ "${'$'}_cpid" -le 1 ] 2>/dev/null && continue
-                _ppid=$(awk -F') ' '{print ${'$'}2}' "${'$'}_d/stat" 2>/dev/null | awk '{print ${'$'}2}')
-                if [ "${'$'}_ppid" = "${'$'}_p" ]; then
-                  kill_tree "${'$'}_cpid" "${'$'}_sig"
-                fi
-              done
-              kill -"${'$'}_sig" "${'$'}_p" 2>/dev/null || true
+        val effectivePidFile = pidFilePath.ifBlank { activeJobPidFile.orEmpty() }
+        val scriptName = activeJobScriptName
+        val jobToken = activeJobToken
+        val killScript = buildKillCommandScript(
+            pidFilePath = effectivePidFile,
+            jobScriptName = scriptName,
+            jobToken = jobToken,
+        )
+
+        val parentDir = File(effectivePidFile).parentFile
+            ?: File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp")
+        val killerFile = File(parentDir, "rootsmb_kill_${System.nanoTime()}.sh")
+        val stagedOk = runCatching {
+            parentDir.mkdirs()
+            killerFile.writeText(killScript, Charsets.UTF_8)
+            killerFile.setExecutable(true, true)
+            true
+        }.getOrDefault(false)
+
+        val suCmd = if (stagedOk) {
+            "/system/bin/sh ${shellQuote(killerFile.absolutePath)}"
+        } else {
+            killScript
+        }
+
+        val suCandidates = linkedSetOf(
+            findSuBinary(),
+            "/sbin/su",
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/debug_ramdisk/su",
+            "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
+            "su",
+        )
+
+        try {
+            for (suBin in suCandidates) {
+                if (suBin != "su" && !runCatching { File(suBin).exists() }.getOrDefault(false)) {
+                    continue
+                }
+                val proc = try {
+                    ProcessBuilder(suBin, "-c", suCmd)
+                        .redirectErrorStream(true)
+                        .start()
+                } catch (_: Throwable) {
+                    continue
+                }
+                val outputBuf = StringBuilder()
+                val readerThread = Thread {
+                    runCatching {
+                        proc.inputStream.bufferedReader().useLines { lines ->
+                            for (line in lines) {
+                                if (outputBuf.length < 4096) {
+                                    outputBuf.appendLine(line)
+                                }
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val done = proc.waitFor(8, TimeUnit.SECONDS)
+                if (!done) {
+                    proc.destroyForcibly()
+                    runCatching { readerThread.join(300) }
+                    continue
+                }
+                runCatching { readerThread.join(500) }
+                val out = outputBuf.toString()
+                val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
+                if (exit == 0) {
+                    detectedSuBinary = suBin
+                    return@withContext out.contains("KILLED:") && !out.contains("KILLED:0")
+                }
             }
-            if [ -f $safePidFile ]; then
-              PID=$(cat $safePidFile 2>/dev/null | tr -d '[:space:]')
-              if [ -n "${'$'}PID" ] && [ "${'$'}PID" -gt 1 ] 2>/dev/null; then
-                kill_tree "${'$'}PID" TERM
-                sleep 0.4 2>/dev/null || sleep 1
-                kill_tree "${'$'}PID" KILL
-              fi
-              rm -f $safePidFile
-              echo "KILLED"
-            fi
-        """.trimIndent()
-        val suBin = findSuBinary()
-        return@withContext try {
-            val proc = ProcessBuilder(suBin, "-c", killCmd)
-                .redirectErrorStream(true)
-                .start()
-            val done = proc.waitFor(8, TimeUnit.SECONDS)
-            if (!done) proc.destroyForcibly()
-            done && proc.exitValue() == 0
-        } catch (_: Throwable) {
             false
+        } finally {
+            if (stagedOk) {
+                runCatching { killerFile.delete() }
+            }
         }
     }
 
@@ -753,7 +818,7 @@ class LibsuRootEngine : RootEngine {
                   echo "BACKEND=$(cat "${'$'}PREFIX/var/lib/a30s-web/backend" 2>/dev/null | tr -d '[:space:]')"
                 fi
                 SD=""
-                for p in $( { awk '$2 ~ /^\/storage\/[^\/]+$/ {print $2}' /proc/mounts /proc/self/mountinfo 2>/dev/null; awk '$5 ~ /^\/storage\/[^\/]+$/ {print $5}' /proc/self/mountinfo 2>/dev/null; } | sort -u ); do
+                for p in $( { awk '$2 ~ /^\/storage\/[^\/]+$/ {print $2}' /proc/mounts 2>/dev/null; awk '$5 ~ /^\/storage\/[^\/]+$/ {print $5}' /proc/self/mountinfo 2>/dev/null; } | sort -u ); do
                   b=${'$'}{p##*/}
                   case "${'$'}b" in ''|emulated|self|enc_emulated|obb|.*) continue ;; esac
                   if [ -d "${'$'}p" ]; then SD="${'$'}p"; break; fi
@@ -1645,6 +1710,157 @@ SHIM
             raw.replace(ansiRegex, "").replace("\u0000", "")
 
         fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+        /**
+         * Builds a pure-POSIX `/system/bin/sh` cancellation script with zero per-PID external forks.
+         * It snapshots `/proc/[0-9]` PPIDs once, matches by pidfile + unique job token in environ
+         * (1 grep total) + unique job script filename in cmdline, skips persistent NAS daemons,
+         * sends TERM to children-first, waits briefly, then sends KILL to any stubborn survivors.
+         */
+        internal fun buildKillCommandScript(
+            pidFilePath: String,
+            jobScriptName: String? = null,
+            jobToken: String? = null,
+        ): String {
+            val safePidFile = shellQuote(pidFilePath)
+            val safeScriptName = shellQuote(jobScriptName.orEmpty())
+            val safeToken = shellQuote(jobToken.orEmpty())
+            return """
+                #!/system/bin/sh
+                PID_FILE=$safePidFile
+                JOB_SCRIPT=$safeScriptName
+                JOB_TOKEN=$safeToken
+                SELF_PID="${'$'}${'$'}"
+                CALLER_PPID="${'$'}{PPID:-0}"
+
+                is_daemon_cmd() {
+                  case "${'$'}1" in
+                    *smbd*|*nmbd*|*fbquantum*|*filebrowser*|*miniserve*|*smbadmin.py*serve*|*rootsmb_kill_*) return 0 ;;
+                    *) return 1 ;;
+                  esac
+                }
+
+                SEEN=" "
+                ROOT_PIDS=""
+                add_root() {
+                  _r="${'$'}1"
+                  case "${'$'}_r" in ''|*[!0-9]*) return ;; esac
+                  [ "${'$'}_r" -le 1 ] 2>/dev/null && return
+                  [ "${'$'}_r" = "${'$'}SELF_PID" ] && return
+                  [ "${'$'}_r" = "${'$'}CALLER_PPID" ] && return
+                  case "${'$'}SEEN" in *" ${'$'}_r "*) return ;; esac
+                  if [ -r "/proc/${'$'}_r/cmdline" ]; then
+                    _cmd=$(tr '\0' ' ' < "/proc/${'$'}_r/cmdline" 2>/dev/null || true)
+                    if is_daemon_cmd "${'$'}_cmd"; then return; fi
+                  fi
+                  SEEN="${'$'}SEEN${'$'}_r "
+                  ROOT_PIDS="${'$'}ROOT_PIDS ${'$'}_r"
+                }
+
+                if [ -f "${'$'}PID_FILE" ]; then
+                  read -r _pf_pid < "${'$'}PID_FILE" 2>/dev/null || _pf_pid=""
+                  _pf_pid="${'$'}{_pf_pid%%[!0-9]*}"
+                  [ -n "${'$'}_pf_pid" ] && add_root "${'$'}_pf_pid"
+                fi
+
+                if [ -n "${'$'}JOB_TOKEN" ]; then
+                  _tok_hits=$(grep -laF "ROOTSMB_JOB_TOKEN=${'$'}JOB_TOKEN" /proc/[0-9]*/environ 2>/dev/null || grep -lF "ROOTSMB_JOB_TOKEN=${'$'}JOB_TOKEN" /proc/[0-9]*/environ 2>/dev/null || true)
+                  for _ef in ${'$'}_tok_hits; do
+                    _ep="${'$'}{_ef#/proc/}"
+                    _ep="${'$'}{_ep%/environ}"
+                    add_root "${'$'}_ep"
+                  done
+                fi
+
+                if [ -n "${'$'}JOB_SCRIPT" ]; then
+                  _cmd_hits=$(grep -laF "${'$'}JOB_SCRIPT" /proc/[0-9]*/cmdline 2>/dev/null || grep -lF "${'$'}JOB_SCRIPT" /proc/[0-9]*/cmdline 2>/dev/null || true)
+                  for _cf in ${'$'}_cmd_hits; do
+                    _cp="${'$'}{_cf#/proc/}"
+                    _cp="${'$'}{_cp%/cmdline}"
+                    add_root "${'$'}_cp"
+                  done
+                fi
+
+                # Pure-POSIX single-pass snapshot of pid:ppid across /proc (zero external forks!)
+                PROC_MAP=""
+                for _d in /proc/[0-9]*; do
+                  [ -r "${'$'}_d/stat" ] || continue
+                  _pid="${'$'}{_d#/proc/}"
+                  read -r _stat < "${'$'}_d/stat" 2>/dev/null || continue
+                  _rest="${'$'}{_stat#*) }"
+                  set -- ${'$'}_rest
+                  _ppid="${'$'}2"
+                  case "${'$'}_ppid" in ''|*[!0-9]*) continue ;; esac
+                  PROC_MAP="${'$'}PROC_MAP ${'$'}_pid:${'$'}_ppid"
+                done
+
+                # Iterative BFS (no recursion / no `local` keyword needed in strict POSIX sh)
+                TARGETS=""
+                QUEUE="${'$'}ROOT_PIDS"
+                while [ -n "${'$'}QUEUE" ]; do
+                  set -- ${'$'}QUEUE
+                  _parent="${'$'}1"
+                  shift
+                  QUEUE="${'$'}*"
+                  [ -z "${'$'}_parent" ] && continue
+                  case " ${'$'}TARGETS " in *" ${'$'}_parent "*) continue ;; esac
+                  # Prepend so deepest children are signalled before their parent
+                  TARGETS="${'$'}_parent ${'$'}TARGETS"
+                  for _pair in ${'$'}PROC_MAP; do
+                    _c="${'$'}{_pair%%:*}"
+                    _pp="${'$'}{_pair#*:}"
+                    if [ "${'$'}_pp" = "${'$'}_parent" ]; then
+                      case " ${'$'}TARGETS ${'$'}QUEUE " in
+                        *" ${'$'}_c "*) ;;
+                        *)
+                          if [ -r "/proc/${'$'}_c/cmdline" ]; then
+                            _ccmd=$(tr '\0' ' ' < "/proc/${'$'}_c/cmdline" 2>/dev/null || true)
+                            if is_daemon_cmd "${'$'}_ccmd"; then continue; fi
+                          fi
+                          QUEUE="${'$'}QUEUE ${'$'}_c"
+                          ;;
+                      esac
+                    fi
+                  done
+                done
+
+                COUNT=0
+                for _t in ${'$'}TARGETS; do
+                  [ -z "${'$'}_t" ] && continue
+                  [ "${'$'}_t" -le 1 ] 2>/dev/null && continue
+                  [ "${'$'}_t" = "${'$'}SELF_PID" ] && continue
+                  [ "${'$'}_t" = "${'$'}CALLER_PPID" ] && continue
+                  if kill -TERM "${'$'}_t" 2>/dev/null; then
+                    COUNT=$((COUNT + 1))
+                  fi
+                done
+
+                STILL_ALIVE=0
+                for _t in ${'$'}TARGETS; do
+                  [ -n "${'$'}_t" ] && kill -0 "${'$'}_t" 2>/dev/null && STILL_ALIVE=1 && break
+                done
+
+                if [ "${'$'}STILL_ALIVE" = "1" ]; then
+                  sleep 0.35 2>/dev/null || sleep 1
+                  for _t in ${'$'}TARGETS; do
+                    [ -z "${'$'}_t" ] && continue
+                    [ "${'$'}_t" -le 1 ] 2>/dev/null && continue
+                    [ "${'$'}_t" = "${'$'}SELF_PID" ] && continue
+                    [ "${'$'}_t" = "${'$'}CALLER_PPID" ] && continue
+                    if kill -0 "${'$'}_t" 2>/dev/null; then
+                      kill -KILL "${'$'}_t" 2>/dev/null && COUNT=$((COUNT + 1))
+                    fi
+                  done
+                fi
+
+                rm -f "${'$'}PID_FILE" 2>/dev/null || true
+                if [ "${'$'}COUNT" -gt 0 ]; then
+                  echo "KILLED:${'$'}COUNT"
+                else
+                  echo "NONE"
+                fi
+            """.trimIndent()
+        }
 
         internal fun buildChrootWrapperScript(
             termuxPrefix: String,

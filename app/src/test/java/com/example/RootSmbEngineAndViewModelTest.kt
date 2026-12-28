@@ -34,6 +34,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -1390,6 +1391,111 @@ class RootSmbEngineAndViewModelTest {
         assertEquals(true, fakeEngine.syncAutostartCalls.last())
     }
 
+    @Test
+    fun killCommandScriptUsesPurePosixBfsWithoutAwkAndProtectsDaemons() {
+        val script = LibsuRootEngine.buildKillCommandScript(
+            pidFilePath = "/data/user/0/com.aistudio.rootsmb.kqvxtr/files/running.pid",
+            jobScriptName = "rootsmb_job_123456.sh",
+            jobToken = "rs_123456",
+        )
+        val executableLines = script.lineSequence()
+            .filter { !it.trimStart().startsWith("#") }
+            .joinToString("\n")
+        assertFalse("Kill script must not invoke slow/missing awk per /proc entry", executableLines.contains("awk"))
+        assertTrue("Kill script should match unique job token in /proc environ", script.contains("ROOTSMB_JOB_TOKEN="))
+        assertTrue("Kill script should match job script name in /proc cmdline", script.contains("rootsmb_job_123456.sh"))
+        assertTrue("Kill script should protect persistent daemons", script.contains("*smbd*") && script.contains("*nmbd*") && script.contains("*fbquantum*") && script.contains("*smbadmin.py*serve*"))
+        assertTrue("Kill script should escalate TERM to KILL", script.contains("kill -TERM") && script.contains("kill -KILL"))
+        assertTrue("Kill script should use iterative QUEUE BFS instead of recursive function", script.contains("QUEUE=") && !script.contains("collect_tree()"))
+
+        // Verify syntax with host sh/bash if available
+        val tmp = kotlin.io.path.createTempFile("rootsmb_kill_test_", ".sh").toFile()
+        try {
+            tmp.writeText(script, Charsets.UTF_8)
+            val proc = ProcessBuilder("sh", "-n", tmp.absolutePath).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            assertEquals("POSIX sh -n failed: $out", 0, proc.waitFor())
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun cancelActiveJobResetsFlagAndLogsDiagnosticOnFailure() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fakeEngine = FakeRootEngine()
+        fakeEngine.cancelResultOverride = false
+        fakeEngine.blockGate = kotlinx.coroutines.CompletableDeferred()
+        val vm = MainViewModel.createForTest(app, fakeEngine)
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.savedScript.isNotEmpty() }
+        vm.requestRootAndRefresh()
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.rootInfo.isGranted }
+
+        // While blockGate holds the streaming job open, use runCurrent() instead of advanceUntilIdle()
+        // so the periodic 50ms log flusher coroutine does not advance virtual time infinitely.
+        vm.executeCustomConsoleInput("sleep 60")
+        awaitState(advance = { runCurrent() }) { vm.uiState.value.activeJob?.isRunning == true }
+
+        vm.cancelActiveJob()
+        awaitState(advance = { runCurrent() }) { fakeEngine.cancelCallCount == 1 && !vm.uiState.value.isCancellingJob }
+        assertTrue(
+            "Expected stderr diagnostic when cancel returns false while job is still running",
+            vm.uiState.value.consoleLogs.any { it.stream == LogStream.STDERR && it.text.contains("Could not match an active root PID") },
+        )
+
+        // Release blocked fake job so test finishes cleanly
+        fakeEngine.blockGate?.complete(Unit)
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.activeJob?.isRunning == false }
+        assertFalse(vm.uiState.value.isCancellingJob)
+    }
+
+    @Test
+    fun updateTermuxPrefixIgnoresBlankInput() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = MainViewModel.createForTest(app, FakeRootEngine())
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.savedScript.isNotEmpty() }
+        val before = vm.uiState.value.termuxPrefix
+        vm.updateTermuxPrefix("   ")
+        assertEquals(before, vm.uiState.value.termuxPrefix)
+        assertTrue(vm.uiState.value.snackbarMessage?.contains("cannot be empty", ignoreCase = true) == true)
+    }
+
+    @Test
+    fun moviesStopDoesNotDisableKeepAliveService() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fakeEngine = FakeRootEngine()
+        val vm = MainViewModel.createForTest(app, fakeEngine)
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.savedScript.isNotEmpty() }
+        vm.requestRootAndRefresh()
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.rootInfo.isGranted }
+
+        vm.runServerAction(
+            com.example.data.model.ServerAction(
+                "start",
+                "Start All",
+                "start",
+                listOf("start"),
+                com.example.data.model.ActionGroup.CORE,
+            )
+        )
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.keepAliveActive }
+
+        vm.runServerAction(
+            com.example.data.model.ServerAction(
+                "movies_stop",
+                "Stop Movies",
+                "movies stop",
+                listOf("movies", "stop"),
+                com.example.data.model.ActionGroup.MOVIES,
+            )
+        )
+        awaitState(advance = { advanceUntilIdle() }) {
+            fakeEngine.executedCalls.any { it.command.contains("movies") && it.command.contains("stop") } &&
+                vm.uiState.value.activeJob?.isRunning == false
+        }
+        assertTrue("Stopping movie transcode must NOT stop server keep-alive service", vm.uiState.value.keepAliveActive)
+    }
+
     private data class RecordedCall(
         val command: String,
         val useTermuxEnv: Boolean,
@@ -1410,6 +1516,9 @@ class RootSmbEngineAndViewModelTest {
         var throwOnPostDeployProbe: Boolean = false
         var throwAlwaysOnProbe: Boolean = false
         var standaloneReadySimulated: Boolean = true
+        var cancelResultOverride: Boolean = true
+        var cancelCallCount: Int = 0
+        var blockGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         private var wakeLockSimulatedHeld = false
         private var adbTcpSimulatedUp = true
 
@@ -1465,6 +1574,7 @@ class RootSmbEngineAndViewModelTest {
             onLine: (LogStream, String) -> Unit,
         ): ExecutionResult {
             executedCalls.add(RecordedCall(command, useTermuxEnv))
+            blockGate?.await()
             if (command == "id") {
                 onLine(LogStream.STDOUT, "uid=0(root) gid=0(root)")
                 return ExecutionResult(exitCode = 0, wasCancelled = false, stdoutCount = 1, stderrCount = 0)
@@ -1474,7 +1584,10 @@ class RootSmbEngineAndViewModelTest {
             return ExecutionResult(exitCode = 0, wasCancelled = false, stdoutCount = 1, stderrCount = 1)
         }
 
-        override suspend fun cancelRunningProcess(pidFilePath: String): Boolean = true
+        override suspend fun cancelRunningProcess(pidFilePath: String): Boolean {
+            cancelCallCount++
+            return cancelResultOverride
+        }
 
         override suspend fun probeTelemetry(config: ScriptConfig, termuxPrefix: String): DeviceTelemetry =
             DeviceTelemetry(
