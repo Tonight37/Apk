@@ -1988,7 +1988,7 @@ object ScreenAgent {
                             )
                         }
                         continue
-                    } else if (bridgeFallbackTried && elapsedTotalMs >= 1850L) {
+                    } else if (bridgeFallbackTried && elapsedTotalMs >= 2600L) {
                         System.err.println(
                             "H264_ZERO_FRAMES_ABORT container=${container.name.lowercase()} bridge=${displayBridge.bridgeName()} enc=$activeCodecName size=${outW}x${outH}"
                         )
@@ -2200,9 +2200,46 @@ object ScreenAgent {
         var touchDown = false
         var downTime = 0L
 
+        val mSetDisplayId = runCatching {
+            MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        }.getOrNull()
+        val pointerProps = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        )
+        val pointerCoords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                pressure = 1.0f
+                size = 1.0f
+            }
+        )
+
         fun sendTouch(action: Int, downTs: Long, evTs: Long, x: Float, y: Float) {
-            val ev = MotionEvent.obtain(downTs, evTs, action, x, y, 0)
-            ev.source = InputDevice.SOURCE_TOUCHSCREEN
+            pointerCoords[0].x = x
+            pointerCoords[0].y = y
+            pointerCoords[0].pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0.0f else 1.0f
+            pointerCoords[0].size = 1.0f
+            val ev = MotionEvent.obtain(
+                downTs,
+                evTs,
+                action,
+                1,
+                pointerProps,
+                pointerCoords,
+                0,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                0,
+            )
+            if (mSetDisplayId != null) {
+                runCatching { mSetDisplayId.invoke(ev, Display.DEFAULT_DISPLAY) }
+            }
             try {
                 mInject.invoke(imInstance, ev, injectAsync)
             } finally {

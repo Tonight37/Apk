@@ -1971,50 +1971,95 @@ SHIM
             mkdir -p "${'$'}ROOTFS/dev/shm" "${'$'}ROOTFS/tmp" 2>/dev/null || true
             chmod 1777 "${'$'}ROOTFS/dev/shm" "${'$'}ROOTFS/tmp" "${'$'}PREFIX/tmp" 2>/dev/null || true
 
-            # Ensure /storage and /mnt include unlocked internal storage AND any removable SD card mounted after boot.
-            NEED_REBIND_STORAGE=0
-            if [ -d /storage/emulated/0/Android ] && [ ! -d "${'$'}ROOTFS/storage/emulated/0/Android" ]; then
-              NEED_REBIND_STORAGE=1
+            # Ensure /storage and /mnt include real internal storage AND any removable SD card (bypass FUSE stubs/0711 restrictions).
+            has_real_int() {
+              _dir="${'$'}1"
+              [ -d "${'$'}_dir" ] || return 1
+              for _e in "${'$'}_dir"/* "${'$'}_dir"/.*; do
+                _bn=${'$'}{_e##*/}
+                case "${'$'}_bn" in ""|.|..|Android|obb|.nomedia) continue ;; esac
+                [ -e "${'$'}_e" ] && return 0
+              done
+              return 1
+            }
+            pick_host_int() {
+              _fallback=""
+              for _ih in /storage/emulated/0 /mnt/pass_through/0/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /data/media/0; do
+                [ -d "${'$'}_ih" ] || continue
+                if has_real_int "${'$'}_ih"; then
+                  echo "${'$'}_ih"
+                  return 0
+                fi
+                if [ -z "${'$'}_fallback" ] && { [ -d "${'$'}_ih/Android" ] || [ -n "${'$'}(ls -A "${'$'}_ih" 2>/dev/null | head -n 1)" ]; }; then
+                  _fallback="${'$'}_ih"
+                fi
+              done
+              [ -n "${'$'}_fallback" ] && echo "${'$'}_fallback"
+            }
+
+            HOST_INT="${'$'}(pick_host_int)"
+            NEED_ISOLATE_STORAGE=0
+            if [ -n "${'$'}HOST_INT" ]; then
+              if ! has_real_int "${'$'}ROOTFS/storage/emulated/0" && has_real_int "${'$'}HOST_INT"; then
+                NEED_ISOLATE_STORAGE=1
+              elif [ ! -r "${'$'}ROOTFS/storage/emulated" ] || [ ! -x "${'$'}ROOTFS/storage/emulated" ]; then
+                NEED_ISOLATE_STORAGE=1
+              elif [ ! -d "${'$'}ROOTFS/storage/emulated/0/Android" ] && [ -z "${'$'}(ls -A "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null | head -n 1)" ]; then
+                NEED_ISOLATE_STORAGE=1
+              fi
             fi
-            if [ "${'$'}NEED_REBIND_STORAGE" = "0" ]; then
-              for hsd in /storage/*; do
+            if [ "${'$'}NEED_ISOLATE_STORAGE" = "0" ]; then
+              for hsd in /storage/* /mnt/media_rw/*; do
                 [ -d "${'$'}hsd" ] || continue
                 base=${'$'}{hsd##*/}
                 case "${'$'}base" in emulated|self|enc_emulated|obb|.*) continue ;; esac
                 if [ -n "${'$'}(ls -A "${'$'}hsd" 2>/dev/null | head -n 1)" ] && [ -z "${'$'}(ls -A "${'$'}ROOTFS/storage/${'$'}base" 2>/dev/null | head -n 1)" ]; then
-                  NEED_REBIND_STORAGE=1
+                  NEED_ISOLATE_STORAGE=1
                   break
                 fi
               done
             fi
-            if [ "${'$'}NEED_REBIND_STORAGE" = "1" ] && is_mounted "${'$'}ROOTFS/storage"; then
-              isolate_mount "${'$'}ROOTFS/storage" || true
-              if ! is_shared_mount "${'$'}ROOTFS/storage"; then
-                umount -l "${'$'}ROOTFS/storage" 2>/dev/null || true
+
+            if [ "${'$'}NEED_ISOLATE_STORAGE" = "1" ]; then
+              if is_mounted "${'$'}ROOTFS/storage"; then
+                isolate_mount "${'$'}ROOTFS/storage" || true
+                if ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                  umount -l "${'$'}ROOTFS/storage" 2>/dev/null || true
+                fi
+              fi
+              if is_mounted "${'$'}ROOTFS/storage" && is_shared_mount "${'$'}ROOTFS/storage"; then
+                # Mount an independent private tmpfs over /storage inside chroot so host mounts aren't touched.
+                mount -t tmpfs -o mode=0755 tmpfs "${'$'}ROOTFS/storage" 2>/dev/null || true
+                isolate_mount "${'$'}ROOTFS/storage" || true
               fi
             fi
-            bind_dir /storage "${'$'}ROOTFS/storage"
+
+            if ! is_mounted "${'$'}ROOTFS/storage"; then
+              bind_dir /storage "${'$'}ROOTFS/storage"
+              if [ -n "${'$'}HOST_INT" ] && ! has_real_int "${'$'}ROOTFS/storage/emulated/0" && has_real_int "${'$'}HOST_INT"; then
+                isolate_mount "${'$'}ROOTFS/storage" || true
+                mount -t tmpfs -o mode=0755 tmpfs "${'$'}ROOTFS/storage" 2>/dev/null || true
+                isolate_mount "${'$'}ROOTFS/storage" || true
+              fi
+            fi
+
             bind_dir /mnt "${'$'}ROOTFS/mnt"
             [ -d /mnt/media_rw ] && bind_dir /mnt/media_rw "${'$'}ROOTFS/mnt/media_rw"
-            # Directly bind internal storage (/storage/emulated/0) when toybox fell back to non-recursive bind or FUSE namespace hid it.
-            INT_OK=0
-            if [ -d "${'$'}ROOTFS/storage/emulated/0/Android" ] || [ -n "${'$'}(ls -A "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null | head -n 1)" ]; then
-              INT_OK=1
-            fi
-            if [ "${'$'}INT_OK" = "0" ]; then
-              for _ih in /storage/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /mnt/pass_through/0/emulated/0 /mnt/runtime/default/emulated/0 /data/media/0; do
-                [ -d "${'$'}_ih" ] || continue
-                if [ -d "${'$'}_ih/Android" ] || [ -n "${'$'}(ls -A "${'$'}_ih" 2>/dev/null | head -n 1)" ]; then
-                  if is_mounted "${'$'}ROOTFS/storage/emulated/0" && ! is_shared_mount "${'$'}ROOTFS/storage"; then
-                    umount -l "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
-                  fi
-                  if ! is_mounted "${'$'}ROOTFS/storage/emulated/0"; then
-                    mkdir -p "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
-                    bind_dir "${'$'}_ih" "${'$'}ROOTFS/storage/emulated/0"
-                  fi
-                  break
+
+            # Directly populate or bind internal storage and SD cards when tmpfs or missing/FUSE-stubbed.
+            if [ -n "${'$'}HOST_INT" ]; then
+              _CUR_INT_REAL=0
+              has_real_int "${'$'}ROOTFS/storage/emulated/0" && _CUR_INT_REAL=1
+              _HOST_INT_REAL=0
+              has_real_int "${'$'}HOST_INT" && _HOST_INT_REAL=1
+              if [ "${'$'}_CUR_INT_REAL" = "0" ] && { [ "${'$'}_HOST_INT_REAL" = "1" ] || [ -z "${'$'}(ls -A "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null | head -n 1)" ]; }; then
+                if ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                  mkdir -p "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
+                  chmod 0755 "${'$'}ROOTFS/storage/emulated" 2>/dev/null || true
+                  is_mounted "${'$'}ROOTFS/storage/emulated/0" && umount -l "${'$'}ROOTFS/storage/emulated/0" 2>/dev/null || true
+                  bind_dir "${'$'}HOST_INT" "${'$'}ROOTFS/storage/emulated/0"
                 fi
-              done
+              fi
             fi
             if [ ! -e "${'$'}ROOTFS/storage/self/primary" ] && ! is_shared_mount "${'$'}ROOTFS/storage"; then
               mkdir -p "${'$'}ROOTFS/storage/self" 2>/dev/null || true
@@ -2027,6 +2072,7 @@ SHIM
               case "${'$'}base" in emulated|self|enc_emulated|obb|.*) continue ;; esac
               if [ -z "${'$'}(ls -A "${'$'}ROOTFS/storage/${'$'}base" 2>/dev/null | head -n 1)" ] && [ -n "${'$'}(ls -A "${'$'}hsd" 2>/dev/null | head -n 1)" ]; then
                 if ! is_shared_mount "${'$'}ROOTFS/storage"; then
+                  mkdir -p "${'$'}ROOTFS/storage/${'$'}base" 2>/dev/null || true
                   bind_dir "${'$'}hsd" "${'$'}ROOTFS/storage/${'$'}base"
                 fi
               fi

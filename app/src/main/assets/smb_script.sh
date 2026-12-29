@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3102
+# smb-rev: 3103
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -262,7 +262,8 @@ fi
 # quote a value so it can sit safely inside a command that root will run
 shq() { local s=$1 q="'"; printf "'%s'" "${s//$q/$q\\$q$q}"; }
 
-# Normally runs through su. When already root (Standalone chroot or Magisk boot script) runs directly.
+_SU_MODE=""
+# Normally runs through su (with mount-master when supported). When already root (Standalone chroot or Magisk boot script) runs directly.
 as_root() {
     if [ "$(id -u)" = 0 ]; then
         if is_alpine; then
@@ -271,7 +272,19 @@ as_root() {
             env -u LD_LIBRARY_PATH -u LD_PRELOAD PATH="/system/bin:/system/xbin:/vendor/bin" /system/bin/sh -c "$1"
         fi
     else
-        su -c "$1"
+        if [ -z "$_SU_MODE" ]; then
+            if su -mm -c true </dev/null >/dev/null 2>&1; then
+                _SU_MODE="-mm"
+            elif su --mount-master -c true </dev/null >/dev/null 2>&1; then
+                _SU_MODE="--mount-master"
+            else
+                _SU_MODE="plain"
+            fi
+        fi
+        case "$_SU_MODE" in
+            plain) su -c "$1" ;;
+            *)     su "$_SU_MODE" -c "$1" ;;
+        esac
     fi
 }
 
@@ -403,24 +416,48 @@ check_root() {
     return 1
 }
 
-# Make sure SHARE_PATH (the phone's main storage) exists; try the other usual names if not.
+# True if directory contains real user folders/files beyond an Android/obb FUSE stub.
+has_real_storage_entries() {
+    as_root "
+      [ -d '$1' ] || exit 1
+      for _e in '$1'/* '$1'/.*; do
+        _b=\${_e##*/}
+        case \"\$_b\" in ''|.|..|Android|obb|.nomedia) continue ;; esac
+        [ -e \"\$_e\" ] && exit 0
+      done
+      exit 1
+    " >/dev/null 2>&1
+}
+
+# Make sure SHARE_PATH (the phone's main storage) exists and has real content; avoid Android/-only FUSE stubs.
 fix_share_path() {
-    local p
-    if as_root "test -d '$SHARE_PATH' && [ -n \"\$(ls -A '$SHARE_PATH' 2>/dev/null | head -n 1)\" ]" >/dev/null 2>&1; then
+    local p fallback=""
+    if has_real_storage_entries "$SHARE_PATH"; then
         return 0
     fi
-    for p in /storage/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /storage/self/primary /sdcard /data/media/0; do
-        if as_root "test -d '$p' && [ -n \"\$(ls -A '$p' 2>/dev/null | head -n 1)\" ]" >/dev/null 2>&1; then
+    for p in /storage/emulated/0 /mnt/pass_through/0/emulated/0 /mnt/user/0/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/write/emulated/0 /data/media/0 /storage/self/primary /sdcard; do
+        if has_real_storage_entries "$p"; then
             if [ "$p" != "$SHARE_PATH" ]; then
-                echo "-> $SHARE_PATH wasn't populated -- using $p as the phone's main storage."
+                echo "-> $SHARE_PATH had no real user folders (FUSE stub) -- using $p as main storage."
                 SHARE_PATH=$p
                 case "$SHARE_PATH" in "$WEB_ROOT"/*) ;; *) WEB_ROOT=$SHARE_PATH ;; esac
             fi
             return 0
         fi
+        if [ -z "$fallback" ] && as_root "test -d '$p' && [ -n \"\$(ls -A '$p' 2>/dev/null | head -n 1)\" ]" >/dev/null 2>&1; then
+            fallback=$p
+        fi
     done
+    if [ -n "$fallback" ]; then
+        if [ "$fallback" != "$SHARE_PATH" ]; then
+            echo "-> $SHARE_PATH wasn't populated -- using $fallback as the phone's main storage."
+            SHARE_PATH=$fallback
+            case "$SHARE_PATH" in "$WEB_ROOT"/*) ;; *) WEB_ROOT=$SHARE_PATH ;; esac
+        fi
+        return 0
+    fi
     as_root "test -d '$SHARE_PATH'" >/dev/null 2>&1 && return 0
-    for p in /storage/emulated/0 /storage/self/primary /sdcard /data/media/0; do
+    for p in /storage/emulated/0 /mnt/pass_through/0/emulated/0 /data/media/0 /storage/self/primary /sdcard; do
         if as_root "test -d '$p'" >/dev/null 2>&1; then
             echo "-> $SHARE_PATH wasn't found -- using $p as the phone's main storage."
             SHARE_PATH=$p
@@ -428,7 +465,7 @@ fix_share_path() {
             return 0
         fi
     done
-    echo "ERROR: couldn't find the phone's internal storage (tried $SHARE_PATH, /sdcard and the usual others)."
+    echo "ERROR: couldn't find the phone's internal storage (tried $SHARE_PATH, /data/media/0 and /sdcard)."
     return 1
 }
 
@@ -696,6 +733,8 @@ EOF
 
    server min protocol = $MIN_PROTOCOL
    server max protocol = SMB3_11
+   unix extensions = no
+   allow insecure wide links = yes
 
    max connections = 0
    deadtime = 15
@@ -719,6 +758,12 @@ EOF
 
 [$SHARE_NAME]
    path = $SHARE_PATH
+   force user = root
+   force group = root
+   follow symlinks = yes
+   wide links = yes
+   create mask = 0666
+   directory mask = 0777
    browsable = yes
    read only = no
    guest ok = no
@@ -732,6 +777,12 @@ EOF
 
 [$SDCARD_SHARE]
    path = $sd
+   force user = root
+   force group = root
+   follow symlinks = yes
+   wide links = yes
+   create mask = 0666
+   directory mask = 0777
    browsable = yes
    read only = no
    guest ok = no
@@ -1092,8 +1143,19 @@ wait_web() {
 effective_web_root() {
     local r
     r=$(web_root)
+    case "$SHARE_PATH" in
+        "$r"|"$r"/*) ;;
+        *)
+            echo "$SHARE_PATH"
+            return 0
+            ;;
+    esac
     if [ "$r" = "/storage" ]; then
-        if ! as_root "ls -A '$r/emulated' 2>/dev/null | grep -qx '0'" >/dev/null 2>&1; then
+        if ! as_root "test -r '$r/emulated' && test -x '$r/emulated' && ls -A '$r/emulated' 2>/dev/null | grep -qx '0'" >/dev/null 2>&1; then
+            echo "$SHARE_PATH"
+            return 0
+        fi
+        if [ "$SHARE_PATH" != "/storage/emulated/0" ] || ! has_real_storage_entries "/storage/emulated/0"; then
             echo "$SHARE_PATH"
             return 0
         fi
@@ -1747,7 +1809,15 @@ def kick(names):
 def label(path):
     if path == STORAGE:
         return "Everything"
-    if path in (STORAGE + "/emulated/0", "/mnt/user/0/emulated/0", "/mnt/runtime/full/emulated/0", "/mnt/runtime/write/emulated/0", "/data/media/0", "/sdcard"):
+    if path in (
+        STORAGE + "/emulated/0",
+        "/mnt/pass_through/0/emulated/0",
+        "/mnt/user/0/emulated/0",
+        "/mnt/runtime/full/emulated/0",
+        "/mnt/runtime/write/emulated/0",
+        "/data/media/0",
+        "/sdcard",
+    ):
         return "Internal"
     base = os.path.basename(path)
     if os.path.dirname(path) in (STORAGE, "/mnt/media_rw") and SD_RE.fullmatch(base) and base not in SD_SKIP:
@@ -1818,11 +1888,13 @@ def render():
             for share, f in share_rows(name, u, taken):
                 ro = "no" if f.get("rw") else "yes"
                 if mode == "path":
-                    shares.append("[%s]\n   path = %s\n   force user = root\n   read only = %s\n"
-                                  "   browseable = yes\n   guest ok = no\n\n"
+                    shares.append("[%s]\n   path = %s\n   force user = root\n   force group = root\n"
+                                  "   follow symlinks = yes\n   wide links = yes\n   create mask = 0666\n   directory mask = 0777\n"
+                                  "   read only = %s\n   browseable = yes\n   guest ok = no\n\n"
                                   % (share, os.path.join(LINKS, "ux", "%U", share), ro))
                 else:
-                    shares.append("[%s]\n   path = %s\n   valid users = %s %s\n   force user = root\n"
+                    shares.append("[%s]\n   path = %s\n   valid users = %s %s\n   force user = root\n   force group = root\n"
+                                  "   follow symlinks = yes\n   wide links = yes\n   create mask = 0666\n   directory mask = 0777\n"
                                   "   read only = %s\n   browseable = yes\n   guest ok = no\n\n"
                                   % (share, f["path"], acct, name, ro))
     write_atomic(c["usermap"], "\n".join(umap) + "\n")
@@ -1864,9 +1936,24 @@ def apply_changes():
 
 # ---------------------------------------------------------------- user changes
 
+ALLOWED_STORAGE_ROOTS = (
+    STORAGE,
+    "/data/media/0",
+    "/mnt/pass_through/0/emulated/0",
+    "/mnt/user/0/emulated/0",
+    "/mnt/runtime/full/emulated/0",
+    "/mnt/runtime/write/emulated/0",
+    "/mnt/media_rw",
+)
+
+
+def _in_allowed_storage(p):
+    return any(p == root or p.startswith(root + "/") for root in ALLOWED_STORAGE_ROOTS)
+
+
 def clean_folder(p):
     p = os.path.normpath(str(p or ""))
-    if p != STORAGE and not p.startswith(STORAGE + "/"):
+    if not _in_allowed_storage(p):
         raise ValueError("Folders must be inside " + STORAGE)
     if re.search(r"[%\r\n\t]", p):
         raise ValueError("That folder name has a character that can't be used: " + p)
@@ -3087,6 +3174,11 @@ def agent_env(apk):
 
 def screen_awake(force=False):
     now = time.time()
+    # Avoid synchronous dumpsys power stalls in frame hot loops (use 12s cache while actively streaming).
+    cache_ttl = 12.0 if SCREEN_STATE.get("procs") else 4.0
+    if not force and SCREEN_STATE["awake_at"] > 0.0 and (now - SCREEN_STATE["awake_at"]) < cache_ttl:
+        return SCREEN_STATE["awake"]
+
     sysfs_saw_on = False
     sysfs_saw_zero = False
     try:
@@ -3094,11 +3186,7 @@ def screen_awake(force=False):
         if os.path.isdir("/sys/class/backlight"):
             for d in os.listdir("/sys/class/backlight"):
                 dirs.append(os.path.join("/sys/class/backlight", d))
-        if os.path.isdir("/sys/class/leds"):
-            for d in os.listdir("/sys/class/leds"):
-                if "backlight" in d.lower() or "lcd" in d.lower():
-                    dirs.append(os.path.join("/sys/class/leds", d))
-        if os.path.isdir("/sys/class/leds/lcd-backlight") and "/sys/class/leds/lcd-backlight" not in dirs:
+        if os.path.isdir("/sys/class/leds/lcd-backlight"):
             dirs.append("/sys/class/leds/lcd-backlight")
         for base in dirs:
             blp = os.path.join(base, "bl_power")
@@ -3123,41 +3211,32 @@ def screen_awake(force=False):
                 break
             if node_off:
                 sysfs_saw_zero = True
-        if not sysfs_saw_on and os.path.isdir("/sys/class/lcd"):
-            for d in os.listdir("/sys/class/lcd"):
-                lp = os.path.join("/sys/class/lcd", d, "lcd_power")
-                if os.path.isfile(lp):
-                    with open(lp) as f:
-                        lv = f.read().strip()
-                    if lv.isdigit():
-                        if int(lv) > 0:
-                            sysfs_saw_on = True
-                            break
-                        sysfs_saw_zero = True
     except OSError:
         pass
     if sysfs_saw_on:
         SCREEN_STATE["awake"] = True
         SCREEN_STATE["awake_at"] = now
         return True
-    # Avoid synchronous dumpsys power stalls in frame hot loops (use 15s cache while actively streaming).
-    cache_ttl = 15.0 if SCREEN_STATE.get("procs") else 4.0
-    if not force and SCREEN_STATE["awake_at"] > 0.0 and (now - SCREEN_STATE["awake_at"]) < cache_ttl:
-        return SCREEN_STATE["awake"]
+
     awake = None
     ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.5)
-    if ok:
+    if ok and out:
         low = out.lower()
         if ("mwakefulness=asleep" in low or "mwakefulness=dozing" in low
                 or "wakefulness=asleep" in low or "wakefulness=dozing" in low
                 or "display power: state=off" in low or "display power: state=doze" in low
-                or "mscreenon=false" in low):
+                or "mscreenon=false" in low or "interactive=false" in low):
             awake = False
         elif ("mwakefulness=awake" in low or "wakefulness=awake" in low
-              or "display power: state=on" in low or "mscreenon=true" in low):
+              or "display power: state=on" in low or "mscreenon=true" in low
+              or "interactive=true" in low or "screenstate=on" in low):
             awake = True
     if awake is None:
-        awake = False if sysfs_saw_zero else SCREEN_STATE["awake"]
+        # Never let an auxiliary sysfs=0 override a non-sleeping dumpsys output; only use it if dumpsys failed completely.
+        if not ok and sysfs_saw_zero:
+            awake = False
+        else:
+            awake = SCREEN_STATE["awake"]
     SCREEN_STATE["awake"] = awake
     SCREEN_STATE["awake_at"] = now
     return awake
@@ -3462,6 +3541,8 @@ def api_screen_snapshot(key):
 def api_screen_info(key, fast=False):
     enabled = term_enabled()
     unlocked = enabled and term_left(key) > 0
+    if unlocked:
+        _prewarm_input_agent()
     awake = screen_awake(force=False) if unlocked else True
     if fast and SCREEN_STATE["geo_at"] > 0.0:
         w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
@@ -3486,6 +3567,7 @@ def api_screen_info(key, fast=False):
         "rot": rot,
         "gpu": gpu_ok,
         "ffmpeg": bool(ff),
+        "live_drag": _can_live_drag(),
         "engine": eng,
         "bridge": SCREEN_STATE.get("bridge") or "",
         "pref_bridge": SCREEN_STATE.get("pref_bridge") or "",
@@ -4565,7 +4647,7 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
                 stat_at = now
                 stat_frames = 0
                 stat_bytes = 0
-            if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+            if now - last_awake_chk >= 10.0 and not sparams.get("screen_off"):
                 last_awake_chk = now
                 if not screen_awake(force=False):
                     return
@@ -4795,7 +4877,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
                     stat_at = now
                     stat_frames = 0
                     stat_bytes = 0
-                if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+                if now - last_awake_chk >= 10.0 and not sparams.get("screen_off"):
                     last_awake_chk = now
                     if not screen_awake(force=False):
                         return
@@ -4881,11 +4963,16 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
         STREAM_RUN_LOCK.release()
 
 
+def _can_live_drag():
+    return bool(screen_apk()) and time.time() >= INPUT_AGENT.get("dead_until", 0.0)
+
+
 def ws_screen_ctrl(handler, key):
     """Persistent bidirectional WebSocket for sub-2ms touch, drag, keyboard, and clipboard input."""
     term_check(key)
     if not _ws_handshake(handler):
         return
+    _prewarm_input_agent()
     ws_lock = threading.Lock()
     try:
         handler.connection.settimeout(45.0)
@@ -4896,7 +4983,7 @@ def ws_screen_ctrl(handler, key):
             "type": "ready",
             "seconds_left": term_left(key),
             "awake": SCREEN_STATE["awake"],
-            "live_drag": True,
+            "live_drag": _can_live_drag(),
         }), ws_lock)
         last_pong = time.time()
         while True:
@@ -4936,7 +5023,7 @@ def ws_screen_ctrl(handler, key):
                     "type": "pong",
                     "seconds_left": term_left(key),
                     "awake": SCREEN_STATE["awake"],
-                    "live_drag": bool(INPUT_AGENT.get("ready") or INPUT_AGENT.get("proc")),
+                    "live_drag": _can_live_drag(),
                 }), ws_lock)
                 continue
             res = screen_input(key, d)
@@ -5013,54 +5100,88 @@ def _readline_fd(fd, timeout_s):
     return ""
 
 
-def _send_via_input_agent(line, allow_spawn=True):
-    apk = screen_apk()
-    if not apk:
-        return False
-    now = time.time()
+def _drain_input_stdout(proc):
+    try:
+        for _ln in proc.stdout:
+            pass
+    except OSError:
+        pass
     with INPUT_LOCK:
-        if now < INPUT_AGENT.get("dead_until", 0.0):
-            return False
-        proc = INPUT_AGENT.get("proc")
-        if proc is not None and proc.poll() is not None:
-            _kill_proc_tree(proc)
-            proc = None
+        if INPUT_AGENT.get("proc") is proc:
             INPUT_AGENT["proc"] = None
             INPUT_AGENT["ready"] = False
+
+
+def _ensure_input_proc_locked(allow_spawn=True):
+    apk = screen_apk()
+    if not apk:
+        return None
+    now = time.time()
+    if now < INPUT_AGENT.get("dead_until", 0.0):
+        return None
+    proc = INPUT_AGENT.get("proc")
+    if proc is not None and proc.poll() is not None:
+        _kill_proc_tree(proc)
+        proc = None
+        INPUT_AGENT["proc"] = None
+        INPUT_AGENT["ready"] = False
+    if proc is None:
+        if not allow_spawn:
+            return None
+        try:
+            proc = subprocess.Popen(
+                [agent_bin(), "/", "com.example.remote.ScreenAgent", "--input"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=agent_env(apk), start_new_session=True, bufsize=0,
+            )
+            ready = _readline_fd(proc.stdout.fileno(), 2.5)
+            if ready != "READY":
+                _kill_proc_tree(proc)
+                INPUT_AGENT["dead_until"] = time.time() + 45.0
+                return None
+            INPUT_AGENT["proc"] = proc
+            INPUT_AGENT["ready"] = True
+            threading.Thread(target=_drain_input_stdout, args=(proc,), daemon=True).start()
+        except OSError:
+            INPUT_AGENT["dead_until"] = time.time() + 45.0
+            return None
+    return proc
+
+
+def _prewarm_input_agent():
+    if INPUT_AGENT.get("ready") or INPUT_AGENT.get("spawning"):
+        return
+    if not screen_apk() or time.time() < INPUT_AGENT.get("dead_until", 0.0):
+        return
+    INPUT_AGENT["spawning"] = True
+
+    def _boot():
+        try:
+            with INPUT_LOCK:
+                _ensure_input_proc_locked(allow_spawn=True)
+        finally:
+            INPUT_AGENT["spawning"] = False
+
+    threading.Thread(target=_boot, daemon=True).start()
+
+
+def _send_via_input_agent(line, allow_spawn=True):
+    if not screen_apk():
+        return False
+    with INPUT_LOCK:
+        proc = _ensure_input_proc_locked(allow_spawn=allow_spawn)
         if proc is None:
-            if not allow_spawn:
-                return False
-            try:
-                proc = subprocess.Popen(
-                    [agent_bin(), "/", "com.example.remote.ScreenAgent", "--input"],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env=agent_env(apk), start_new_session=True, bufsize=0,
-                )
-                ready = _readline_fd(proc.stdout.fileno(), 2.2)
-                if ready != "READY":
-                    _kill_proc_tree(proc)
-                    INPUT_AGENT["dead_until"] = time.time() + 60.0
-                    return False
-                INPUT_AGENT["proc"] = proc
-                INPUT_AGENT["ready"] = True
-            except OSError:
-                INPUT_AGENT["dead_until"] = time.time() + 60.0
-                return False
+            return False
         try:
             proc.stdin.write(line.encode("utf-8"))
             proc.stdin.flush()
             INPUT_AGENT["last_used"] = time.time()
-            resp = _readline_fd(proc.stdout.fileno(), 1.8)
-            if resp == "OK":
-                return True
-            if resp.startswith("ERR no_kcm"):
-                return False
+            return True
         except OSError:
-            pass
-        _kill_proc_tree(proc)
-        INPUT_AGENT["proc"] = None
-        INPUT_AGENT["ready"] = False
-        return False
+            _kill_proc_tree(proc)
+            INPUT_AGENT["proc"] = None
+            INPUT_AGENT["ready"] = False
+            return False
 
 
 def screen_input(key, d):
@@ -5072,26 +5193,20 @@ def screen_input(key, d):
     if kind == "text" and not parsed:
         return {"ok": True, "w": w, "h": h, "rot": rot, "awake": screen_awake(force=False), "seconds_left": term_left(key)}
 
-    # Fast path (<2ms): persistent ScreenAgent --input daemon
-    used_agent = False
-    if kind == "move":
-        used_agent = _send_via_input_agent(line, allow_spawn=False)
-        return {"ok": True, "live_drag": used_agent, "w": w, "h": h, "rot": rot,
-                "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
-
-    if kind in ("down", "up"):
-        used_agent = _send_via_input_agent(line, allow_spawn=(kind == "down"))
+    # Instant non-blocking path (<1ms): persistent ScreenAgent --input daemon
+    if kind in ("down", "move", "up"):
+        used_agent = _send_via_input_agent(line, allow_spawn=(kind != "move"))
         if used_agent:
             return {"ok": True, "live_drag": True, "w": w, "h": h, "rot": rot,
                     "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
-        if kind == "down":
-            return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+        if kind in ("down", "move"):
+            _prewarm_input_agent()
+            return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
                     "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
-        # If down missed daemon somehow, fall back to a tap on up
         px, py = parsed
         subprocess.run(["/system/bin/input", "tap", str(px), str(py)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=sys_env(), timeout=4)
-        return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+        return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
                 "awake": screen_awake(force=False), "seconds_left": term_left(key)}
 
     if line and _send_via_input_agent(line, allow_spawn=True):
@@ -5130,7 +5245,7 @@ def screen_input(key, d):
             if idx < len(lines) - 1:
                 subprocess.run(["/system/bin/input", "keyevent", "66"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
-    return {"ok": True, "live_drag": False, "w": w, "h": h, "rot": rot,
+    return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
             "awake": screen_awake(force=(kind == "key")), "seconds_left": term_left(key)}
 
 
@@ -5542,26 +5657,47 @@ def _has_entries(path):
         return False
 
 
+def _has_real_internal_entries(path):
+    try:
+        if not os.path.isdir(path):
+            return False
+        return any(n not in ("Android", "obb", ".nomedia") for n in os.listdir(path))
+    except OSError:
+        return False
+
+
 def qb_main_paths(s):
     root = os.path.normpath(s.get("root") or STORAGE)
+    cands = [
+        os.path.normpath(s.get("share_path") or STORAGE + "/emulated/0"),
+        STORAGE + "/emulated/0",
+        "/mnt/pass_through/0/emulated/0",
+        "/mnt/user/0/emulated/0",
+        "/mnt/runtime/full/emulated/0",
+        "/mnt/runtime/write/emulated/0",
+        "/data/media/0",
+        "/sdcard",
+    ]
     if root == os.path.normpath(STORAGE):
-        cands = [
-            os.path.normpath(s.get("share_path") or STORAGE + "/emulated/0"),
-            STORAGE + "/emulated/0",
-            "/mnt/user/0/emulated/0",
-            "/mnt/runtime/full/emulated/0",
-            "/mnt/runtime/write/emulated/0",
-            "/data/media/0",
-            "/sdcard",
-        ]
-        chosen = next((p for p in cands if _has_entries(p)), next((p for p in cands if os.path.isdir(p)), ""))
+        chosen = (
+            next((p for p in cands if _has_real_internal_entries(p)), None)
+            or next((p for p in cands if _has_entries(p)), None)
+            or next((p for p in cands if os.path.isdir(p)), "")
+        )
         paths = [chosen] if chosen else []
-        try:
-            paths += sd_paths()
-        except OSError:
-            pass
     else:
-        paths = [root]
+        chosen = (
+            root if _has_real_internal_entries(root)
+            else next((p for p in cands if _has_real_internal_entries(p)), None)
+            or (root if os.path.isdir(root) else next((p for p in cands if os.path.isdir(p)), ""))
+        )
+        paths = [chosen] if chosen else []
+    try:
+        for sp in sd_paths():
+            if sp not in paths:
+                paths.append(sp)
+    except OSError:
+        pass
     return [p for p in paths if os.path.isdir(p)]
 
 
@@ -6819,7 +6955,7 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:14px}li{margin:4p
 .scrbar-txt input{margin:0;padding:6px 10px;font-size:13.5px;border-radius:9px;background:rgba(2,6,23,.78);color:#fff;border-color:rgba(148,163,184,.3)}
 .scrbezel{position:relative;display:inline-flex;align-items:center;justify-content:center;max-width:100%;background:#050814;border:3px solid #1e293b;border-radius:20px;overflow:hidden;box-shadow:0 14px 34px rgba(0,0,0,.35);user-select:none;-webkit-user-select:none;touch-action:none;cursor:crosshair;line-height:0;outline:none;transition:border-color .18s ease}
 .scrbezel:focus,.scrbezel:hover{border-color:rgba(var(--acrgb),.65)}
-.scrbezel canvas,.scrbezel img,.scrbezel video{display:block;width:auto;height:auto;max-width:min(100%,380px);pointer-events:none;background:#050814}
+.scrbezel canvas,.scrbezel img,.scrbezel video{display:block;width:auto;height:auto;max-width:min(100%,380px);pointer-events:none;touch-action:none;background:#050814}
 .scrbezel.land canvas,.scrbezel.land img,.scrbezel.land video{max-width:min(100%,640px)}
 .scrbezel.fit canvas,.scrbezel.fit img,.scrbezel.fit video{max-height:68vh}
 .scrbezel.off{min-width:240px;min-height:300px}
@@ -6915,7 +7051,7 @@ S.scr={loaded:false,enabled:false,unlocked:false,until:0,awake:true,w:720,h:1560
  ctrlWs:null,ctrlWsReady:false,ctrlWsTimer:null,ctrlWsRetry:null,vidWs:null,vidTransport:'',decodeSeq:0,paintedSeq:0,activeDecodes:0,
  decoding:false,pendingPkt:null,readyPkt:null,painting:false,ctx:null,ctxCv:null,
  h264Dec:null,h264CfgKey:'',h264GotKey:false,h264SpsPps:null,h264Errs:0,h264Ts:0,runtimeFallback:'',wcWarned:false,
- liveInput:undefined,hover:false,fpsActual:0,fpsN:0,fpsT:0,kbps:0,bytesWin:0,bytesT:0,text:'',pw:'',err:'',softErr:0,busy:false,errN:0,binFails:0,binErr:'',binWatchT:null,mjpegPoll:null,mseObjUrl:'',mseVidTimer:null,msePlayT:null,mseFails:0,retryT:null,poll:null,tick:null};
+ liveInput:true,hover:false,fpsActual:0,fpsN:0,fpsT:0,kbps:0,bytesWin:0,bytesT:0,text:'',pw:'',err:'',softErr:0,busy:false,errN:0,consecFails:0,boundEl:null,hideT:null,binFails:0,binErr:'',binWatchT:null,mjpegPoll:null,mseObjUrl:'',mseVidTimer:null,msePlayT:null,mseFails:0,retryT:null,poll:null,tick:null};
 
 function theme(){return (function(){try{return localStorage.getItem('a30s_theme')||'auto'}catch(e){return 'auto'}})()}
 function accent(){return (function(){try{return localStorage.getItem('a30s_accent')||'blue'}catch(e){return 'blue'}})()}
@@ -6936,9 +7072,12 @@ async function api(p,b,ms){
 function toast(t,bad){if(t==='signin')return;const el=$('#toast');el.textContent=t;el.className='show'+(bad?' bad':'');clearTimeout(S.tt);S.tt=setTimeout(()=>el.className='',bad?4800:2300)}
 function pretty(p){
  if(p==='/storage')return 'Everything (internal + SD card)';
- if(p==='/storage/emulated/0')return 'Internal storage';
- if(p.indexOf('/storage/emulated/0/')===0)return 'Internal / '+p.slice(20).split('/').join(' / ');
- const m=p.match(/^\/storage\/([0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})(\/.*)?$/);
+ const ints=['/storage/emulated/0','/mnt/pass_through/0/emulated/0','/mnt/user/0/emulated/0','/mnt/runtime/full/emulated/0','/mnt/runtime/write/emulated/0','/data/media/0'];
+ for(const b of ints){
+  if(p===b)return 'Internal storage';
+  if(p.indexOf(b+'/')===0)return 'Internal / '+p.slice(b.length+1).split('/').join(' / ');
+ }
+ const m=p.match(/^\/(?:storage|mnt\/media_rw)\/([0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})(\/.*)?$/);
  if(m)return 'SD card'+(m[2]?' / '+m[2].slice(1).split('/').join(' / '):'');
  return p}
 function copy(t){
@@ -7059,7 +7198,8 @@ function vPick(){
  const rel=r.path==='/storage'?[]:r.path.slice(9).split('/');
  let acc='/storage';
  const crumbs=['<span data-act=go data-p="/storage">Storage</span>'].concat(rel.map(s=>{acc+='/'+s;return `<i>/</i><span data-act=go data-p="${E(acc)}">${E(s)}</span>`})).join(' ');
- const quick=['<button class=mini data-act=go data-p="/storage/emulated/0">Internal storage</button>']
+ const intPath=S.info.internal||'/storage/emulated/0';
+ const quick=[`<button class=mini data-act=go data-p="${E(intPath)}">Internal storage</button>`]
   .concat((S.info.sd||[]).map(p=>`<button class=mini data-act=go data-p="${E(p)}">SD card</button>`)).join('');
  const use=p=>mv?`<button class=mini data-act=usemv data-p="${E(p)}">Choose</button>`:(have(p)?'<span class="chip ok">Added</span>':`<button class=mini data-act=addp data-p="${E(p)}">+ Add</button>`);
  const dirs=r.dirs.map(d=>{const p=r.path+'/'+d;return `<div class=dir><span class=fi style="color:var(--mut)">${ic('folder','s')}</span><span class=nm data-act=go data-p="${E(p)}">${E(d)}</span>
@@ -7289,7 +7429,7 @@ function vTerm(){
 
 /* ---------- screen remote ---------- */
 function scrLeft(){return Math.max(0,Math.round((S.scr.until-Date.now())/1000))}
-function hasWebCodecs(){return !!(window.VideoDecoder&&window.EncodedVideoChunk)}
+function hasWebCodecs(){const sc=window.isSecureContext!==false;return !!(sc&&window.VideoDecoder&&window.EncodedVideoChunk)}
 function hasMSE(){return !!(window.MediaSource&&MediaSource.isTypeSupported&&MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01F"')&&window.ReadableStream)}
 const SCR_PRESETS={
  smooth:{size:'720',fps:60,bitrate:8000000,codec:'auto',screenOff:false},
@@ -7366,12 +7506,16 @@ function openCtrlWs(){
    if(m.type==='locked'){
     stopScreenStream(true);toggleScreenFull(false);c.unlocked=false;S.term.unlocked=false;render();return;
    }
-   if(m.live_drag!==undefined)c.liveInput=!!m.live_drag;
+   if(m.live_drag!==undefined&&m.live_drag!==null)c.liveInput=!!m.live_drag;
    if(m.seconds_left!==undefined){
     c.until=Date.now()+m.seconds_left*1000;S.term.until=c.until;
     const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
    }
-   if(m.awake!==undefined&&m.awake!==c.awake&&!c.screenOff&&!S.scr.paused){c.awake=m.awake;render()}
+   if(m.awake!==undefined&&m.awake!==c.awake&&!c.screenOff&&!S.scr.paused){
+    c.awake=m.awake;
+    updateScreenOverlays();
+    syncStreamSrc(false);
+   }
   };
   ws.onerror=()=>{};
   ws.onclose=()=>{
@@ -7407,9 +7551,9 @@ function scrStreamQuery(){
   '&bitrate='+encodeURIComponent(c.bitrate)+'&codec='+encodeURIComponent(apiCodec)+'&screen_off='+(c.screenOff?'1':'0')+'&q='+encodeURIComponent(c.q);
 }
 function markScrFrame(w,h){
- const c=S.scr;c.hasFrame=true;c.errN=0;c.binFails=0;c.mseFails=0;c.h264Errs=0;
+ const c=S.scr;c.hasFrame=true;c.errN=0;c.consecFails=0;c.binFails=0;c.mseFails=0;c.h264Errs=0;
  if(c.binWatchT){clearTimeout(c.binWatchT);c.binWatchT=null}
- const wt=$('#scrwait');if(wt)wt.style.display='none';
+ const wh=$('#scrwaithost');if(wh&&wh.innerHTML)wh.innerHTML='';
  const bz=$('#scrbox');if(bz){bz.classList.remove('off');if(w>0&&h>0)bz.classList.toggle('land',w>h)}
  if(w>0&&h>0){c.w=w;c.h=h;const sr=$('#scrres');if(sr)sr.textContent=w+'\u00d7'+h;const fr=$('#scrfsres');if(fr)fr.textContent=w+'\u00d7'+h}
  const now=performance.now();if(!c.fpsT)c.fpsT=now;c.fpsN++;
@@ -7438,6 +7582,7 @@ function stopScreenStream(notify,sendStop){
  clearTimeout(c.poll);c.poll=null;
  clearTimeout(c.retryT);c.retryT=null;
  clearTimeout(c.binWatchT);c.binWatchT=null;
+ clearTimeout(c.hideT);c.hideT=null;
  clearInterval(c.mjpegPoll);c.mjpegPoll=null;
  const im=$('#scrimg');
  const wasActive=!!(c.abortCtrl||c.vidWs||(im&&im.getAttribute('src'))||c.mseObjUrl);
@@ -7445,6 +7590,7 @@ function stopScreenStream(notify,sendStop){
  c.gen++;
  c.streamSig='';
  c.streamMode='';
+ c.boundEl=null;
  c.vidTransport='';
  c.pendingPkt=null;
  c.decoding=false;
@@ -7677,9 +7823,10 @@ async function startMseStream(gen){
   if(c.gen===gen&&!c.hasFrame&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused){
    c.binErr='H.264 MSE timed out; switching to Turbo GPU JPEG';
    c.runtimeFallback='gpu';
+   updateScreenOverlays();
    syncStreamSrc(true);
   }
- },5000);
+ },7500);
  let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),syncedFirst=false;
  const tuneMseSync=()=>{
   if(!initDone||!vid||!vid.buffered||!vid.buffered.length)return;
@@ -7877,10 +8024,14 @@ async function startMseStream(gen){
   clearTimeout(c.binWatchT);c.binWatchT=null;
   clearInterval(c.msePlayT);c.msePlayT=null;
   clearInterval(c.mseVidTimer);c.mseVidTimer=null;
-  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';
+  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';c.boundEl=null;
   if(!rotated&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
-   clearTimeout(c.retryT);
-   c.retryT=setTimeout(()=>syncStreamSrc(true),600);
+   if(!c.hasFrame)c.consecFails++;else c.consecFails=0;
+   updateScreenOverlays();
+   if(c.consecFails<5){
+    clearTimeout(c.retryT);
+    c.retryT=setTimeout(()=>syncStreamSrc(true),Math.min(3500,600*Math.max(1,c.consecFails)));
+   }
   }
  }
 }
@@ -7888,7 +8039,7 @@ async function startBinaryStream(gen){
  const c=S.scr;
  const ac=c.abortCtrl;if(!ac)return;
  const url='/api/screen/vstream?'+scrStreamQuery()+'&cg='+gen;
- let retryDelay=500,gotAny=false;
+ let retryDelay=600,gotAny=false;
  clearTimeout(c.binWatchT);
  c.binWatchT=setTimeout(()=>{
   if(c.gen===gen&&!c.hasFrame&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused){
@@ -7896,12 +8047,13 @@ async function startBinaryStream(gen){
     c.binErr='H.264 WebCodecs timed out; switching to Turbo GPU JPEG';
     c.runtimeFallback='gpu';
    }else{
-    c.binErr='Stream slow to start; retrying MJPEG';
+    c.binErr='Stream slow to start; switching to MJPEG';
     c.runtimeFallback='mjpeg';
    }
+   updateScreenOverlays();
    syncStreamSrc(true);
   }
- },5000);
+ },7500);
  try{
   let usedWs=false;
   if(hasWS()){
@@ -8009,31 +8161,36 @@ async function startBinaryStream(gen){
     }
    }
   }
-  retryDelay=gotAny?350:900;
+  retryDelay=gotAny?350:1100;
  }catch(e){
   if(e&&e.name==='AbortError')return;
   c.errN++;
   if(!c.hasFrame&&c.errN>=3){c.runtimeFallback=effectiveStreamCodec()==='h264-wc'?'gpu':'mjpeg';syncStreamSrc(true);return}
-  retryDelay=Math.min(4000,600*c.errN);
+  retryDelay=Math.min(4000,700*c.errN);
  }
  if(c.gen===gen){
   clearTimeout(c.binWatchT);c.binWatchT=null;
-  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';
+  c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';c.boundEl=null;
   if(S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
-   clearTimeout(c.retryT);
-   c.retryT=setTimeout(()=>syncStreamSrc(true),retryDelay);
+   if(!gotAny&&!c.hasFrame)c.consecFails++;else if(gotAny)c.consecFails=0;
+   updateScreenOverlays();
+   if(c.consecFails<5){
+    clearTimeout(c.retryT);
+    c.retryT=setTimeout(()=>syncStreamSrc(true),Math.max(retryDelay,Math.min(4000,700*c.consecFails)));
+   }
   }
  }
 }
 function syncStreamSrc(force){
  const c=S.scr,cv=$('#scrcanvas'),im=$('#scrimg'),vid=$('#scrvid');if(!cv&&!im&&!vid)return;
- const want=S.tab==='screen'&&c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden;
- if(!want){stopScreenStream(false);if(!c.unlocked||!c.enabled||S.tab!=='screen'||document.hidden)closeCtrlWs();return}
+ const want=S.tab==='screen'&&c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden&&c.consecFails<5;
+ if(!want){stopScreenStream(false);updateScreenOverlays();if(!c.unlocked||!c.enabled||S.tab!=='screen'||document.hidden)closeCtrlWs();return}
  openCtrlWs();
  const eff=effectiveStreamCodec();
  const useMse=eff==='h264-mse'&&hasMSE()&&vid;
  const canBin=!!(window.ReadableStream&&window.createImageBitmap&&typeof AbortController!=='undefined'&&cv);
  const useBin=!useMse&&eff!=='mjpeg'&&c.runtimeFallback!=='mjpeg'&&canBin;
+ const activeEl=useMse?vid:useBin?cv:im;
  const sig=scrStreamQuery()+'|'+(useMse?'mse':useBin?'bin':'mjpeg');
  const mb=document.querySelector('[data-act=scrmode]');if(mb)mb.textContent=useMse?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG';
  if(useMse){
@@ -8041,28 +8198,31 @@ function syncStreamSrc(force){
   if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
   clearInterval(c.mjpegPoll);c.mjpegPoll=null;
   vid.style.display='block';
-  if(!force&&c.abortCtrl&&c.streamSig===sig&&c.streamMode==='mse')return;
+  if(!force&&c.abortCtrl&&c.boundEl===activeEl&&c.streamSig===sig&&c.streamMode==='mse')return;
   stopScreenStream(false);
-  c.streamSig=sig;c.streamMode='mse';
+  c.streamSig=sig;c.streamMode='mse';c.boundEl=vid;
   c.abortCtrl=new AbortController();
+  updateScreenOverlays();
   startMseStream(c.gen);
  }else if(useBin){
   if(vid)vid.style.display='none';
   if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
   clearInterval(c.mjpegPoll);c.mjpegPoll=null;
   cv.style.display='block';
-  if(!force&&c.abortCtrl&&c.streamSig===sig&&c.streamMode==='bin')return;
+  if(!force&&c.abortCtrl&&c.boundEl===activeEl&&c.streamSig===sig&&c.streamMode==='bin')return;
   stopScreenStream(false);
-  c.streamSig=sig;c.streamMode='bin';
+  c.streamSig=sig;c.streamMode='bin';c.boundEl=cv;
   c.abortCtrl=new AbortController();
+  updateScreenOverlays();
   startBinaryStream(c.gen);
  }else if(im){
   if(vid)vid.style.display='none';
   if(cv)cv.style.display='none';
   im.style.display='block';
-  if(!force&&c.streamMode==='mjpeg'&&c.streamSig===sig)return;
+  if(!force&&c.streamMode==='mjpeg'&&c.boundEl===activeEl&&c.streamSig===sig)return;
   stopScreenStream(false);
-  c.streamSig=sig;c.streamMode='mjpeg';c.vidTransport='http';
+  c.streamSig=sig;c.streamMode='mjpeg';c.boundEl=im;c.vidTransport='http';
+  updateScreenOverlays();
   im.setAttribute('src','/api/screen/stream?'+scrStreamQuery()+'&g='+c.gen+'&cg='+c.gen);
   c.mjpegPoll=setInterval(()=>{
    if(im.naturalWidth>0&&im.naturalHeight>0){markScrFrame(im.naturalWidth,im.naturalHeight);clearInterval(c.mjpegPoll);c.mjpegPoll=null}
@@ -8083,6 +8243,29 @@ function scrDiagHtml(d){
  if(!d)return '';
  return `<b>Diagnostics</b> &middot; ${d.ok?'<span style="color:var(--ok)">Agent OK</span>':'<span style="color:var(--bad)">Agent Error</span>'} &middot; ABI: ${E((d.agent&&d.agent.abi)||'?')} &middot; SC:${d.agent&&d.agent.sc_api?'yes':'no'} DM:${d.agent&&d.agent.dm_api?'yes':'no'} &middot; Pref bridge: ${E(d.pref_bridge||'auto')}<br>Encoders: ${E(((d.agent&&d.agent.encoders)||[]).map(x=>x.name+(x.hw?'(HW)':'(SW)')).join(', ')||'none')}${d.last_err?'<br><span style="color:var(--warn)">Last note: '+E(d.last_err)+'</span>':''}`;
 }
+function scrOverHtml(){
+ const c=S.scr;
+ if(!c.awake&&!c.screenOff)return `<div class=scrover>${ic('moon','l')}<b>Phone display is asleep</b><div class=sub style="color:#94a3b8;margin:0">Capture is stopped (0% battery drain) unless Screen Off Mirror is enabled.</div><button class="btn sm" data-act=scrwake>${ic('power','s')} Wake display</button></div>`;
+ if(c.paused)return `<div class=scrover>${ic('monitor','l')}<b>Stream paused</b><div class=sub style="color:#94a3b8;margin:0">Mirror capture stopped cleanly.</div><button class="btn sm" data-act=scrpause>${ic('zap','s')} Resume</button></div>`;
+ return '';
+}
+function scrWaitHtml(){
+ const c=S.scr,isOff=(!c.awake&&!c.screenOff)||c.paused;
+ if(isOff||c.hasFrame)return '';
+ if(c.consecFails>=5)return `<div class=scrover>${ic('alert','l')}<b>Stream unavailable</b><div class=sub style="color:#94a3b8;margin:0">${E(c.binErr||c.note||'Could not start video capture on the phone.')}</div><div class=btns style="justify-content:center"><button class="btn sm" data-act=scrretry>${ic('refresh','s')} Retry Stream</button><button class="btn g sm" data-act=scrmode>Switch Mode</button></div></div>`;
+ return '<div id=scrwait class=scrwait>Starting live stream...</div>';
+}
+function updateScreenOverlays(){
+ const c=S.scr,nowOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
+ const lbl=scrLabel();
+ const sc=$('#scrstat');if(sc&&c.softErr<2){sc.className='chip '+(nowOk?'ok':'warn');sc.textContent=lbl}
+ const fs=$('#scrfsstat');if(fs&&c.softErr<2){fs.className='chip '+(nowOk?'ok':'warn');fs.textContent=lbl}
+ const pb=document.querySelector('[data-act=scrpause]');if(pb)pb.textContent=c.paused?'Resume':'Pause';
+ const oh=$('#scroverhost');if(oh){const nh=scrOverHtml();if(oh.innerHTML!==nh)oh.innerHTML=nh}
+ const wh=$('#scrwaithost');if(wh){const nw=scrWaitHtml();if(wh.innerHTML!==nw)wh.innerHTML=nw}
+ const nt=$('#scrnote');if(nt){const msg=c.note||c.binErr||'';nt.textContent=msg;nt.style.display=msg?'block':'none'}
+ const bz=$('#scrbox');if(bz){const isOff=(!c.awake&&!c.screenOff)||c.paused;bz.classList.toggle('off',isOff&&!c.hasFrame)}
+}
 function syncScrUi(){
  const c=S.scr;
  const isPreset=k=>{const p=SCR_PRESETS[k];return c.size===p.size&&c.fps===p.fps&&c.bitrate===p.bitrate&&c.codec===p.codec&&!!c.screenOff===!!p.screenOff};
@@ -8097,17 +8280,17 @@ function syncScrUi(){
  const eff=effectiveStreamCodec();
  const mb=$('[data-act=scrmode]');if(mb)mb.textContent=eff==='h264-mse'?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG';
  const rh=$('[data-act=scrretryh264]');if(rh)rh.style.display=c.runtimeFallback?'inline-flex':'none';
- const wt=$('#scrwait');if(wt){const isOff=(!c.awake&&!c.screenOff)||c.paused;wt.style.display=(!isOff&&!c.hasFrame)?'flex':'none'}
  const adbChip=$('#scradbchip');if(adbChip){adbChip.className='chip '+(c.adb5555?'ok':'');adbChip.textContent=c.adb5555?'ADB :5555 active':'ADB :5555 off'}
  const adbBtn=$('[data-act=scradb]');if(adbBtn){adbBtn.disabled=!!c.adbBusy;adbBtn.className='mini '+(c.adb5555?'on':'');adbBtn.textContent=c.adbBusy?'Working...':(c.adb5555?'Disable :5555':'Enable :5555')}
  const db=$('[data-act=scrdiag]');if(db){db.disabled=!!c.diagBusy;db.innerHTML=ic('activity','s')+' '+(c.diagBusy?'Probing encoders...':'Run Diagnostics')}
  const dbox=$('#scrdiagbox');if(dbox){dbox.style.display=c.diag?'block':'none';if(c.diag)dbox.innerHTML=scrDiagHtml(c.diag)}
+ updateScreenOverlays();
 }
 async function saveScreenCfg(restart){
  const c=S.scr;
  const seq=++c.cfgSeq;
  c.cfgBusy=true;
- if(restart){c.runtimeFallback='';c.hasFrame=false;if($('#scrstage'))syncScrUi()}
+ if(restart){c.runtimeFallback='';c.consecFails=0;c.binErr='';c.hasFrame=false;if($('#scrstage'))syncScrUi()}
  try{
   const r=await api('/api/screen/config',scrConfigPayload(restart),6000);
   if(seq!==c.cfgSeq)return;
@@ -8140,33 +8323,30 @@ async function loadScreenInfo(soft){
  const c=S.scr;
  if(c.busy)return;
  c.busy=true;
- const wasOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
  let needRender=true;
  try{
   const r=await api('/api/screen/info'+(soft?'?fast=1':''),null,6000);
   c.loaded=true;c.enabled=r.enabled;c.unlocked=r.unlocked;c.until=Date.now()+r.seconds_left*1000;
   c.awake=r.awake;c.w=r.w||720;c.h=r.h||1560;c.gpu=!!r.gpu;c.ffmpeg=r.ffmpeg;c.engine=r.engine||'gpu';c.bridge=r.bridge||'';c.prefBridge=r.pref_bridge||'';c.enc=r.enc||'';c.note=r.note||'';c.err='';c.softErr=0;
+  if(r.live_drag!==undefined&&r.live_drag!==null)c.liveInput=!!r.live_drag;
   c.txFps=r.tx_fps||0;c.txKbps=r.tx_kbps||0;c.txDrops=r.tx_drops||0;c.adb5555=!!r.adb5555;
   if(r.device)c.device=r.device;
   if(r.config&&!c.cfgBusy)applyCfgFromServer(r.config);
   if(S.info.term)S.info.term.enabled=r.enabled;
   S.term.enabled=r.enabled;S.term.unlocked=r.unlocked;S.term.until=c.until;
   const nowOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
-  if(soft&&$('#scrstage')&&wasOk===nowOk){
-   const lbl=scrLabel();
+  if(soft&&$('#scrstage')&&S.tab==='screen'&&!S.edit&&!S.pick&&c.enabled&&c.unlocked){
    const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
    const sr=$('#scrres');if(sr)sr.textContent=c.w+'\u00d7'+c.h;
    const fr=$('#scrfsres');if(fr)fr.textContent=c.w+'\u00d7'+c.h;
-   const sc=$('#scrstat');if(sc){sc.className='chip '+(nowOk?'ok':'warn');sc.textContent=lbl}
-   const fs=$('#scrfsstat');if(fs){fs.className='chip '+(nowOk?'ok':'warn');fs.textContent=lbl}
    const eg=$('#screng');if(eg){const diag=[c.bridge,c.enc].filter(Boolean).join(' · ');eg.textContent=diag;eg.style.display=diag?'inline-flex':'none'}
    const tx=$('#scrtx');if(tx){const txTxt=c.txKbps>0?('Server TX: '+c.txFps+' fps · '+fmtScrRate(c.txKbps)+(c.txDrops?' · '+c.txDrops+' drops':'')):'';tx.textContent=txTxt;tx.style.display=txTxt?'inline-flex':'none'}
    syncScrUi();
    if(nowOk){
     const im=$('#scrimg'),cv=$('#scrcanvas'),vid=$('#scrvid'),bz=$('#scrbox');
     if(bz){const aw=(vid&&vid.videoWidth>0&&vid.style.display!=='none')?vid.videoWidth:(cv&&cv.width>0&&cv.style.display!=='none')?cv.width:(im&&im.naturalWidth>0?im.naturalWidth:c.w),ah=(vid&&vid.videoHeight>0&&vid.style.display!=='none')?vid.videoHeight:(cv&&cv.height>0&&cv.style.display!=='none')?cv.height:(im&&im.naturalHeight>0?im.naturalHeight:c.h);bz.classList.toggle('land',aw>ah)}
-    syncStreamSrc(false);
    }
+   syncStreamSrc(false);
    needRender=false;
   }
  }catch(e){
@@ -8230,7 +8410,7 @@ async function sendScreenInput(body,quiet){
   if(r&&r.live_drag!==undefined)S.scr.liveInput=!!r.live_drag;
   S.scr.until=Date.now()+r.seconds_left*1000;S.term.until=S.scr.until;
   const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
-  if(!quiet&&r.awake!==undefined&&r.awake!==S.scr.awake&&!S.scr.screenOff){S.scr.awake=r.awake;render()}
+  if(!quiet&&r.awake!==undefined&&r.awake!==S.scr.awake&&!S.scr.screenOff){S.scr.awake=r.awake;updateScreenOverlays();syncStreamSrc(false)}
   return r;
  }catch(x){
   if(/locked|switched off/.test(x.message)){stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()}
@@ -8254,9 +8434,8 @@ function vScreen(){
  const liveLbl=scrLabel();
  const fsSizes=[['1080','1080p'],['720','720p'],['480','480p'],['auto','Auto']].map(s=>`<button class="mini ${c.size===s[0]?'on':''}" data-act=scrsz data-v="${s[0]}">${s[1]}</button>`).join('');
  const isLand=c.w>c.h,isOff=(!c.awake&&!c.screenOff)||c.paused;
- const over=(!c.awake&&!c.screenOff)?`<div class=scrover>${ic('moon','l')}<b>Phone display is asleep</b><div class=sub style="color:#94a3b8;margin:0">Capture is stopped (0% battery drain) unless Screen Off Mirror is enabled.</div><button class="btn sm" data-act=scrwake>${ic('power','s')} Wake display</button></div>`
-  :c.paused?`<div class=scrover>${ic('monitor','l')}<b>Stream paused</b><div class=sub style="color:#94a3b8;margin:0">Mirror capture stopped cleanly.</div><button class="btn sm" data-act=scrpause>${ic('zap','s')} Resume</button></div>`:'';
- const waitOver=(!isOff&&!c.hasFrame)?'<div id=scrwait class=scrwait>Starting live stream...</div>':'';
+ const over=scrOverHtml();
+ const waitOver=scrWaitHtml();
  const headerCard=`<div class=card style="padding:12px 14px"><div class=row style="flex-wrap:wrap;gap:8px">
   <span id=scrstat class="chip ${c.paused||(!c.awake&&!c.screenOff)?'warn':'ok'}">${liveLbl}</span>
   <span class=sub style="margin:0"><span id=scrres>${c.w}&times;${c.h}</span> &middot; <span id=scrtimer>${fmtLeft(scrLeft())}</span> left</span>
@@ -8272,7 +8451,7 @@ function vScreen(){
    <span id=scrtx class=chip style="${c.txKbps>0?'':'display:none'}">${c.txKbps>0?'Server TX: '+c.txFps+' fps · '+fmtScrRate(c.txKbps)+(c.txDrops?' · '+c.txDrops+' drops':''):''}</span>
    <span id=scradbchip class="chip ${c.adb5555?'ok':''}">${c.adb5555?'ADB :5555 active':'ADB :5555 off'}</span>
    <button class="mini ${c.adb5555?'on':''}" data-act=scradb ${c.adbBusy?'disabled':''}>${c.adbBusy?'Working...':(c.adb5555?'Disable :5555':'Enable :5555')}</button></div>
-  ${(c.note||c.binErr)?`<div class=note style="margin-top:4px;color:var(--warn)">${E(c.note||c.binErr)}</div>`:''}
+  <div id=scrnote class=note style="margin-top:4px;color:var(--warn);${(c.note||c.binErr)?'':'display:none'}">${E(c.note||c.binErr)}</div>
   <div class=scrtabs>
    <button class="${c.subtab==='cfg'?'on':''}" data-act=scrsub data-v=cfg>Configurator</button>
    <button class="${c.subtab==='logs'?'on':''}" data-act=scrsub data-v=logs>Logs</button>
@@ -8324,7 +8503,7 @@ function vScreen(){
     <video id=scrvid muted autoplay playsinline style="display:none"></video>
     <canvas id=scrcanvas width="${Math.max(180,Math.round(c.w/2))}" height="${Math.max(240,Math.round(c.h/2))}"></canvas>
     <img id=scrimg alt="Phone screen" draggable=false style="display:none">
-    ${waitOver}${over}
+    <div id=scrwaithost>${waitOver}</div><div id=scroverhost>${over}</div>
    </div>
    <div class="note scrhint" style="text-align:center">Tap/Drag/Wheel to control &middot; Type directly &middot; Ctrl+V paste &middot; Right-click / Esc = Back</div>
   </div>
@@ -8505,35 +8684,49 @@ function bindScreenEvents(){
   e.preventDefault();
   sendScreenInput({type:'key',key:'back'},false);
  });
+ let scrMoveRaf=0,scrPendingMove=null;
+ const flushPendingMove=()=>{
+  if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}
+  const mp=scrPendingMove;scrPendingMove=null;
+  if(!mp||!scrPtr||!scrPtr.sentDown||S.scr.liveInput===false)return;
+  scrPtr.lastMoveT=performance.now();
+  if(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1){
+   sendScreenInput({type:'move',x:mp.x,y:mp.y},true);
+  }else if(!scrMoveBusy){
+   scrMoveBusy=true;
+   sendScreenInput({type:'move',x:mp.x,y:mp.y},true).finally(()=>{scrMoveBusy=false});
+  }
+ };
  bz.addEventListener('pointerdown',e=>{
+  if(e.target&&e.target.closest&&e.target.closest('button'))return;
   if(e.button===2||!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;
+  e.preventDefault();
   try{bz.setPointerCapture(e.pointerId)}catch(x){}
   const p=norm(e),canLive=S.scr.liveInput!==false;
+  scrPendingMove=null;
   scrPtr={x:p.x,y:p.y,cx:p.cx,cy:p.cy,t:Date.now(),id:e.pointerId,moved:false,lastMoveT:0,sentDown:canLive};
-  if(canLive)sendScreenInput({type:'down',x:p.x,y:p.y},true).then(r=>{if(scrPtr&&scrPtr.id===e.pointerId&&(!r||!r.live_drag))scrPtr.sentDown=false});
+  if(canLive)sendScreenInput({type:'down',x:p.x,y:p.y},true).then(r=>{if(scrPtr&&scrPtr.id===e.pointerId&&r&&r.live_drag===false)scrPtr.sentDown=false});
  });
  bz.addEventListener('pointermove',e=>{
   if(!scrPtr||scrPtr.id!==e.pointerId)return;
   const p=norm(e),dist=Math.hypot(p.cx-scrPtr.cx,p.cy-scrPtr.cy);
   if(dist>=4)scrPtr.moved=true;
-  if(!scrPtr.sentDown||S.scr.liveInput!==true)return;
-  const now=Date.now();
-  if(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1){
-   if(now-scrPtr.lastMoveT<9)return;
-   scrPtr.lastMoveT=now;
-   sendScreenInput({type:'move',x:p.x,y:p.y},true);
-   return;
+  if(!scrPtr.sentDown||S.scr.liveInput===false)return;
+  scrPendingMove=p;
+  const now=performance.now(),minGap=(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1)?8:18;
+  if(now-scrPtr.lastMoveT>=minGap&&(!scrMoveBusy||(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1))){
+   flushPendingMove();
+  }else if(!scrMoveRaf){
+   scrMoveRaf=requestAnimationFrame(flushPendingMove);
   }
-  if(scrMoveBusy||now-scrPtr.lastMoveT<28)return;
-  scrPtr.lastMoveT=now;
-  scrMoveBusy=true;
-  sendScreenInput({type:'move',x:p.x,y:p.y},true).finally(()=>{scrMoveBusy=false});
  });
  const finishPtr=e=>{
   if(!scrPtr||scrPtr.id!==e.pointerId)return;
   const end=norm(e),dt=Date.now()-scrPtr.t,dist=Math.hypot(end.cx-scrPtr.cx,end.cy-scrPtr.cy),st=scrPtr;
+  if(st.sentDown&&S.scr.liveInput!==false&&scrPendingMove)flushPendingMove();
+  else{if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}scrPendingMove=null}
   scrPtr=null;
-  if(st.sentDown&&S.scr.liveInput===true){
+  if(st.sentDown&&S.scr.liveInput!==false){
    if(!st.moved)showTapDot(end.x,end.y,end.cx,end.cy);
    sendScreenInput({type:'up',x:end.x,y:end.y},false);
   }else if(dist<10){
@@ -8545,14 +8738,14 @@ function bindScreenEvents(){
   }
  };
  bz.addEventListener('pointerup',finishPtr);
- bz.addEventListener('pointercancel',e=>{if(scrPtr&&scrPtr.id===e.pointerId&&scrPtr.sentDown&&S.scr.liveInput===true){const end=norm(e);sendScreenInput({type:'up',x:end.x,y:end.y},true)}scrPtr=null});
+ bz.addEventListener('pointercancel',e=>{if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}scrPendingMove=null;if(scrPtr&&scrPtr.id===e.pointerId&&scrPtr.sentDown&&S.scr.liveInput!==false){const end=norm(e);sendScreenInput({type:'up',x:end.x,y:end.y},true)}scrPtr=null});
  bz.addEventListener('wheel',e=>{if(!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;e.preventDefault();scrWheelDy+=e.deltaY;clearTimeout(scrWheelT);
   scrWheelT=setTimeout(()=>{const d=scrWheelDy;scrWheelDy=0;if(Math.abs(d)<4)return;const down=d>0;sendScreenInput({type:'swipe',x1:.5,y1:down?.68:.32,x2:.5,y2:down?.32:.68,ms:180},false)},85)},{passive:false});
  if(im){
   im.addEventListener('load',()=>{markScrFrame(im.naturalWidth,im.naturalHeight)});
-  im.addEventListener('error',()=>{im.setAttribute('src','');S.scr.streamMode='';if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
-   clearTimeout(S.scr.retryT);const d=Math.min(4000,900*(++S.scr.errN));
-   S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}});
+  im.addEventListener('error',()=>{im.setAttribute('src','');S.scr.streamMode='';S.scr.boundEl=null;if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
+   S.scr.errN++;S.scr.consecFails++;updateScreenOverlays();
+   if(S.scr.consecFails<5){clearTimeout(S.scr.retryT);const d=Math.min(4000,900*S.scr.errN);S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}}});
  }
 }
 const acts={
@@ -8564,7 +8757,7 @@ const acts={
  eye:()=>{S.edit.show=!S.edit.show;render()},
  web:d=>{S.edit.web=d.v;render()},
  gen:()=>{S.edit.pw=genPw();S.edit.show=true;render();toast('Password generated - write it down before saving')},
- pick:()=>openPick('/storage/emulated/0').then(()=>{}),
+ pick:()=>openPick(S.info.internal||'/storage/emulated/0').then(()=>{}),
  go:d=>openPick(d.p,S.pick&&S.pick.mode),
  addp:d=>addFolder(d.p),
  donepick:()=>{S._anim=true;S.pick=null;render()},
@@ -8589,7 +8782,7 @@ const acts={
    else if(c.fn==='svcstop'){S.svcBusy[c.arg.id]=true;render();try{const r=await api('/api/service',{id:c.arg.id,act:'stop'});toast((c.arg.id==='smb'?'SMB server':'Web page')+' stopped');await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy[c.arg.id];render()}}
    else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='mvgo'){try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths});toast('Started: '+r.n+' movie'+(r.n===1?'':'s'));await loadMovies()}catch(x){render();toast(x.message,true)}}},
- mvpick:()=>openPick(S.mv.folder||'/storage/emulated/0','movies'),
+ mvpick:()=>openPick(S.mv.folder||S.info.internal||'/storage/emulated/0','movies'),
  usemv:d=>{S.mv.folder=d.p;S.pick=null;render()},
  mvcheck:async()=>{try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;await loadMovies()}catch(x){toast(x.message,true)}},
  mvtoggle:d=>{S.mv.sel[d.p]=!S.mv.sel[d.p];render()},
@@ -8627,25 +8820,25 @@ const acts={
  termlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.term.unlocked=false;S.scr.unlocked=false;S.term.job=null;clearTimeout(S.term.poll);render()},
  scrunlock:async()=>{try{await api('/api/term-unlock',{password:S.scr.pw});S.scr.pw='';S.scr.loaded=false;S.term.loaded=false;await loadScreenInfo()}catch(x){S.scr.pw='';render();toast(x.message,true)}},
  scrlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()},
- scrretry:()=>{S.scr.loaded=false;S.scr.err='';S.scr.hasFrame=false;loadScreenInfo();render()},
- scrpause:()=>{S.scr.paused=!S.scr.paused;if(S.scr.paused)stopScreenStream(true);render()},
+ scrretry:()=>{S.scr.err='';S.scr.consecFails=0;S.scr.errN=0;S.scr.binErr='';S.scr.hasFrame=false;if($('#scrstage')){updateScreenOverlays();loadScreenInfo(true);syncStreamSrc(true)}else{S.scr.loaded=false;loadScreenInfo();render()}},
+ scrpause:()=>{S.scr.paused=!S.scr.paused;if(S.scr.paused)stopScreenStream(true);else{S.scr.consecFails=0;S.scr.errN=0}if($('#scrstage')){syncScrUi();syncStreamSrc(true)}else render()},
  scrsub:d=>{if(d.v!=='cfg')stopScreenStream(true);S.scr.subtab=d.v;if(d.v==='logs')loadScreenLogs();if(d.v==='rec')loadScreenRecordings();render()},
- scrsrc:d=>{S.scr.source=d.v;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrsz:d=>{S.scr.size=d.v;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrfps:d=>{S.scr.fps=Number(d.v);saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrbps:d=>{S.scr.bitrate=Number(d.v);saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrcodec:d=>{S.scr.codec=d.v;S.scr.mode=d.v==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrpreset:d=>{const p=SCR_PRESETS[d.v];if(!p)return;Object.assign(S.scr,p);S.scr.mode='auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
- scrretryh264:()=>{S.scr.runtimeFallback='';S.scr.binErr='';S.scr.hasFrame=false;S.scr.codec='auto';S.scr.mode='auto';saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrsrc:d=>{S.scr.source=d.v;S.scr.consecFails=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrsz:d=>{S.scr.size=d.v;S.scr.consecFails=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrfps:d=>{S.scr.fps=Number(d.v);S.scr.consecFails=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrbps:d=>{S.scr.bitrate=Number(d.v);S.scr.consecFails=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrcodec:d=>{S.scr.codec=d.v;S.scr.mode=d.v==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.consecFails=0;S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrpreset:d=>{const p=SCR_PRESETS[d.v];if(!p)return;Object.assign(S.scr,p);S.scr.mode='auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.consecFails=0;S.scr.wcWarned=false;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrretryh264:()=>{S.scr.runtimeFallback='';S.scr.binErr='';S.scr.consecFails=0;S.scr.hasFrame=false;S.scr.codec='auto';S.scr.mode='auto';saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
  scrdiag:()=>loadScreenDiag(),
  scradb:async()=>{if(S.scr.adbBusy)return;S.scr.adbBusy=true;const en=!S.scr.adb5555;syncScrUi();try{const r=await api('/api/screen/adb',{enable:en},6000);S.scr.adb5555=!!r.adb5555;toast(S.scr.adb5555?'ADB :5555 enabled':'ADB :5555 disabled')}catch(x){toast(x.message,true)}finally{S.scr.adbBusy=false;if($('#scrstage'))syncScrUi();else render()}},
- scrtog:d=>{const k=d.k;S.scr[k]=!S.scr[k];saveScreenCfg(k==='screenOff');if($('#scrstage'))syncScrUi();else render()},
+ scrtog:d=>{const k=d.k;S.scr[k]=!S.scr[k];if(k==='screenOff')S.scr.consecFails=0;saveScreenCfg(k==='screenOff');if($('#scrstage'))syncScrUi();else render()},
  scrsnap:async()=>{if(S.scr.snapBusy)return;S.scr.snapBusy=true;if($('#scrstage'))syncScrUi();else render();try{const r=await api('/api/screen/snapshot',{});toast('Saved '+r.name);await loadScreenRecordings()}catch(x){toast(x.message,true)}finally{S.scr.snapBusy=false;if($('#scrstage'))syncScrUi();else render()}},
  scrdel:async d=>{try{await api('/api/screen/delete-capture',{name:d.n});toast('Deleted '+d.n);await loadScreenRecordings()}catch(x){toast(x.message,true)}},
  scrlogref:()=>loadScreenLogs(),
  scrrecref:()=>loadScreenRecordings(),
- scrq:d=>{S.scr.q=d.v;try{localStorage.setItem('a30s_scr_q',d.v)}catch(e){}if($('#scrstage'))syncScrUi();else render();syncStreamSrc(true)},
- scrmode:()=>{const order=['auto','gpu','mjpeg'];const cur=order.indexOf(S.scr.codec);const next=order[(cur+1)%order.length];S.scr.codec=next;S.scr.mode=next==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrq:d=>{S.scr.q=d.v;S.scr.consecFails=0;try{localStorage.setItem('a30s_scr_q',d.v)}catch(e){}if($('#scrstage'))syncScrUi();else render();syncStreamSrc(true)},
+ scrmode:()=>{const order=['auto','gpu','mjpeg'];const cur=order.indexOf(S.scr.codec);const next=order[(cur+1)%order.length];S.scr.codec=next;S.scr.mode=next==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.consecFails=0;S.scr.errN=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
  scrfull:()=>{toggleScreenFull()},
  scrfit:()=>{S.scr.fit=!S.scr.fit;const bz=$('#scrbox');if(bz){bz.classList.toggle('fit',S.scr.fit);const b=document.querySelector('[data-act=scrfit]');if(b)b.textContent=S.scr.fit?'Full height':'Fit window'}else render()},
  scrkey:d=>{sendScreenInput({type:'key',key:d.k})},
@@ -8700,7 +8893,11 @@ document.addEventListener('paste',e=>{
   const t=(e.clipboardData||window.clipboardData)&&((e.clipboardData||window.clipboardData).getData('text')||'');
   if(t){e.preventDefault();sendScreenInput({type:'text',text:t.slice(0,300)},false);toast('Pasted to phone')}
  }});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stopScreenStream(true);else if(S.tab==='screen')loadScreenInfo(true)});
+document.addEventListener('visibilitychange',()=>{
+ const c=S.scr;clearTimeout(c.hideT);
+ if(document.hidden){c.hideT=setTimeout(()=>{if(document.hidden)stopScreenStream(true)},1500)}
+ else if(S.tab==='screen'){loadScreenInfo(true);syncStreamSrc(false)}
+});
 window.addEventListener('pagehide',()=>stopScreenStream(true));
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme)}catch(e){}
 loadAll();
@@ -8708,15 +8905,44 @@ loadAll();
 """
 
 
+def _best_internal_dir():
+    c = cfg()
+    cands = [
+        c.get("share_path") or "",
+        STORAGE + "/emulated/0",
+        "/mnt/pass_through/0/emulated/0",
+        "/mnt/user/0/emulated/0",
+        "/mnt/runtime/full/emulated/0",
+        "/mnt/runtime/write/emulated/0",
+        "/data/media/0",
+    ]
+    for cand in cands:
+        if cand and _has_real_internal_entries(cand):
+            return cand
+    for cand in cands:
+        if cand and _has_entries(cand):
+            return cand
+    return c.get("share_path") or (STORAGE + "/emulated/0")
+
+
 def api_ls(q):
     p = clean_folder((q.get("path") or [STORAGE])[0] or STORAGE)
+    if p == STORAGE + "/emulated/0" and not _has_real_internal_entries(p):
+        alt = _best_internal_dir()
+        if alt and os.path.isdir(alt):
+            p = alt
     try:
         dirs = sorted((n for n in os.listdir(p)
                        if not n.startswith(".") and n != "self" and os.path.isdir(os.path.join(p, n))),
                       key=str.lower)
     except OSError:
         dirs = []
-    return {"path": p, "parent": os.path.dirname(p) if p != STORAGE else None, "dirs": dirs}
+    if p == STORAGE and not dirs:
+        dirs = ["emulated"] + [os.path.basename(sp) for sp in sd_paths() if os.path.basename(sp)]
+    parent = os.path.dirname(p)
+    if p == STORAGE or not _in_allowed_storage(parent):
+        parent = None
+    return {"path": p, "parent": parent, "dirs": dirs}
 
 
 def smb_port():
@@ -8738,7 +8964,7 @@ def api_info(host):
     shares = [c.get("share", "a30s")] + ([c.get("sd_share", "sdcard")] if sd else [])
     return {"main": c["user"], "server": c.get("server_name", ""), "host": host, "smb_port": smb_port(),
             "web_port": c.get("web_port", 8080), "web_up": port_ok(c.get("web_port", 8080)),
-            "shares": shares, "sd": sd, "version": c.get("version", ""), "rev": c.get("rev", ""),
+            "shares": shares, "internal": _best_internal_dir(), "sd": sd, "version": c.get("version", ""), "rev": c.get("rev", ""),
             "lockdown": lockdown_reason(), "mode": get_mode(), "web": web_info(),
             "wake": wakelock_state(),
             "term": {"enabled": term_enabled()}}
@@ -9415,7 +9641,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3102" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3103" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -9814,7 +10040,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3102)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3103)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10146,6 +10372,7 @@ cmd_web() {
             check_login_text || return 1
             check_root || return 1
             mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null
+            fix_share_path || return 1
             svc_clear_stopped web
             svc_hold web
             start_web; rc=$?
@@ -10415,7 +10642,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3102)"
+    echo " RootSMB Doctor  (v31 / rev 3103)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10439,7 +10666,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3102" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3103" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi
