@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3104
+# smb-rev: 3105
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -2697,6 +2697,13 @@ def sys_env():
     e = dict(os.environ)
     e.pop("LD_LIBRARY_PATH", None)
     e.pop("LD_PRELOAD", None)
+    path = e.get("PATH") or ""
+    for bp in ("/system/bin", "/system/xbin", "/vendor/bin"):
+        if bp not in path:
+            path = (path + ":" + bp) if path else bp
+    e["PATH"] = path
+    e.setdefault("ANDROID_ROOT", "/system")
+    e.setdefault("ANDROID_DATA", "/data")
     return e
 
 
@@ -3207,13 +3214,12 @@ def agent_env(apk):
 
 def screen_awake(force=False):
     now = time.time()
-    # Avoid synchronous dumpsys power stalls in frame hot loops (use 12s cache while actively streaming).
-    cache_ttl = 12.0 if SCREEN_STATE.get("procs") else 4.0
+    # Avoid synchronous dumpsys power stalls in frame hot loops (use 15s cache while actively streaming).
+    cache_ttl = 15.0 if SCREEN_STATE.get("procs") else 5.0
     if not force and SCREEN_STATE["awake_at"] > 0.0 and (now - SCREEN_STATE["awake_at"]) < cache_ttl:
         return SCREEN_STATE["awake"]
 
     sysfs_saw_on = False
-    sysfs_saw_zero = False
     try:
         dirs = []
         if os.path.isdir("/sys/class/backlight"):
@@ -3235,15 +3241,11 @@ def screen_awake(force=False):
                     if os.path.isfile(bp):
                         with open(bp) as f:
                             val = f.read().strip()
-                        if val.isdigit():
-                            if int(val) > 0:
-                                sysfs_saw_on = True
-                                break
-                            node_off = True
+                        if val.isdigit() and int(val) > 0:
+                            sysfs_saw_on = True
+                            break
             if sysfs_saw_on:
                 break
-            if node_off:
-                sysfs_saw_zero = True
     except OSError:
         pass
     if sysfs_saw_on:
@@ -3252,10 +3254,10 @@ def screen_awake(force=False):
         return True
 
     awake = None
-    ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.5)
+    ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.0)
     if ok and out:
         low = out.lower()
-        # Check explicit wakefulness state first so auxiliary AOD/display sub-blocks never cause false sleep.
+        # Check explicit global wakefulness state first so auxiliary displays/AOD never cause false sleep.
         m_wake = re.search(r"\b(?:m)?wakefulness=(awake|asleep|dozing)\b", low)
         if m_wake:
             awake = (m_wake.group(1) == "awake")
@@ -3269,19 +3271,15 @@ def screen_awake(force=False):
         if awake is None:
             if ("mwakefulness=asleep" in low or "mwakefulness=dozing" in low
                     or "wakefulness=asleep" in low or "wakefulness=dozing" in low
-                    or "display power: state=off" in low or "display power: state=doze" in low
-                    or "mscreenon=false" in low or "interactive=false" in low):
+                    or "display power: state=off" in low or "display power: state=doze" in low):
                 awake = False
             elif ("mwakefulness=awake" in low or "wakefulness=awake" in low
                   or "display power: state=on" in low or "mscreenon=true" in low
                   or "interactive=true" in low or "screenstate=on" in low):
                 awake = True
     if awake is None:
-        # Never let an auxiliary sysfs=0 override a non-sleeping dumpsys output; only use it if dumpsys failed completely.
-        if not ok and sysfs_saw_zero:
-            awake = False
-        else:
-            awake = SCREEN_STATE["awake"]
+        # Never infer sleep from missing dumpsys or auxiliary backlight sysfs nodes; preserve last known state.
+        awake = SCREEN_STATE["awake"]
     SCREEN_STATE["awake"] = awake
     SCREEN_STATE["awake_at"] = now
     return awake
@@ -3451,15 +3449,18 @@ def _screen_device_props():
     if cached:
         return cached
     model, release, sdk = "Android", "", 29
-    ok_m, out_m = run(["/system/bin/getprop", "ro.product.model"], env=sys_env(), timeout=2.0)
-    if ok_m and out_m.strip():
-        model = out_m.strip()
-    ok_r, out_r = run(["/system/bin/getprop", "ro.build.version.release"], env=sys_env(), timeout=2.0)
-    if ok_r and out_r.strip():
-        release = out_r.strip()
-    ok_s, out_s = run(["/system/bin/getprop", "ro.build.version.sdk"], env=sys_env(), timeout=2.0)
-    if ok_s and out_s.strip().isdigit():
-        sdk = int(out_s.strip())
+    ok, out = run(
+        ["/system/bin/sh", "-c", "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk"],
+        env=sys_env(), timeout=1.8,
+    )
+    if ok and out:
+        lines = out.splitlines()
+        if len(lines) >= 1 and lines[0].strip():
+            model = lines[0].strip()
+        if len(lines) >= 2 and lines[1].strip():
+            release = lines[1].strip()
+        if len(lines) >= 3 and lines[2].strip().isdigit():
+            sdk = int(lines[2].strip())
     info = {"model": model, "release": release, "sdk": sdk, "camera_supported": sdk >= 31}
     SCREEN_STATE["dev"] = info
     return info
@@ -3588,13 +3589,15 @@ def api_screen_info(key, fast=False):
     unlocked = enabled and term_left(key) > 0
     if unlocked:
         _prewarm_input_agent()
-    awake = screen_awake(force=False) if unlocked else True
-    if fast and SCREEN_STATE["geo_at"] > 0.0:
+    active_procs = bool(SCREEN_STATE.get("procs"))
+    if fast or active_procs:
+        awake = screen_awake(force=False) if unlocked else True
         w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
-    elif unlocked:
-        w, h, rot = screen_dims(force=(SCREEN_STATE["geo_at"] == 0.0))
+        if SCREEN_STATE["geo_at"] == 0.0 and unlocked:
+            w, h, rot = screen_dims(force=True)
     else:
-        w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
+        awake = screen_awake(force=False) if unlocked else True
+        w, h, rot = screen_dims(force=(SCREEN_STATE["geo_at"] == 0.0)) if unlocked else (SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"])
     apk = screen_apk()
     gpu_ok = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
     ff = screen_ffmpeg()
@@ -4007,7 +4010,7 @@ def _resolve_stream_params(q_name, scfg, override=None):
 def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, binary, ws_lock=None, r_cli=None):
     """Tier 1: Hardware MediaCodec H.264 (RSH1) or GPU ImageReader JPEG (RSM1) via ScreenAgent."""
     use_bin = bool(binary or ws_lock is not None)
-    req_codec = "jpeg" if (not use_bin or sparams["codec"] == "gpu") else ("h264" if sparams["codec"] == "h264" else "auto")
+    req_codec = "jpeg" if (not use_bin or sparams["codec"] in ("gpu", "mjpeg")) else ("h264" if sparams["codec"] == "h264" else "auto")
     SCREEN_STATE["engine"] = "h264-hw" if req_codec in ("auto", "h264") else "gpu"
     SCREEN_STATE["bridge"] = ""
     SCREEN_STATE["enc"] = ""
@@ -4064,7 +4067,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
                 stat_at = now
                 stat_frames = 0
                 stat_bytes = 0
-            if now - last_awake_chk >= 5.0 and not sparams.get("screen_off"):
+            if now - last_awake_chk >= 10.0 and not sparams.get("screen_off"):
                 last_awake_chk = now
                 if not screen_awake(force=False):
                     return "sleep"
@@ -4083,7 +4086,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
             if not rlist:
                 if proc.poll() is not None:
                     break
-                if frames_sent == 0 and (now - started_at) >= 3.5:
+                if frames_sent == 0 and (now - started_at) >= 4.2:
                     SCREEN_STATE["last_err"] = err_info.get("last") or "Agent timed out waiting for first frame"
                     break
                 if frames_sent == 0 and not initial_sent and req_codec == "jpeg" and (now - started_at) >= (0.35 if err_info["ready"] else 0.90):
@@ -4091,6 +4094,8 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
                     try:
                         ctype0, data0 = _capture_single_frame(ff, q_name)
                         _send_stream_frame(handler, use_bin, ctype0, data0, ws_lock=ws_lock)
+                        frames_sent += 1
+                        stat_frames += 1
                         stat_bytes += len(data0)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return "sock"
@@ -4504,8 +4509,7 @@ def stream_screen(handler, key, q_name, binary=False, cg=0, override=None):
         apk = screen_apk()
         ff = screen_ffmpeg()
         has_sr = os.path.exists("/system/bin/screenrecord")
-        want_mjpeg_only = sparams["codec"] == "mjpeg"
-        use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0) and not want_mjpeg_only
+        use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
         use_sr = bool(ff and has_sr)
         use_custom_size = True
         sent_boot = False
@@ -4622,9 +4626,9 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
 
-        # Wait up to 3.6s for BOTH ftyp+moov init AND first moof keyframe before committing HTTP 200.
+        # Wait up to 4.4s for BOTH ftyp+moov init AND first moof keyframe before committing HTTP 200.
         first_chunk = bytearray()
-        deadline = time.time() + 3.6
+        deadline = time.time() + 4.4
         while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
             rl, _, _ = select.select([fd, r_wake], [], [], 0.15)
             if r_wake in rl:
@@ -4647,13 +4651,15 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
             elif proc.poll() is not None:
                 break
 
+        if SCREEN_STATE["gen"] != my_gen:
+            return
         first_bytes = bytes(first_chunk)
         if not first_bytes or b"moov" not in first_bytes or b"moof" not in first_bytes:
             rc = proc.poll()
             msg = err_info["last"] or ("header only (no H.264 frames)" if first_bytes else ("exit %s" % rc if rc is not None else "no data"))
             SCREEN_STATE["note"] = msg
             SCREEN_STATE["last_err"] = msg
-            SCREEN_STATE["mse_failed_until"] = time.time() + 30.0
+            SCREEN_STATE["mse_failed_until"] = time.time() + 15.0
             if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
                 if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
                     SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
@@ -4867,7 +4873,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
             os.set_blocking(fd, False)
 
             first_chunk = bytearray()
-            deadline = time.time() + 3.6
+            deadline = time.time() + 4.4
             while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
                 rl, _, _ = select.select([fd, r_wake, r_cli], [], [], 0.15)
                 if r_wake in rl or r_cli in rl:
@@ -4890,13 +4896,15 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
                 elif proc.poll() is not None:
                     break
 
+            if SCREEN_STATE["gen"] != my_gen:
+                return
             first_bytes = bytes(first_chunk)
             if not first_bytes or b"moov" not in first_bytes or b"moof" not in first_bytes:
                 rc = proc.poll()
                 msg = err_info["last"] or ("header only (no H.264 frames)" if first_bytes else ("exit %s" % rc if rc is not None else "no data"))
                 SCREEN_STATE["note"] = msg
                 SCREEN_STATE["last_err"] = msg
-                SCREEN_STATE["mse_failed_until"] = time.time() + 30.0
+                SCREEN_STATE["mse_failed_until"] = time.time() + 15.0
                 if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
                     if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
                         SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
@@ -4969,7 +4977,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
             if not _ws_handshake(handler):
                 return
             _start_ws_reader(handler, ws_lock, w_cli)
-            use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0) and sparams["codec"] != "mjpeg"
+            use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
             use_sr = bool(ff and os.path.exists("/system/bin/screenrecord"))
             while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
                 rw_chk, _, _ = select.select([r_wake, r_cli], [], [], 0.0)
@@ -4992,11 +5000,16 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
                     continue
                 # Tier 4 final fallback: single-frame capture over binary WS packets
                 SCREEN_STATE["engine"] = "raw" if ff else "png"
-                ctypes, data = _capture_single_frame(ff, q_name)
-                fw, fh, _ = _fast_dims()
-                pkt = _build_stream_packet(data, fw, fh, b"RSM1", 0)
-                _ws_send_frame(handler.wfile, 0x2, pkt, ws_lock)
-                rw2, _, _ = select.select([r_wake, r_cli], [], [], max(0.04, 1.0 / max(5, sparams["fps"])))
+                try:
+                    ctypes, data = _capture_single_frame(ff, q_name)
+                    fw, fh, _ = _fast_dims()
+                    pkt = _build_stream_packet(data, fw, fh, b"RSM1", 0)
+                    _ws_send_frame(handler.wfile, 0x2, pkt, ws_lock)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                except Exception:
+                    pass
+                rw2, _, _ = select.select([r_wake, r_cli], [], [], max(0.05, 1.0 / max(5, sparams["fps"])))
                 if rw2:
                     return
     except (BrokenPipeError, ConnectionResetError, OSError):
@@ -5241,7 +5254,7 @@ def _ensure_input_proc_locked(allow_spawn=True):
                 _kill_proc_tree(p_try)
         if last_err:
             SCREEN_STATE["last_err"] = last_err
-        INPUT_AGENT["dead_until"] = time.time() + 5.0
+        INPUT_AGENT["dead_until"] = time.time() + 2.0
         return None
     return proc
 
@@ -7705,7 +7718,7 @@ function stopScreenStream(notify,sendStop){
  c.fpsActual=0;c.fpsN=0;c.fpsT=0;c.kbps=0;c.bytesWin=0;c.bytesT=0;
  if(c.vidWs){try{c.vidWs.onopen=c.vidWs.onmessage=c.vidWs.onerror=c.vidWs.onclose=null;c.vidWs.close()}catch(e){}c.vidWs=null}
  if(c.abortCtrl){try{c.abortCtrl.abort()}catch(e){}c.abortCtrl=null}
- if(im&&im.getAttribute('src'))im.setAttribute('src','');
+ if(im&&im.hasAttribute('src'))im.removeAttribute('src');
  if(notify)closeCtrlWs();
  if(notify&&wasActive&&sendStop!==false){
   const body=JSON.stringify({cg:prevGen});
@@ -7934,9 +7947,16 @@ async function startMseStream(gen){
    updateScreenOverlays();
    syncStreamSrc(true);
   }
- },4500);
- let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),syncedFirst=false;
- let sawMoof=false;
+ },6500);
+ let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),mediaBuf=new Uint8Array(0),syncedFirst=false;
+ let sawMoof=false,mseBroken=false;
+ const failMseNow=()=>{
+  if(mseBroken||c.gen!==gen)return;
+  mseBroken=true;
+  c.mseFails++;
+  c.runtimeFallback='gpu';
+  syncStreamSrc(true);
+ };
  const tuneMseSync=()=>{
   if(!initDone||!vid||!vid.buffered||!vid.buffered.length)return;
   const start=vid.buffered.start(0),end=vid.buffered.end(vid.buffered.length-1);
@@ -7961,7 +7981,7 @@ async function startMseStream(gen){
   }
  };
  const flushQ=()=>{
-  if(!sb||sb.updating||!ms||ms.readyState!=='open')return;
+  if(mseBroken||!sb||sb.updating||!ms||ms.readyState!=='open')return;
   if(queue.length>0){
    const next=queue.length===1?queue.shift():concatU8(queue.splice(0,queue.length));
    try{sb.appendBuffer(next)}catch(err){
@@ -7969,16 +7989,59 @@ async function startMseStream(gen){
      queue.unshift(next);
      try{if(vid.buffered.length>0&&vid.currentTime>vid.buffered.start(0)+0.5)sb.remove(0,vid.currentTime-0.3)}catch(e){}
     }else{
-     c.mseFails++;
-     if(c.gen===gen&&c.mseFails>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}
+     failMseNow();
     }
    }
   }else{
    tuneMseSync();
   }
  };
+ const pushMediaBytes=raw=>{
+  if(!raw||!raw.length||mseBroken||rotated)return;
+  const nb=new Uint8Array(mediaBuf.length+raw.length);
+  nb.set(mediaBuf,0);nb.set(raw,mediaBuf.length);mediaBuf=nb;
+  let off=0;
+  while(off+8<=mediaBuf.length){
+   const sz1=((mediaBuf[off]<<24)|(mediaBuf[off+1]<<16)|(mediaBuf[off+2]<<8)|mediaBuf[off+3])>>>0;
+   if(sz1<8||sz1>8388608){mediaBuf=new Uint8Array(0);failMseNow();return}
+   const tp1=String.fromCharCode(mediaBuf[off+4],mediaBuf[off+5],mediaBuf[off+6],mediaBuf[off+7]);
+   if(tp1==='ftyp'||tp1==='moov'){
+    rotated=true;
+    mediaBuf=new Uint8Array(0);
+    clearTimeout(c.retryT);c.retryT=setTimeout(()=>syncStreamSrc(true),30);
+    return;
+   }
+   if(tp1==='moof'){
+    if(off+sz1+8>mediaBuf.length)break;
+    const mdatOff=off+sz1;
+    const sz2=((mediaBuf[mdatOff]<<24)|(mediaBuf[mdatOff+1]<<16)|(mediaBuf[mdatOff+2]<<8)|mediaBuf[mdatOff+3])>>>0;
+    const tp2=String.fromCharCode(mediaBuf[mdatOff+4],mediaBuf[mdatOff+5],mediaBuf[mdatOff+6],mediaBuf[mdatOff+7]);
+    if(tp2==='mdat'){
+     if(sz2<8||sz2>16777216){mediaBuf=new Uint8Array(0);failMseNow();return}
+     if(mdatOff+sz2>mediaBuf.length)break;
+     sawMoof=true;
+     const seg=mediaBuf.slice(off,mdatOff+sz2);
+     if(queue.length>12){
+      if(hasMoofKeyframe(seg)){queue.length=0}
+      else{
+       let kIdx=-1;
+       for(let i=queue.length-1;i>=0;i--){if(hasMoofKeyframe(queue[i])){kIdx=i;break}}
+       if(kIdx>0)queue.splice(0,kIdx);
+      }
+     }
+     queue.push(seg);
+     off=mdatOff+sz2;
+     continue;
+    }
+   }
+   if(off+sz1>mediaBuf.length)break;
+   queue.push(mediaBuf.slice(off,off+sz1));
+   off+=sz1;
+  }
+  if(off>0)mediaBuf=mediaBuf.slice(off);
+ };
  const onMseChunk=value=>{
-  if(!value||!value.length||c.gen!==gen||rotated)return;
+  if(!value||!value.length||c.gen!==gen||rotated||mseBroken)return;
   addScrBytes(value.length);
   if(hasBoxMoof(value))sawMoof=true;
   if(!initDone){
@@ -7996,24 +8059,14 @@ async function startMseStream(gen){
    sb=ms.addSourceBuffer(mime);
    sb.mode='segments';
    sb.addEventListener('updateend',flushQ);
-   sb.addEventListener('error',()=>{c.mseFails++;if(c.gen===gen&&c.mseFails>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}});
+   sb.addEventListener('error',failMseNow);
    initDone=true;
    queue.push(initSeg);
-   if(rest&&rest.length){if(hasBoxMoof(rest))sawMoof=true;queue.push(rest);}
+   if(rest&&rest.length){pushMediaBytes(rest)}
    flushQ();
    try{vid.play().catch(()=>{})}catch(e){}
   }else{
-   if(findFtypOffset(value)>=0){
-    rotated=true;
-    clearTimeout(c.retryT);c.retryT=setTimeout(()=>syncStreamSrc(true),30);return;
-   }
-   if(queue.length>10){
-    let kIdx=-1;
-    for(let i=queue.length-1;i>=0;i--){if(hasMoofKeyframe(queue[i])){kIdx=i;break}}
-    if(kIdx>0)queue.splice(0,kIdx);
-   }
-   if(queue.length>8&&hasMoofKeyframe(value))queue.length=0;
-   queue.push(value);
+   pushMediaBytes(value);
    flushQ();
   }
  };
@@ -8042,6 +8095,7 @@ async function startMseStream(gen){
   ms=new MediaSource();
   const objUrl=URL.createObjectURL(ms);
   c.mseObjUrl=objUrl;
+  vid.onloadedmetadata=()=>{try{vid.play().catch(()=>{})}catch(e){}};
   vid.src=objUrl;
   await new Promise((res,rej)=>{
    const to=setTimeout(()=>rej(new Error('MSE open timeout')),3000);
@@ -8075,6 +8129,7 @@ async function startMseStream(gen){
        if(m&&m.type==='err'){
         c.binErr=m.msg||'H.264 MSE unavailable';
         agentErr=m.fallback||'gpu';
+        try{ws.close()}catch(e){}
         rej(new Error('MSE_AGENT_ERR:'+agentErr));
        }
        return;
@@ -8082,14 +8137,14 @@ async function startMseStream(gen){
       if(!(ev.data instanceof ArrayBuffer))return;
       gotChunk=true;
       try{onMseChunk(new Uint8Array(ev.data))}catch(err){rej(err)}
-      if(rotated)res();
+      if(rotated||mseBroken)res();
      };
      ws.onerror=()=>{
       if(!gotChunk&&!agentErr)rej(new Error('WS_FALLBACK'));
      };
      ws.onclose=()=>{
       if(c.vidWs===ws){c.vidWs=null;if(c.vidTransport==='ws')c.vidTransport='';}
-      if(agentErr)return;
+      if(agentErr||mseBroken)return;
       if(!opened||!gotChunk)rej(new Error('WS_FALLBACK'));
       else if(!sawMoof&&!c.hasFrame&&!rotated)rej(new Error('MSE_AGENT_ERR:gpu'));
       else res();
@@ -8107,7 +8162,7 @@ async function startMseStream(gen){
     if(c.gen!==gen)return;
    }
   }
-  if(!usedWs&&c.gen===gen){
+  if(!usedWs&&c.gen===gen&&!mseBroken){
    c.vidTransport='http';
    const resp=await fetch('/api/screen/mp4?'+scrStreamQuery()+'&cg='+gen,{signal:ac.signal,cache:'no-store'});
    if(c.gen!==gen)return;
@@ -8115,25 +8170,23 @@ async function startMseStream(gen){
    if(resp.status===403){stopScreenStream(false);loadScreenInfo();return}
    if(!resp.ok||!resp.body)throw new Error('HTTP '+resp.status);
    const reader=resp.body.getReader();
-   while(c.gen===gen&&!rotated){
+   while(c.gen===gen&&!rotated&&!mseBroken){
     const {done,value}=await reader.read();
     if(done||c.gen!==gen)break;
     onMseChunk(value);
    }
-   if(c.gen===gen&&!rotated&&!sawMoof&&!c.hasFrame)throw new Error('MSE_AGENT_ERR:gpu');
+   if(c.gen===gen&&!rotated&&!mseBroken&&!sawMoof&&!c.hasFrame)throw new Error('MSE_AGENT_ERR:gpu');
   }
  }catch(e){
   if(e&&e.name==='AbortError')return;
   c.mseFails++;
-  if(c.gen===gen){
-   if(c.mseFails>=2||/MSE_AGENT_ERR|HTTP 503|HTTP 400|Unsupported MSE|Invalid fMP4/.test(String(e&&e.message||''))){
-    c.runtimeFallback='gpu';
-    syncStreamSrc(true);
-    return;
-   }
+  if(c.gen===gen&&!mseBroken){
+   c.runtimeFallback='gpu';
+   syncStreamSrc(true);
+   return;
   }
  }
- if(c.gen===gen){
+ if(c.gen===gen&&!mseBroken){
   clearTimeout(c.binWatchT);c.binWatchT=null;
   clearInterval(c.msePlayT);c.msePlayT=null;
   clearInterval(c.mseVidTimer);c.mseVidTimer=null;
@@ -8314,7 +8367,7 @@ function syncStreamSrc(force){
  const mb=document.querySelector('[data-act=scrmode]');if(mb)mb.textContent=useMse?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG';
  if(useMse){
   if(cv)cv.style.display='none';
-  if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
+  if(im){im.style.display='none';if(im.hasAttribute('src'))im.removeAttribute('src')}
   clearInterval(c.mjpegPoll);c.mjpegPoll=null;
   vid.style.display='block';
   if(!force&&c.abortCtrl&&c.boundEl===activeEl&&c.streamSig===sig&&c.streamMode==='mse')return;
@@ -8325,7 +8378,7 @@ function syncStreamSrc(force){
   startMseStream(c.gen);
  }else if(useBin){
   if(vid)vid.style.display='none';
-  if(im){im.style.display='none';if(im.getAttribute('src'))im.setAttribute('src','')}
+  if(im){im.style.display='none';if(im.hasAttribute('src'))im.removeAttribute('src')}
   clearInterval(c.mjpegPoll);c.mjpegPoll=null;
   cv.style.display='block';
   if(!force&&c.abortCtrl&&c.boundEl===activeEl&&c.streamSig===sig&&c.streamMode==='bin')return;
@@ -8434,7 +8487,7 @@ async function loadScreenDiag(){
  const c=S.scr;if(c.diagBusy)return;
  c.diagBusy=true;
  if($('#scrstage'))syncScrUi();else render();
- try{c.diag=await api('/api/screen/diag?force=1',null,8000);toast('Diagnostics updated')}
+ try{c.diag=await api('/api/screen/diag?force=1',null,12000);toast('Diagnostics updated')}
  catch(e){toast(e.message,true)}
  finally{c.diagBusy=false;if(S.tab==='screen'){if($('#scrstage'))syncScrUi();else render()}}
 }
@@ -8444,7 +8497,7 @@ async function loadScreenInfo(soft){
  c.busy=true;
  let needRender=true;
  try{
-  const r=await api('/api/screen/info'+(soft?'?fast=1':''),null,6000);
+  const r=await api('/api/screen/info'+(soft?'?fast=1':''),null,10000);
   c.loaded=true;c.enabled=r.enabled;c.unlocked=r.unlocked;c.until=Date.now()+r.seconds_left*1000;
   c.awake=r.awake;c.w=r.w||720;c.h=r.h||1560;c.gpu=!!r.gpu;c.ffmpeg=r.ffmpeg;c.engine=r.engine||'gpu';c.bridge=r.bridge||'';c.prefBridge=r.pref_bridge||'';c.enc=r.enc||'';c.note=r.note||'';c.err='';c.softErr=0;
   if(r.live_drag!==undefined&&r.live_drag!==null)c.liveInput=!!r.live_drag;
@@ -8525,7 +8578,7 @@ async function sendScreenInput(body,quiet){
   }catch(e){}
  }
  try{
-  const r=await api('/api/screen/input',body,quiet?2500:6000);
+  const r=await api('/api/screen/input',body,quiet?4000:7000);
   if(r&&r.live_drag!==undefined)S.scr.liveInput=!!r.live_drag;
   S.scr.until=Date.now()+r.seconds_left*1000;S.term.until=S.scr.until;
   const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
@@ -8861,10 +8914,16 @@ function bindScreenEvents(){
  bz.addEventListener('wheel',e=>{if(!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;e.preventDefault();scrWheelDy+=e.deltaY;clearTimeout(scrWheelT);
   scrWheelT=setTimeout(()=>{const d=scrWheelDy;scrWheelDy=0;if(Math.abs(d)<4)return;const down=d>0;sendScreenInput({type:'swipe',x1:.5,y1:down?.68:.32,x2:.5,y2:down?.32:.68,ms:180},false)},85)},{passive:false});
  if(im){
-  im.addEventListener('load',()=>{markScrFrame(im.naturalWidth,im.naturalHeight)});
-  im.addEventListener('error',()=>{im.setAttribute('src','');S.scr.streamMode='';S.scr.boundEl=null;if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
-   S.scr.errN++;S.scr.consecFails++;updateScreenOverlays();
-   if(S.scr.consecFails<5){clearTimeout(S.scr.retryT);const d=Math.min(4000,900*S.scr.errN);S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}}});
+  im.addEventListener('load',()=>{if(S.scr.streamMode==='mjpeg')markScrFrame(im.naturalWidth,im.naturalHeight)});
+  im.addEventListener('error',()=>{
+   if(S.scr.streamMode!=='mjpeg'||!im.hasAttribute('src'))return;
+   im.removeAttribute('src');
+   S.scr.streamMode='';S.scr.boundEl=null;
+   if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
+    S.scr.errN++;S.scr.consecFails++;updateScreenOverlays();
+    if(S.scr.consecFails<5){clearTimeout(S.scr.retryT);const d=Math.min(4000,900*S.scr.errN);S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}
+   }
+  });
  }
 }
 const acts={
@@ -9015,7 +9074,7 @@ document.addEventListener('paste',e=>{
 document.addEventListener('visibilitychange',()=>{
  const c=S.scr;clearTimeout(c.hideT);
  if(document.hidden){c.hideT=setTimeout(()=>{if(document.hidden)stopScreenStream(true)},1500)}
- else if(S.tab==='screen'){loadScreenInfo(true);syncStreamSrc(false)}
+ else if(S.tab==='screen'){c.consecFails=0;c.errN=0;loadScreenInfo(true);syncStreamSrc(false)}
 });
 window.addEventListener('pagehide',()=>stopScreenStream(true));
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme)}catch(e){}
@@ -9761,7 +9820,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3104" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3105" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10160,7 +10219,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3104)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3105)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10762,7 +10821,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3104)"
+    echo " RootSMB Doctor  (v31 / rev 3105)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10786,7 +10845,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3104" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3105" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi

@@ -122,7 +122,7 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("4000000"))
         assertTrue(bundled.contains("8000000"))
         assertTrue(bundled.contains("12000000"))
-        assertTrue(bundled.contains("# smb-rev: 3104"))
+        assertTrue(bundled.contains("# smb-rev: 3105"))
         assertTrue(bundled.contains("_set_adb_tcp"))
         assertTrue(bundled.contains("/api/screen/adb"))
         assertTrue(bundled.contains("hasMoofKeyframe"))
@@ -131,7 +131,8 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("def agent_bin():"))
         assertTrue(bundled.contains("def _run_screenrecord_ffmpeg("))
         assertTrue(bundled.contains("force_sys=False"))
-        assertTrue(bundled.contains("let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),syncedFirst=false;"))
+        assertTrue(bundled.contains("let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),mediaBuf=new Uint8Array(0),syncedFirst=false;"))
+        assertTrue(bundled.contains("const pushMediaBytes=raw=>"))
         assertTrue(bundled.contains("/api/screen/mp4"))
         assertTrue(bundled.contains("/api/screen/ws"))
         assertTrue(bundled.contains("/api/screen/ctrl"))
@@ -323,7 +324,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2604).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("/api/screen/ws"))
         assertTrue(upgraded.contains("agent_unsupported"))
         assertTrue(upgraded.contains("_find_apk_in_data_app"))
@@ -355,7 +356,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2605).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("/api/screen/vstream"))
         assertTrue(upgraded.contains("_send_stream_frame"))
         assertTrue(upgraded.contains("--input"))
@@ -387,7 +388,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2607).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("RSM1"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("toggleScreenFull"))
@@ -419,7 +420,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2608).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("screen_config.json"))
         assertTrue(upgraded.contains("/api/screen/recordings"))
@@ -451,7 +452,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2609).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("/api/screen/mp4"))
         assertTrue(upgraded.contains("stream_screen_mp4"))
         assertTrue(upgraded.contains("MediaSource"))
@@ -483,7 +484,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2610).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("findFtypOffset"))
         assertTrue(upgraded.contains("addScrBytes"))
         assertFalse(upgraded.contains("c.mode='mjpeg';c.codec='mjpeg';"))
@@ -515,7 +516,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2611).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("def save_screen_cfg(raw, apply_sys=True, force_sys=False):"))
         assertTrue(upgraded.contains("if(!rotated&&S.tab==='screen'"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -546,7 +547,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2612).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("def ws_screen_video("))
         assertTrue(upgraded.contains("def ws_screen_ctrl("))
         assertTrue(upgraded.contains("12000000"))
@@ -578,7 +579,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2613).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("SCR_PRESETS"))
         assertTrue(upgraded.contains("def agent_bin():"))
         assertTrue(upgraded.contains("def _run_screenrecord_ffmpeg("))
@@ -876,8 +877,8 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2614).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertEquals(3104, RootInfo.BUNDLED_SCRIPT_REV)
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertEquals(3105, RootInfo.BUNDLED_SCRIPT_REV)
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("_adb_tcp_listening"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("MSE_AGENT_ERR:"))
@@ -910,7 +911,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2615).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3104"))
+        assertTrue(upgraded.contains("# smb-rev: 3105"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("hasMoofKeyframe"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -1025,12 +1026,12 @@ class RootSmbEngineAndViewModelTest {
         awaitState(advance = { advanceUntilIdle() }) { fakeEngine.lastDeployedScriptContent != null && !vm.uiState.value.isDeploying }
 
         val deployed = fakeEngine.lastDeployedScriptContent.orEmpty()
-        assertTrue("Expected bundled rev 3104 to be deployed", deployed.contains("# smb-rev: 3104"))
+        assertTrue("Expected bundled rev 3105 to be deployed", deployed.contains("# smb-rev: 3105"))
         assertTrue("Expected user config to be preserved", deployed.contains("SMB_USER=\"MyCustomNas\""))
         assertTrue("Expected user pass to be preserved", deployed.contains("SMB_PASS=\"Pass_2617\""))
         assertTrue("Expected custom web port to be preserved", deployed.contains("WEB_PORT=9088"))
         assertTrue("Expected custom admin port to be preserved", deployed.contains("ADMIN_PORT=9089"))
-        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 3104"))
+        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 3105"))
         assertNull(vm.uiState.value.lastDeployError)
     }
 
@@ -1102,9 +1103,9 @@ class RootSmbEngineAndViewModelTest {
         }
 
         assertFalse("isDeploying must always reset even if post-deploy probe throws", vm.uiState.value.isDeploying)
-        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 3104"))
+        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 3105"))
         assertEquals("v31", vm.uiState.value.rootInfo.termuxScriptVersion)
-        assertEquals(3104, vm.uiState.value.rootInfo.termuxScriptRev)
+        assertEquals(3105, vm.uiState.value.rootInfo.termuxScriptRev)
     }
 
     @Test
@@ -1544,7 +1545,7 @@ class RootSmbEngineAndViewModelTest {
         )
         assertTrue("screen_awake must evaluate explicit mWakefulness/wakefulness before legacy substrings", bundled.contains("m_wake = re.search(r\"\\b(?:m)?wakefulness=(awake|asleep|dozing)\\b\", low)"))
         assertTrue("screen_apk must auto-refresh ScreenAgent.apk on size/mtime change", bundled.contains("def _refresh_staged_apk(src_apk, staged_apk):"))
-        assertTrue("MSE stream must require moof before committing and guard with mse_failed_until", bundled.contains("mse_failed_until") && bundled.contains("hasBoxMoof") && bundled.contains("let sawMoof=false;"))
+        assertTrue("MSE stream must require moof before committing and guard with mse_failed_until", bundled.contains("mse_failed_until") && bundled.contains("hasBoxMoof") && bundled.contains("let sawMoof=false,mseBroken=false;") && bundled.contains("const failMseNow=()=>{"))
         assertTrue("Input daemon prewarm must notify connected control WS clients", bundled.contains("def _broadcast_ctrl_state(") && bundled.contains("_CTRL_CLIENTS"))
     }
 
@@ -1561,6 +1562,7 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(wrapper.contains("mount -t tmpfs -o mode=0755 tmpfs"))
         assertTrue(wrapper.contains("/mnt/pass_through/0/emulated/0"))
         assertTrue(wrapper.contains("/dev/binderfs"))
+        assertTrue(wrapper.contains("/data/misc"))
         assertTrue(wrapper.contains("/system_dlkm"))
         assertTrue(wrapper.contains("/vendor_dlkm"))
     }

@@ -2082,18 +2082,28 @@ SHIM
                 fi
               fi
             done
-            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /system_dlkm /vendor_dlkm /vendor_overlay /data/app /data/dalvik-cache /data/local/tmp /data/adb /data/media; do
+            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /system_dlkm /vendor_dlkm /vendor_overlay /data/app /data/dalvik-cache /data/misc /data/local/tmp /data/adb /data/media; do
               bind_dir "${'$'}android_dir" "${'$'}ROOTFS${'$'}android_dir"
             done
             chmod 1777 "${'$'}ROOTFS/data/local/tmp" 2>/dev/null || true
-            # Directly bind any /apex/* submounts (com.android.art, runtime, i18n, tzdata) left empty by non-recursive bind.
+            # Directly bind any /apex/* submounts (com.android.art, runtime, i18n, tzdata, sharedlibs) left empty by non-recursive bind.
             if [ -d /apex ] && ! is_shared_mount "${'$'}ROOTFS/apex"; then
               for _ax in /apex/*; do
                 [ -d "${'$'}_ax" ] || continue
                 _an=${'$'}{_ax##*/}
-                case "${'$'}_an" in *.*) ;; *) continue ;; esac
+                case "${'$'}_an" in ""|.|..) continue ;; esac
                 if [ -n "${'$'}(ls -A "${'$'}_ax" 2>/dev/null | head -n 1)" ] && [ -z "${'$'}(ls -A "${'$'}ROOTFS/apex/${'$'}_an" 2>/dev/null | head -n 1)" ]; then
                   bind_dir "${'$'}_ax" "${'$'}ROOTFS/apex/${'$'}_an"
+                fi
+              done
+            fi
+            if [ -d /linkerconfig ] && ! is_shared_mount "${'$'}ROOTFS/linkerconfig"; then
+              for _lx in /linkerconfig/*; do
+                [ -d "${'$'}_lx" ] || continue
+                _ln=${'$'}{_lx##*/}
+                case "${'$'}_ln" in ""|.|..) continue ;; esac
+                if [ -n "${'$'}(ls -A "${'$'}_lx" 2>/dev/null | head -n 1)" ] && [ -z "${'$'}(ls -A "${'$'}ROOTFS/linkerconfig/${'$'}_ln" 2>/dev/null | head -n 1)" ]; then
+                  bind_dir "${'$'}_lx" "${'$'}ROOTFS/linkerconfig/${'$'}_ln"
                 fi
               done
             fi
@@ -2175,6 +2185,7 @@ SHIM
             export LANG="C.UTF-8"
             export ANDROID_ROOT="${'$'}{ANDROID_ROOT:-/system}"
             export ANDROID_DATA="${'$'}{ANDROID_DATA:-/data}"
+            export ANDROID_STORAGE="${'$'}{ANDROID_STORAGE:-/storage}"
             export EXTERNAL_STORAGE="${'$'}{EXTERNAL_STORAGE:-/sdcard}"
             export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PREFIX/bin:/system/bin:/system/xbin:/vendor/bin"
 

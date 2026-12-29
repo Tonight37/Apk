@@ -967,6 +967,13 @@ object ScreenAgent {
             }
             System.err.println("H264 encoder unavailable or stalled on ${outW}x${outH}, falling back to Turbo JPEG (RSM1)")
             releaseH264CodecOnly()
+        } else if (parsed.container == StreamContainer.FMP4) {
+            System.err.println("H264_FMP4_UNAVAILABLE: no virtual display surface bridge for MediaCodec")
+            restorePhysicalDisplayIfNeeded()
+            synchronized(outLock) {
+                runCatching { rawOut.close() }
+            }
+            exitProcess(5)
         }
 
         // ---- Turbo JPEG (RSM1) Mode (GPU ImageReader -> JPEG, or ScreenCapture polling) ----
@@ -1846,8 +1853,14 @@ object ScreenAgent {
                     } else if (isConfig) {
                         emitCodecConfigBytes(payload)
                     } else {
+                        val combined = if (spsPps != null && !startsWithSps(payload) && (isKey || containsIdrNal(payload))) {
+                            spsPps!! + payload
+                        } else {
+                            payload
+                        }
+                        val effectiveKey = isKey || containsIdrNal(combined)
                         encodedSamples++
-                        if (isKey) {
+                        if (effectiveKey) {
                             gotFirstKey = true
                             lastKeyMs = SystemClock.elapsedRealtime()
                         } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 1400L) {
@@ -1857,12 +1870,7 @@ object ScreenAgent {
                                 codec.setParameters(req)
                             }
                         }
-                        val combined = if (isKey && spsPps != null && !startsWithSps(payload)) {
-                            spsPps!! + payload
-                        } else {
-                            payload
-                        }
-                        val flagsByte = if (isKey) 2 else 0
+                        val flagsByte = if (effectiveKey) 2 else 0
                         val hdr = encodeH264Header(combined.size, curInfo.width, curInfo.height, flagsByte)
                         synchronized(outLock) {
                             if (!stopped.get()) {
@@ -1931,7 +1939,7 @@ object ScreenAgent {
                     if (!bridgeFallbackTried &&
                         displayBridge is AdaptiveMirrorBridge &&
                         displayBridge.isUsingSurfaceControl() &&
-                        elapsedSinceCodecMs >= 500L
+                        elapsedSinceCodecMs >= 380L
                     ) {
                         bridgeFallbackTried = true
                         synchronized(restartLock) {
@@ -1988,13 +1996,13 @@ object ScreenAgent {
                             )
                         }
                         continue
-                    } else if (bridgeFallbackTried && elapsedTotalMs >= 2600L) {
+                    } else if (bridgeFallbackTried && elapsedTotalMs >= 1850L) {
                         System.err.println(
                             "H264_ZERO_FRAMES_ABORT container=${container.name.lowercase()} bridge=${displayBridge.bridgeName()} enc=$activeCodecName size=${outW}x${outH}"
                         )
                         abortedForFallback = true
                         break
-                    } else if (bridgeFallbackTried && elapsedSinceCodecMs >= 480L && encoderEscalationCount < 3) {
+                    } else if (bridgeFallbackTried && elapsedSinceCodecMs >= 380L && encoderEscalationCount < 2) {
                         encoderEscalationCount++
                         val allEnc = candidateAvcEncoders()
                         val nextTier: Int
@@ -2102,6 +2110,19 @@ object ScreenAgent {
         if (data.size < 5) return false
         return (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte() && (data[4].toInt() and 0x1F) == 7) ||
             (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte() && (data[3].toInt() and 0x1F) == 7)
+    }
+
+    private fun containsIdrNal(data: ByteArray): Boolean {
+        val lim = min(data.size - 4, 256)
+        var i = 0
+        while (i < lim) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                if (data[i + 2] == 1.toByte() && (data[i + 3].toInt() and 0x1F) == 5) return true
+                if (i + 4 < data.size && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() && (data[i + 4].toInt() and 0x1F) == 5) return true
+            }
+            i++
+        }
+        return false
     }
 
     private fun setPrimaryDisplayPower(off: Boolean): Boolean {
@@ -2510,7 +2531,9 @@ object ScreenAgent {
             true
         }.getOrDefault(false)
         if (scHasApi && bridgePref != MirrorBridgePref.DISPLAY_MANAGER) {
-            return AdaptiveMirrorBridge(dpi, initialPreferDm = (bridgePref == MirrorBridgePref.VIRTUAL))
+            val preferDmFirst = (bridgePref == MirrorBridgePref.VIRTUAL) ||
+                (bridgePref == MirrorBridgePref.AUTO && Build.VERSION.SDK_INT >= 34)
+            return AdaptiveMirrorBridge(dpi, initialPreferDm = preferDmFirst)
         }
 
         var dmErr: Throwable? = null
@@ -2554,6 +2577,10 @@ object ScreenAgent {
         val sc = Class.forName("android.view.SurfaceControl")
         runCatching {
             sc.getMethod("getInternalDisplayToken").invoke(null) as? IBinder
+        }.getOrNull()?.let { return it }
+
+        runCatching {
+            sc.getMethod("getBuiltInDisplay", Int::class.javaPrimitiveType).invoke(null, 0) as? IBinder
         }.getOrNull()?.let { return it }
 
         runCatching {
