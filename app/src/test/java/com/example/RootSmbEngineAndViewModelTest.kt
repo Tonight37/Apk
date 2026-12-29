@@ -1602,6 +1602,11 @@ class RootSmbEngineAndViewModelTest {
             "Repository debug.keystore.base64 must take precedence over stale CI secret",
             content.indexOf("if [ -f debug.keystore.base64 ]; then") < content.indexOf("elif [ -n \"\${DEBUG_KEYSTORE_BASE64:-}\" ]; then"),
         )
+        assertTrue("Must include .github/signing/android-debug.txt fallback when debug.keystore* is stripped on push", content.contains(".github/signing/android-debug.txt"))
+        val signingFallback = File("../.github/signing/android-debug.txt").takeIf { it.exists() }
+            ?: File(".github/signing/android-debug.txt")
+        assertTrue("Fallback signing payload must exist", signingFallback.exists())
+        assertTrue("Fallback signing payload must be non-empty", signingFallback.readText(Charsets.UTF_8).trim().isNotEmpty())
         assertTrue("Must verify exact canonical SHA-256 certificate fingerprint", content.contains("07:1B:4A:DE:8B:14:95:C2:C2:BF:E5:31:77:93:70:5A:CC:3D:F0:19:53:3A:77:6E:C9:34:DC:FB:AB:B5:26:F7"))
         assertTrue("Must validate restored keystore alias", content.contains("keytool -list -keystore debug.keystore"))
     }

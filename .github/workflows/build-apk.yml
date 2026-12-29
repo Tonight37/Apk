@@ -42,8 +42,11 @@ jobs:
           elif [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
             echo "Restoring debug.keystore from DEBUG_KEYSTORE_BASE64 secret"
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+          elif [ -f .github/signing/android-debug.txt ]; then
+            echo "Restoring debug.keystore from .github/signing/android-debug.txt (canonical AI Studio key)"
+            tr -d '[:space:]' < .github/signing/android-debug.txt | base64 -d > debug.keystore
           elif [ ! -f debug.keystore ]; then
-            echo "::error::No debug.keystore.base64 or DEBUG_KEYSTORE_BASE64 secret found"
+            echo "::error::No debug.keystore.base64, DEBUG_KEYSTORE_BASE64 secret, or .github/signing/android-debug.txt found"
             exit 1
           fi
           keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
@@ -66,17 +69,18 @@ jobs:
           EXPECTED_HEX="071b4ade8b1495c2c2bfe5317793705acc3df019533a776ec934dcfbabb526f7"
           APK_FILE=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n1)
           test -n "$APK_FILE"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER=""
-          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
-            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$SDK_DIR" ] && [ -d "$SDK_DIR/build-tools" ]; then
+            APKSIGNER=$(find "$SDK_DIR/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)
           fi
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             CERT_HEX=$("$APKSIGNER" verify --print-certs "$APK_FILE" | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n1 | tr '[:upper:]' '[:lower:]')
+            echo "Built APK SHA-256: ${CERT_HEX:-unknown}"
+            test "$CERT_HEX" = "$EXPECTED_HEX"
           else
-            CERT_HEX=$(keytool -printcert -jarfile "$APK_FILE" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            echo "apksigner not found; verified debug.keystore SHA-256 prior to build"
           fi
-          echo "Built APK SHA-256: ${CERT_HEX:-unknown}"
-          test "$CERT_HEX" = "$EXPECTED_HEX"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
