@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3103
+# smb-rev: 3104
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -1449,9 +1449,12 @@ INPUT_LOCK = threading.Lock()
 INPUT_AGENT = {
     "proc": None,
     "ready": False,
+    "spawning": False,
     "dead_until": 0.0,
     "last_used": 0.0,
 }
+_CTRL_CLIENTS = set()
+_CTRL_CLIENTS_LOCK = threading.Lock()
 SCREEN_CFG_FILE = os.path.join(DIR, "screen_config.json")
 SCREEN_CFG_DEFAULTS = {
     "source": "screen",
@@ -1466,8 +1469,8 @@ SCREEN_CFG_DEFAULTS = {
 SCREEN_STATE = {
     "gen": 0, "cg": 0, "w": 720, "h": 1560, "rot": 0, "geo_at": 0.0,
     "awake": True, "awake_at": 0.0, "wake_w": None, "procs": [], "last_audit": 0.0,
-    "apk": "", "apk_at": 0.0, "apk_fail_at": 0.0, "apk_mtime": 0.0,
-    "agent_unsupported": False, "agent_unsupported_until": 0.0,
+    "apk": "", "apk_at": 0.0, "apk_fail_at": 0.0, "apk_mtime": 0.0, "apk_size": 0,
+    "agent_unsupported": False, "agent_unsupported_until": 0.0, "mse_failed_until": 0.0,
     "engine": "", "bridge": "", "enc": "", "note": "", "dev": None,
     "pref_bridge": "", "force_bin": "", "last_err": "",
     "tx_fps": 0.0, "tx_kbps": 0.0, "tx_drops": 0,
@@ -2998,40 +3001,70 @@ def _find_apk_in_data_app(pkg):
     return best_p, best_mt
 
 
+def _refresh_staged_apk(src_apk, staged_apk):
+    """Copy base.apk to staged_apk atomically when missing or different in size/mtime."""
+    try:
+        st_src = os.stat(src_apk)
+        if st_src.st_size <= 0:
+            return staged_apk if (os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0) else ""
+        need_copy = True
+        if os.path.isfile(staged_apk):
+            try:
+                st_dst = os.stat(staged_apk)
+                if st_dst.st_size == st_src.st_size and abs(st_dst.st_mtime - st_src.st_mtime) < 1.0:
+                    need_copy = False
+            except OSError:
+                pass
+        if need_copy:
+            os.makedirs(os.path.dirname(staged_apk), exist_ok=True)
+            tmp_p = staged_apk + ".tmp"
+            shutil.copyfile(src_apk, tmp_p)
+            os.chmod(tmp_p, 0o644)
+            os.utime(tmp_p, (st_src.st_atime, st_src.st_mtime))
+            os.replace(tmp_p, staged_apk)
+            SCREEN_STATE["agent_unsupported"] = False
+            SCREEN_STATE["agent_unsupported_until"] = 0.0
+            SCREEN_STATE["mse_failed_until"] = 0.0
+            INPUT_AGENT["dead_until"] = 0.0
+        return staged_apk
+    except OSError:
+        return src_apk
+
+
 def screen_apk(force=False):
     now = time.time()
     cached = SCREEN_STATE.get("apk") or ""
     if not force and cached and (now - SCREEN_STATE.get("apk_at", 0.0)) < 60.0 and os.path.exists(cached):
         return cached
-    apk, mt = "", 0.0
+    apk, mt, sz = "", 0.0, 0
     staged_apk = os.path.join(DIR, "ScreenAgent.apk")
-    if os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0:
-        apk = staged_apk
-        try:
-            mt = os.stat(staged_apk).st_mtime
-        except OSError:
-            mt = 0.0
-    if not apk and not force and not cached and (now - SCREEN_STATE.get("apk_fail_at", 0.0)) < 120.0:
+    if not force and not os.path.isfile(staged_apk) and (now - SCREEN_STATE.get("apk_fail_at", 0.0)) < 15.0:
         return ""
-    if not apk and os.path.exists("/system/bin/app_process"):
-        pkg = "com.aistudio.rootsmb.kqvxtr"
-        apk, mt = _find_apk_in_data_app(pkg)
-        if not apk:
+    pkg = "com.aistudio.rootsmb.kqvxtr"
+    live_apk = ""
+    if os.path.exists("/system/bin/app_process"):
+        live_apk, _ = _find_apk_in_data_app(pkg)
+        if not live_apk and (force or not os.path.isfile(staged_apk)):
             ok, out = run(["/system/bin/pm", "path", pkg], env=sys_env(), timeout=6.0)
             if ok:
                 for ln in out.splitlines():
-                    if ln.startswith("package:"):
-                        p = ln[8:].strip()
-                        if p.endswith(".apk") and os.path.exists(p):
-                            apk = p
-                            try:
-                                mt = os.stat(p).st_mtime
-                            except OSError:
-                                mt = 0.0
-                            break
-    if apk and mt != SCREEN_STATE.get("apk_mtime", 0.0):
-        SCREEN_STATE["agent_unsupported"] = False
-        SCREEN_STATE["apk_mtime"] = mt
+                    p = ln[8:].strip() if ln.startswith("package:") else ""
+                    if p.endswith(".apk") and os.path.exists(p):
+                        live_apk = p
+                        break
+    if live_apk and os.path.isfile(live_apk) and os.path.getsize(live_apk) > 0:
+        apk = _refresh_staged_apk(live_apk, staged_apk)
+    elif os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0:
+        apk = staged_apk
+    if apk:
+        try:
+            st_f = os.stat(apk)
+            mt, sz = st_f.st_mtime, st_f.st_size
+        except OSError:
+            pass
+        if mt != SCREEN_STATE.get("apk_mtime", 0.0) or sz != SCREEN_STATE.get("apk_size", 0):
+            SCREEN_STATE.update({"agent_unsupported": False, "agent_unsupported_until": 0.0, "mse_failed_until": 0.0, "apk_mtime": mt, "apk_size": sz})
+            INPUT_AGENT["dead_until"] = 0.0
     SCREEN_STATE["apk"] = apk
     SCREEN_STATE["apk_at"] = now if apk else 0.0
     SCREEN_STATE["apk_fail_at"] = 0.0 if apk else now
@@ -3222,15 +3255,27 @@ def screen_awake(force=False):
     ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.5)
     if ok and out:
         low = out.lower()
-        if ("mwakefulness=asleep" in low or "mwakefulness=dozing" in low
-                or "wakefulness=asleep" in low or "wakefulness=dozing" in low
-                or "display power: state=off" in low or "display power: state=doze" in low
-                or "mscreenon=false" in low or "interactive=false" in low):
-            awake = False
-        elif ("mwakefulness=awake" in low or "wakefulness=awake" in low
-              or "display power: state=on" in low or "mscreenon=true" in low
-              or "interactive=true" in low or "screenstate=on" in low):
-            awake = True
+        # Check explicit wakefulness state first so auxiliary AOD/display sub-blocks never cause false sleep.
+        m_wake = re.search(r"\b(?:m)?wakefulness=(awake|asleep|dozing)\b", low)
+        if m_wake:
+            awake = (m_wake.group(1) == "awake")
+        if awake is None:
+            ok_d, out_d = run(["/system/bin/dumpsys", "display"], env=sys_env(), timeout=2.0)
+            if ok_d and out_d:
+                low_d = out_d.lower()
+                m_ds = re.search(r"(?:display\s+state|mscreenstate)\s*=\s*(on|off|doze|doze_suspend)", low_d)
+                if m_ds:
+                    awake = (m_ds.group(1) == "on")
+        if awake is None:
+            if ("mwakefulness=asleep" in low or "mwakefulness=dozing" in low
+                    or "wakefulness=asleep" in low or "wakefulness=dozing" in low
+                    or "display power: state=off" in low or "display power: state=doze" in low
+                    or "mscreenon=false" in low or "interactive=false" in low):
+                awake = False
+            elif ("mwakefulness=awake" in low or "wakefulness=awake" in low
+                  or "display power: state=on" in low or "mscreenon=true" in low
+                  or "interactive=true" in low or "screenstate=on" in low):
+                awake = True
     if awake is None:
         # Never let an auxiliary sysfs=0 override a non-sleeping dumpsys output; only use it if dumpsys failed completely.
         if not ok and sysfs_saw_zero:
@@ -4296,7 +4341,7 @@ def _run_persistent_raw_fallback(handler, my_gen, key, ff, sparams, r_wake, bina
                 rw, _, _ = select.select([r_wake], [], [], 0.0)
                 if rw:
                     return
-            if not screen_awake(force=False):
+            if not sparams.get("screen_off") and not screen_awake(force=False):
                 return
             t0 = time.time()
             if ff:
@@ -4510,7 +4555,7 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
         q_name = "balanced"
     sparams = _resolve_stream_params(q_name, load_screen_cfg(), override)
     apk = screen_apk()
-    if not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0):
+    if not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0) or (sparams.get("codec") != "h264" and time.time() < SCREEN_STATE.get("mse_failed_until", 0.0)):
         handler.err(503, "Hardware H.264 agent unavailable")
         return
 
@@ -4577,31 +4622,38 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
 
-        # Wait up to 3.2s for the first ftyp+moov bytes (early abort on process exit).
-        first_chunk = b""
-        deadline = time.time() + 3.2
+        # Wait up to 3.6s for BOTH ftyp+moov init AND first moof keyframe before committing HTTP 200.
+        first_chunk = bytearray()
+        deadline = time.time() + 3.6
         while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
             rl, _, _ = select.select([fd, r_wake], [], [], 0.15)
             if r_wake in rl:
                 return
             if rl:
-                try:
-                    c0 = os.read(fd, 131072)
-                except BlockingIOError:
-                    c0 = b""
-                if c0:
-                    first_chunk = c0
+                eof0 = False
+                while True:
+                    try:
+                        c0 = os.read(fd, 131072)
+                    except BlockingIOError:
+                        break
+                    if not c0:
+                        eof0 = True
+                        break
+                    first_chunk.extend(c0)
+                if b"moov" in first_chunk and b"moof" in first_chunk:
                     break
-                if proc.poll() is not None:
+                if eof0 or proc.poll() is not None:
                     break
             elif proc.poll() is not None:
                 break
 
-        if not first_chunk:
+        first_bytes = bytes(first_chunk)
+        if not first_bytes or b"moov" not in first_bytes or b"moof" not in first_bytes:
             rc = proc.poll()
-            msg = err_info["last"] or ("exit %s" % rc if rc is not None else "no data")
+            msg = err_info["last"] or ("header only (no H.264 frames)" if first_bytes else ("exit %s" % rc if rc is not None else "no data"))
             SCREEN_STATE["note"] = msg
             SCREEN_STATE["last_err"] = msg
+            SCREEN_STATE["mse_failed_until"] = time.time() + 30.0
             if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
                 if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
                     SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
@@ -4628,13 +4680,14 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
             pass
 
         SCREEN_STATE["note"] = ""
+        SCREEN_STATE["mse_failed_until"] = 0.0
         SCREEN_STATE["tx_fps"] = 0.0
         SCREEN_STATE["tx_kbps"] = 0.0
         SCREEN_STATE["tx_drops"] = 0
         stat_at = time.time()
-        stat_frames = first_chunk.count(b"moof")
-        stat_bytes = len(first_chunk)
-        handler.wfile.write(first_chunk)
+        stat_frames = first_bytes.count(b"moof")
+        stat_bytes = len(first_bytes)
+        handler.wfile.write(first_bytes)
         handler.wfile.flush()
         last_awake_chk = time.time()
 
@@ -4728,7 +4781,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
     is_mse = (mode == "mse")
     apk = screen_apk()
     ff = screen_ffmpeg()
-    if is_mse and (not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0)):
+    if is_mse and (not apk or time.time() < SCREEN_STATE.get("agent_unsupported_until", 0.0) or (sparams.get("codec") != "h264" and time.time() < SCREEN_STATE.get("mse_failed_until", 0.0))):
         if (handler.headers.get("Upgrade") or "").strip().lower() == "websocket" and _ws_handshake(handler):
             try:
                 _ws_send_frame(handler.wfile, 0x1, json.dumps({"type": "err", "fallback": "gpu", "msg": "Hardware H.264 agent unavailable"}))
@@ -4814,34 +4867,36 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
             os.set_blocking(fd, False)
 
             first_chunk = bytearray()
-            deadline = time.time() + 3.2
+            deadline = time.time() + 3.6
             while time.time() < deadline and SCREEN_STATE["gen"] == my_gen:
                 rl, _, _ = select.select([fd, r_wake, r_cli], [], [], 0.15)
                 if r_wake in rl or r_cli in rl:
                     return
                 if rl:
-                    got_any = False
+                    eof0 = False
                     while True:
                         try:
                             c0 = os.read(fd, 131072)
                         except BlockingIOError:
                             break
                         if not c0:
+                            eof0 = True
                             break
                         first_chunk.extend(c0)
-                        got_any = True
-                    if got_any:
+                    if b"moov" in first_chunk and b"moof" in first_chunk:
                         break
-                    if proc.poll() is not None:
+                    if eof0 or proc.poll() is not None:
                         break
                 elif proc.poll() is not None:
                     break
 
-            if not first_chunk:
+            first_bytes = bytes(first_chunk)
+            if not first_bytes or b"moov" not in first_bytes or b"moof" not in first_bytes:
                 rc = proc.poll()
-                msg = err_info["last"] or ("exit %s" % rc if rc is not None else "no data")
+                msg = err_info["last"] or ("header only (no H.264 frames)" if first_bytes else ("exit %s" % rc if rc is not None else "no data"))
                 SCREEN_STATE["note"] = msg
                 SCREEN_STATE["last_err"] = msg
+                SCREEN_STATE["mse_failed_until"] = time.time() + 30.0
                 if rc in (126, 127) or "Exec format error" in msg or "dlopen failed" in msg:
                     if agent_bin() != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
                         SCREEN_STATE["force_bin"] = "/system/bin/app_process32"
@@ -4861,11 +4916,12 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
                 return
 
             SCREEN_STATE["note"] = ""
-            _ws_send_frame(handler.wfile, 0x2, bytes(first_chunk), ws_lock)
+            SCREEN_STATE["mse_failed_until"] = 0.0
+            _ws_send_frame(handler.wfile, 0x2, first_bytes, ws_lock)
             last_awake_chk = time.time()
             stat_at = last_awake_chk
-            stat_frames = bytes(first_chunk).count(b"moof")
-            stat_bytes = len(first_chunk)
+            stat_frames = first_bytes.count(b"moof")
+            stat_bytes = len(first_bytes)
             batch = bytearray()
 
             while SCREEN_STATE["gen"] == my_gen and term_enabled() and term_left(key) > 0:
@@ -4967,6 +5023,23 @@ def _can_live_drag():
     return bool(screen_apk()) and time.time() >= INPUT_AGENT.get("dead_until", 0.0)
 
 
+def _broadcast_ctrl_state(awake=None, live_drag=None):
+    with _CTRL_CLIENTS_LOCK:
+        clients = list(_CTRL_CLIENTS)
+    if not clients:
+        return
+    msg = json.dumps({
+        "type": "pong",
+        "awake": SCREEN_STATE["awake"] if awake is None else bool(awake),
+        "live_drag": _can_live_drag() if live_drag is None else bool(live_drag),
+    })
+    for handler, ws_lock in clients:
+        try:
+            _ws_send_frame(handler.wfile, 0x1, msg, ws_lock)
+        except OSError:
+            pass
+
+
 def ws_screen_ctrl(handler, key):
     """Persistent bidirectional WebSocket for sub-2ms touch, drag, keyboard, and clipboard input."""
     term_check(key)
@@ -4974,6 +5047,9 @@ def ws_screen_ctrl(handler, key):
         return
     _prewarm_input_agent()
     ws_lock = threading.Lock()
+    client_entry = (handler, ws_lock)
+    with _CTRL_CLIENTS_LOCK:
+        _CTRL_CLIENTS.add(client_entry)
     try:
         handler.connection.settimeout(45.0)
     except OSError:
@@ -5043,6 +5119,9 @@ def ws_screen_ctrl(handler, key):
         except OSError:
             pass
         return
+    finally:
+        with _CTRL_CLIENTS_LOCK:
+            _CTRL_CLIENTS.discard(client_entry)
 
 
 def _format_agent_input_line(kind, w, h, d):
@@ -5128,23 +5207,42 @@ def _ensure_input_proc_locked(allow_spawn=True):
     if proc is None:
         if not allow_spawn:
             return None
-        try:
-            proc = subprocess.Popen(
-                [agent_bin(), "/", "com.example.remote.ScreenAgent", "--input"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                env=agent_env(apk), start_new_session=True, bufsize=0,
-            )
-            ready = _readline_fd(proc.stdout.fileno(), 2.5)
-            if ready != "READY":
-                _kill_proc_tree(proc)
-                INPUT_AGENT["dead_until"] = time.time() + 45.0
-                return None
-            INPUT_AGENT["proc"] = proc
-            INPUT_AGENT["ready"] = True
-            threading.Thread(target=_drain_input_stdout, args=(proc,), daemon=True).start()
-        except OSError:
-            INPUT_AGENT["dead_until"] = time.time() + 45.0
-            return None
+        bins = [agent_bin()]
+        if bins[0] != "/system/bin/app_process32" and os.path.exists("/system/bin/app_process32"):
+            bins.append("/system/bin/app_process32")
+        last_err = ""
+        for bpath in bins:
+            err_info = {"last": "", "ready": False, "codec": ""}
+            p_try = None
+            try:
+                p_try = subprocess.Popen(
+                    [bpath, "/", "com.example.remote.ScreenAgent", "--input"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=agent_env(apk), start_new_session=True, bufsize=0,
+                )
+                threading.Thread(target=_drain_stderr, args=(p_try.stderr, err_info), daemon=True).start()
+                ready = _readline_fd(p_try.stdout.fileno(), 6.0)
+                if ready == "READY":
+                    if bpath == "/system/bin/app_process32" and not SCREEN_STATE.get("force_bin"):
+                        SCREEN_STATE["force_bin"] = bpath
+                    INPUT_AGENT["proc"] = p_try
+                    INPUT_AGENT["ready"] = True
+                    INPUT_AGENT["dead_until"] = 0.0
+                    threading.Thread(target=_drain_input_stdout, args=(p_try,), daemon=True).start()
+                    return p_try
+                rc = p_try.poll()
+                last_err = err_info.get("last") or ("input exit %s" % rc if rc is not None else "input READY timeout")
+                _kill_proc_tree(p_try)
+                if any(tok in last_err for tok in ("Exec format error", "dlopen failed", "CANNOT LINK EXECUTABLE")) or rc in (126, 127):
+                    continue
+                break
+            except OSError as exc:
+                last_err = str(exc)
+                _kill_proc_tree(p_try)
+        if last_err:
+            SCREEN_STATE["last_err"] = last_err
+        INPUT_AGENT["dead_until"] = time.time() + 5.0
+        return None
     return proc
 
 
@@ -5156,11 +5254,14 @@ def _prewarm_input_agent():
     INPUT_AGENT["spawning"] = True
 
     def _boot():
+        became_ready = False
         try:
             with INPUT_LOCK:
-                _ensure_input_proc_locked(allow_spawn=True)
+                became_ready = (_ensure_input_proc_locked(allow_spawn=True) is not None)
         finally:
             INPUT_AGENT["spawning"] = False
+        if became_ready:
+            _broadcast_ctrl_state(live_drag=True)
 
     threading.Thread(target=_boot, daemon=True).start()
 
@@ -6958,7 +7059,7 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:14px}li{margin:4p
 .scrbezel canvas,.scrbezel img,.scrbezel video{display:block;width:auto;height:auto;max-width:min(100%,380px);pointer-events:none;touch-action:none;background:#050814}
 .scrbezel.land canvas,.scrbezel.land img,.scrbezel.land video{max-width:min(100%,640px)}
 .scrbezel.fit canvas,.scrbezel.fit img,.scrbezel.fit video{max-height:68vh}
-.scrbezel.off{min-width:240px;min-height:300px}
+.scrbezel.wait,.scrbezel.off{min-width:240px;min-height:320px}
 .scrstage.full .scrbezel{flex:1;min-height:0;max-width:100%;max-height:100%;display:flex;border-color:#334155}
 .scrstage.full .scrbezel canvas,.scrstage.full .scrbezel img,.scrstage.full .scrbezel video{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain}
 .scrstage.full .scrbezel.land canvas,.scrstage.full .scrbezel.land img,.scrstage.full .scrbezel.land video{max-width:100%}
@@ -7814,6 +7915,13 @@ function hasMoofKeyframe(u8){
  }
  return false;
 }
+function hasBoxMoof(u8){
+ if(!u8||u8.length<8)return false;
+ for(let i=4;i+4<=u8.length;i++){
+  if(u8[i]===0x6d&&u8[i+1]===0x6f&&u8[i+2]===0x6f&&u8[i+3]===0x66)return true;
+ }
+ return false;
+}
 async function startMseStream(gen){
  const c=S.scr,vid=$('#scrvid'),ac=c.abortCtrl;
  if(!vid||!ac||!hasMSE()){c.runtimeFallback='gpu';syncStreamSrc(true);return}
@@ -7826,8 +7934,9 @@ async function startMseStream(gen){
    updateScreenOverlays();
    syncStreamSrc(true);
   }
- },7500);
+ },4500);
  let ms=null,sb=null,queue=[],initDone=false,lastVidFrames=0,rotated=false,initBuf=new Uint8Array(0),syncedFirst=false;
+ let sawMoof=false;
  const tuneMseSync=()=>{
   if(!initDone||!vid||!vid.buffered||!vid.buffered.length)return;
   const start=vid.buffered.start(0),end=vid.buffered.end(vid.buffered.length-1);
@@ -7871,6 +7980,7 @@ async function startMseStream(gen){
  const onMseChunk=value=>{
   if(!value||!value.length||c.gen!==gen||rotated)return;
   addScrBytes(value.length);
+  if(hasBoxMoof(value))sawMoof=true;
   if(!initDone){
    const nb=new Uint8Array(initBuf.length+value.length);
    nb.set(initBuf,0);nb.set(value,initBuf.length);initBuf=nb;
@@ -7889,7 +7999,7 @@ async function startMseStream(gen){
    sb.addEventListener('error',()=>{c.mseFails++;if(c.gen===gen&&c.mseFails>=2){c.runtimeFallback='gpu';syncStreamSrc(true)}});
    initDone=true;
    queue.push(initSeg);
-   if(rest&&rest.length)queue.push(rest);
+   if(rest&&rest.length){if(hasBoxMoof(rest))sawMoof=true;queue.push(rest);}
    flushQ();
    try{vid.play().catch(()=>{})}catch(e){}
   }else{
@@ -7980,7 +8090,9 @@ async function startMseStream(gen){
      ws.onclose=()=>{
       if(c.vidWs===ws){c.vidWs=null;if(c.vidTransport==='ws')c.vidTransport='';}
       if(agentErr)return;
-      if(!opened||!gotChunk)rej(new Error('WS_FALLBACK'));else res();
+      if(!opened||!gotChunk)rej(new Error('WS_FALLBACK'));
+      else if(!sawMoof&&!c.hasFrame&&!rotated)rej(new Error('MSE_AGENT_ERR:gpu'));
+      else res();
      };
     });
     usedWs=true;
@@ -8008,6 +8120,7 @@ async function startMseStream(gen){
     if(done||c.gen!==gen)break;
     onMseChunk(value);
    }
+   if(c.gen===gen&&!rotated&&!sawMoof&&!c.hasFrame)throw new Error('MSE_AGENT_ERR:gpu');
   }
  }catch(e){
   if(e&&e.name==='AbortError')return;
@@ -8173,6 +8286,12 @@ async function startBinaryStream(gen){
   c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';c.boundEl=null;
   if(S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
    if(!gotAny&&!c.hasFrame)c.consecFails++;else if(gotAny)c.consecFails=0;
+   if(!c.hasFrame&&c.consecFails>=2){
+    c.runtimeFallback=effectiveStreamCodec()==='h264-wc'?'gpu':'mjpeg';
+    c.consecFails=0;
+    syncStreamSrc(true);
+    return;
+   }
    updateScreenOverlays();
    if(c.consecFails<5){
     clearTimeout(c.retryT);
@@ -8264,7 +8383,7 @@ function updateScreenOverlays(){
  const oh=$('#scroverhost');if(oh){const nh=scrOverHtml();if(oh.innerHTML!==nh)oh.innerHTML=nh}
  const wh=$('#scrwaithost');if(wh){const nw=scrWaitHtml();if(wh.innerHTML!==nw)wh.innerHTML=nw}
  const nt=$('#scrnote');if(nt){const msg=c.note||c.binErr||'';nt.textContent=msg;nt.style.display=msg?'block':'none'}
- const bz=$('#scrbox');if(bz){const isOff=(!c.awake&&!c.screenOff)||c.paused;bz.classList.toggle('off',isOff&&!c.hasFrame)}
+ const bz=$('#scrbox');if(bz){const isOff=(!c.awake&&!c.screenOff)||c.paused;bz.classList.toggle('off',isOff&&!c.hasFrame);bz.classList.toggle('wait',!c.hasFrame)}
 }
 function syncScrUi(){
  const c=S.scr;
@@ -8335,7 +8454,7 @@ async function loadScreenInfo(soft){
   if(S.info.term)S.info.term.enabled=r.enabled;
   S.term.enabled=r.enabled;S.term.unlocked=r.unlocked;S.term.until=c.until;
   const nowOk=c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused;
-  if(soft&&$('#scrstage')&&S.tab==='screen'&&!S.edit&&!S.pick&&c.enabled&&c.unlocked){
+  if($('#scrstage')&&S.tab==='screen'&&!S.edit&&!S.pick&&c.enabled&&c.unlocked){
    const tl=$('#scrtimer');if(tl)tl.textContent=fmtLeft(scrLeft());
    const sr=$('#scrres');if(sr)sr.textContent=c.w+'\u00d7'+c.h;
    const fr=$('#scrfsres');if(fr)fr.textContent=c.w+'\u00d7'+c.h;
@@ -8351,7 +8470,7 @@ async function loadScreenInfo(soft){
   }
  }catch(e){
   if(e.message==='signin'){c.busy=false;return}
-  if(soft&&c.loaded&&c.unlocked&&$('#scrstage')){
+  if(c.loaded&&c.unlocked&&$('#scrstage')){
    c.softErr++;
    const sc=$('#scrstat');if(sc&&c.softErr>=2){sc.className='chip warn';sc.textContent='Reconnecting...'}
    needRender=false;
@@ -8499,7 +8618,7 @@ function vScreen(){
     </div>
     <button class="btn sm" data-act=scrfull>${ic('min','s')} Exit</button>
    </div>
-   <div id=scrbox class="scrbezel ${c.fit?'fit':''} ${isLand?'land':''} ${isOff&&!c.hasFrame?'off':''}" tabindex=0>
+   <div id=scrbox class="scrbezel ${c.fit?'fit':''} ${isLand?'land':''} ${isOff&&!c.hasFrame?'off':''} ${!c.hasFrame?'wait':''}" tabindex=0>
     <video id=scrvid muted autoplay playsinline style="display:none"></video>
     <canvas id=scrcanvas width="${Math.max(180,Math.round(c.w/2))}" height="${Math.max(240,Math.round(c.h/2))}"></canvas>
     <img id=scrimg alt="Phone screen" draggable=false style="display:none">
@@ -8749,7 +8868,7 @@ function bindScreenEvents(){
  }
 }
 const acts={
- tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo();render()},
+ tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
  refresh:()=>{S.log.loaded=false;loadAll()},
  new:()=>{S._anim=true;S.edit={isNew:true,name:'',pw:'',show:false,web:'auto',folders:[]};render()},
  edit:d=>{S._anim=true;const u=S.users.find(x=>x.name===d.n);S.edit={isNew:false,name:u.name,pw:'',show:false,web:u.web.mode,folders:JSON.parse(JSON.stringify(u.folders))};render()},
@@ -8842,7 +8961,7 @@ const acts={
  scrfull:()=>{toggleScreenFull()},
  scrfit:()=>{S.scr.fit=!S.scr.fit;const bz=$('#scrbox');if(bz){bz.classList.toggle('fit',S.scr.fit);const b=document.querySelector('[data-act=scrfit]');if(b)b.textContent=S.scr.fit?'Full height':'Fit window'}else render()},
  scrkey:d=>{sendScreenInput({type:'key',key:d.k})},
- scrwake:async()=>{await sendScreenInput({type:'key',key:'power'});setTimeout(()=>loadScreenInfo(),450)},
+ scrwake:async()=>{await sendScreenInput({type:'key',key:'power'});setTimeout(()=>loadScreenInfo(true),450)},
  scrsend:()=>{const s=S.scr.text;if(!s)return;S.scr.text='';document.querySelectorAll('[data-scr=text]').forEach(el=>el.value='');sendScreenInput({type:'text',text:s})},
  termroot:d=>{S.term.root=d.v==='1';render()},
  termbtn:d=>{termGo({button:d.b})},
@@ -9364,6 +9483,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, json.dumps({"ok": kill_job(str(d.get("id") or ""))}))
             if self.path == "/api/screen/config":
                 term_check(unlock_key(self.token()))
+                SCREEN_STATE["mse_failed_until"] = 0.0
                 saved = save_screen_cfg(d, apply_sys=True)
                 if d.get("restart_stream"):
                     stop_screen_stream(bump_gen=True)
@@ -9641,7 +9761,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3103" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3104" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10040,7 +10160,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3103)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3104)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10642,7 +10762,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3103)"
+    echo " RootSMB Doctor  (v31 / rev 3104)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10666,7 +10786,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3103" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3104" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi

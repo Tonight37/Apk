@@ -464,7 +464,9 @@ class LibsuRootEngine : RootEngine {
                       APK_SRC=$(/system/bin/pm path com.aistudio.rootsmb.kqvxtr 2>/dev/null | head -n1 | cut -d: -f2 | tr -d '[:space:]')
                     fi
                     if [ -n "${'$'}APK_SRC" ] && [ -f "${'$'}APK_SRC" ] && [ -s "${'$'}APK_SRC" ]; then
-                      if [ ! -f "${'$'}STAGED_APK" ] || [ "${'$'}APK_SRC" -nt "${'$'}STAGED_APK" ]; then
+                      SRC_SZ=$(stat -c '%s' "${'$'}APK_SRC" 2>/dev/null || wc -c < "${'$'}APK_SRC" 2>/dev/null || echo 0)
+                      DST_SZ=$(stat -c '%s' "${'$'}STAGED_APK" 2>/dev/null || wc -c < "${'$'}STAGED_APK" 2>/dev/null || echo 0)
+                      if [ ! -f "${'$'}STAGED_APK" ] || [ "${'$'}APK_SRC" -nt "${'$'}STAGED_APK" ] || [ "${'$'}SRC_SZ" != "${'$'}DST_SZ" ]; then
                         mkdir -p "${'$'}PREFIX/var/lib/a30s-admin" 2>/dev/null || true
                         cp -f "${'$'}APK_SRC" "${'$'}STAGED_APK.tmp" 2>/dev/null && \
                           chmod 644 "${'$'}STAGED_APK.tmp" 2>/dev/null && \
@@ -1964,6 +1966,9 @@ SHIM
               mount -t sysfs sysfs "${'$'}ROOTFS/sys" 2>/dev/null || bind_dir /sys "${'$'}ROOTFS/sys"
             fi
             bind_dir /dev "${'$'}ROOTFS/dev"
+            if [ -d /dev/binderfs ] && ! is_mounted "${'$'}ROOTFS/dev/binderfs"; then
+              bind_dir /dev/binderfs "${'$'}ROOTFS/dev/binderfs"
+            fi
             if [ -d /dev/pts ] && ! is_mounted "${'$'}ROOTFS/dev/pts"; then
               mkdir -p "${'$'}ROOTFS/dev/pts" 2>/dev/null || true
               mount -t devpts devpts "${'$'}ROOTFS/dev/pts" -o gid=5,mode=620 2>/dev/null || bind_dir /dev/pts "${'$'}ROOTFS/dev/pts"
@@ -2077,7 +2082,7 @@ SHIM
                 fi
               fi
             done
-            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /data/app /data/dalvik-cache /data/local/tmp /data/adb /data/media; do
+            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /system_dlkm /vendor_dlkm /vendor_overlay /data/app /data/dalvik-cache /data/local/tmp /data/adb /data/media; do
               bind_dir "${'$'}android_dir" "${'$'}ROOTFS${'$'}android_dir"
             done
             chmod 1777 "${'$'}ROOTFS/data/local/tmp" 2>/dev/null || true
