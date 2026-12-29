@@ -1428,16 +1428,22 @@ object ScreenAgent {
             }
         }, 120L)
 
-        // Zero-frame bridge failover watchdog for Turbo JPEG: if SurfaceControl produces 0 ImageReader
-        // callbacks within 500ms, seamlessly switch in-place to DisplayManagerBridge (AUTO_MIRROR).
+        // Zero-frame bridge failover watchdog for Turbo JPEG: if the initial bridge produces 0 ImageReader
+        // callbacks within 500ms, seamlessly switch in-place to the alternate bridge (SC <-> DM).
         handler.postDelayed({
-            if (!stopped.get() && irFrames.get() == 0 && activeBridge is AdaptiveMirrorBridge && activeBridge.isUsingSurfaceControl()) {
+            if (!stopped.get() && irFrames.get() == 0 && activeBridge is AdaptiveMirrorBridge && activeBridge.canFallbackBridge()) {
                 synchronized(cleanupLock) {
                     if (!stopped.get() && irFrames.get() == 0) {
                         val curReader = reader
                         if (curReader != null) {
+                            val wasDm = activeBridge.isUsingDisplayManager()
                             runCatching {
-                                activeBridge.fallbackToDisplayManager(curReader.surface, curInfo, outW, outH)
+                                if (!activeBridge.fallbackToAlternateBridge(curReader.surface, curInfo, outW, outH)) {
+                                    error("Alternate bridge unavailable")
+                                }
+                            }.onFailure {
+                                activeBridge.restoreBridgePreference(preferDm = wasDm)
+                                runCatching { activeBridge.configureDisplay(curReader.surface, curInfo, outW, outH) }
                             }
                         }
                     }
@@ -1665,14 +1671,19 @@ object ScreenAgent {
                 val np = negotiateForCodec(null, w, h)
                 for ((tierIdx, fmt) in buildFormatsForConfigure(np, startTier)) {
                     val candidate = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    var surf: Surface? = null
+                    var displayConfigured = false
                     try {
                         candidate.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        val surf = candidate.createInputSurface()
+                        surf = candidate.createInputSurface()
                         displayBridge.configureDisplay(surf, curInfo, np.w, np.h)
+                        displayConfigured = true
                         candidate.start()
                         return CodecStartResult(candidate, surf, np, "default-avc", 0, tierIdx)
                     } catch (t: Throwable) {
                         lastErr = t
+                        if (displayConfigured) runCatching { displayBridge.destroyDisplay() }
+                        runCatching { surf?.release() }
                         runCatching { candidate.release() }
                     }
                 }
@@ -1684,14 +1695,19 @@ object ScreenAgent {
                     val tierMin = if (cIdx == safeStart) startTier else 0
                     for ((tierIdx, fmt) in buildFormatsForConfigure(np, tierMin)) {
                         val candidate = runCatching { MediaCodec.createByCodecName(cInfo.name) }.getOrNull() ?: continue
+                        var surf: Surface? = null
+                        var displayConfigured = false
                         try {
                             candidate.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                            val surf = candidate.createInputSurface()
+                            surf = candidate.createInputSurface()
                             displayBridge.configureDisplay(surf, curInfo, np.w, np.h)
+                            displayConfigured = true
                             candidate.start()
                             return CodecStartResult(candidate, surf, np, cInfo.name, cIdx, tierIdx)
                         } catch (t: Throwable) {
                             lastErr = t
+                            if (displayConfigured) runCatching { displayBridge.destroyDisplay() }
+                            runCatching { surf?.release() }
                             runCatching { candidate.release() }
                         }
                     }
@@ -1753,7 +1769,7 @@ object ScreenAgent {
         var spsPps: ByteArray? = null
         var gotFirstKey = false
         var encodedSamples = 0L
-        var bridgeFallbackTried = displayBridge !is AdaptiveMirrorBridge || !displayBridge.isUsingSurfaceControl()
+        var bridgeFallbackTried = displayBridge !is AdaptiveMirrorBridge || !displayBridge.canFallbackBridge()
         var encoderEscalationCount = 0
         val streamOriginMs = SystemClock.elapsedRealtime()
         var codecStartMs = streamOriginMs
@@ -1938,11 +1954,12 @@ object ScreenAgent {
                     val elapsedTotalMs = SystemClock.elapsedRealtime() - streamOriginMs
                     if (!bridgeFallbackTried &&
                         displayBridge is AdaptiveMirrorBridge &&
-                        displayBridge.isUsingSurfaceControl() &&
+                        displayBridge.canFallbackBridge() &&
                         elapsedSinceCodecMs >= 380L
                     ) {
                         bridgeFallbackTried = true
                         synchronized(restartLock) {
+                            val wasDm = displayBridge.isUsingDisplayManager()
                             onReleaseCodecOnly()
                             runCatching { displayBridge.destroyDisplay() }
                             val res = runCatching {
@@ -1963,12 +1980,25 @@ object ScreenAgent {
                                     c.release()
                                     error("Reconfigure failed during bridge fallback")
                                 }
-                                val surf = c.createInputSurface()
-                                displayBridge.fallbackToDisplayManager(surf, curInfo, np.w, np.h)
-                                c.start()
-                                CodecStartResult(c, surf, np, cInfo?.name ?: activeCodecName, activeCodecIdx, chosenTier)
+                                var surf: Surface? = null
+                                var displayConfigured = false
+                                try {
+                                    surf = c.createInputSurface()
+                                    if (!displayBridge.fallbackToAlternateBridge(surf, curInfo, np.w, np.h)) {
+                                        error("Alternate bridge unavailable")
+                                    }
+                                    displayConfigured = true
+                                    c.start()
+                                    CodecStartResult(c, surf, np, cInfo?.name ?: activeCodecName, activeCodecIdx, chosenTier)
+                                } catch (t: Throwable) {
+                                    if (displayConfigured) runCatching { displayBridge.destroyDisplay() }
+                                    runCatching { surf?.release() }
+                                    runCatching { c.release() }
+                                    throw t
+                                }
                             }.getOrElse {
-                                displayBridge.markUseDisplayManager()
+                                // Alternate bridge was unavailable or failed to start; restore the working bridge so Stage 2 can still try other encoders.
+                                displayBridge.restoreBridgePreference(preferDm = wasDm)
                                 createConfiguredCodec(outW, outH, activeCodecIdx, activeFormatTier)
                             }
                             codec = res.codec
@@ -2441,8 +2471,8 @@ object ScreenAgent {
     }
 
     /**
-     * Tries SurfaceControlBridge first; if configureDisplay fails at runtime (e.g. Android 14+ QPR),
-     * seamlessly falls back in-place to DisplayManagerBridge without recreating the pipeline.
+     * Tries preferred mirror bridge first (SurfaceControl on <=API 33, DisplayManager on API 34+);
+     * seamlessly fails over bidirectionally (SC <-> DM) if configureDisplay fails or 0 frames arrive.
      */
     private class AdaptiveMirrorBridge(
         private val dpi: Int,
@@ -2451,29 +2481,55 @@ object ScreenAgent {
         @Volatile
         private var active: DisplayBridge? = null
         @Volatile
-        private var triedSc = initialPreferDm
+        private var triedSc = false
         @Volatile
-        private var switchedToDm = initialPreferDm
+        private var triedDm = false
+        @Volatile
+        private var preferDmNext = initialPreferDm
 
-        override fun bridgeName(): String = active?.bridgeName() ?: if (triedSc) "DisplayManager" else "SurfaceControl"
+        override fun bridgeName(): String =
+            active?.bridgeName() ?: if (preferDmNext && !triedDm) "DisplayManager" else "SurfaceControl"
 
-        fun isUsingSurfaceControl(): Boolean = active is SurfaceControlBridge && !switchedToDm
+        fun isUsingSurfaceControl(): Boolean = active is SurfaceControlBridge
 
-        fun markUseDisplayManager() {
-            switchedToDm = true
-            triedSc = true
+        fun isUsingDisplayManager(): Boolean = active is DisplayManagerBridge
+
+        fun canFallbackBridge(): Boolean =
+            (isUsingSurfaceControl() && !triedDm) || (isUsingDisplayManager() && !triedSc)
+
+        fun restoreBridgePreference(preferDm: Boolean) {
+            preferDmNext = preferDm
+            if (preferDm) {
+                triedDm = false
+            } else {
+                triedSc = false
+            }
         }
 
-        fun fallbackToDisplayManager(surface: Surface, info: DisplayMetricsInfo, outW: Int, outH: Int): Boolean {
-            switchedToDm = true
-            triedSc = true
+        fun fallbackToAlternateBridge(surface: Surface, info: DisplayMetricsInfo, outW: Int, outH: Int): Boolean {
+            val fromSc = isUsingSurfaceControl() || (!isUsingDisplayManager() && !preferDmNext)
+            val fromDm = isUsingDisplayManager() || (!isUsingSurfaceControl() && preferDmNext)
             runCatching { active?.destroyDisplay() }
             active = null
-            val dm = DisplayManagerBridge(dpi, isolatedVirtualScreen = false)
-            dm.configureDisplay(surface, info, outW, outH)
-            active = dm
-            System.err.println("BRIDGE_FALLBACK SurfaceControl->DisplayManager")
-            return true
+            return if (fromSc && !triedDm) {
+                triedDm = true
+                preferDmNext = true
+                val dm = DisplayManagerBridge(dpi, isolatedVirtualScreen = false)
+                dm.configureDisplay(surface, info, outW, outH)
+                active = dm
+                System.err.println("BRIDGE_FALLBACK SurfaceControl->DisplayManager")
+                true
+            } else if (fromDm && !triedSc) {
+                triedSc = true
+                preferDmNext = false
+                val sc = SurfaceControlBridge()
+                sc.configureDisplay(surface, info, outW, outH)
+                active = sc
+                System.err.println("BRIDGE_FALLBACK DisplayManager->SurfaceControl")
+                true
+            } else {
+                false
+            }
         }
 
         override fun configureDisplay(surface: Surface, info: DisplayMetricsInfo, outW: Int, outH: Int) {
@@ -2482,16 +2538,40 @@ object ScreenAgent {
                     cur.configureDisplay(surface, info, outW, outH)
                     return
                 } catch (t: Throwable) {
-                    if (cur is SurfaceControlBridge) {
-                        runCatching { cur.destroyDisplay() }
-                        active = null
-                        switchedToDm = true
+                    runCatching { cur.destroyDisplay() }
+                    active = null
+                    if (cur is SurfaceControlBridge && !triedDm) {
+                        preferDmNext = true
+                    } else if (cur is DisplayManagerBridge && !triedSc) {
+                        preferDmNext = false
                     } else {
                         throw t
                     }
                 }
             }
-            if (!triedSc && !switchedToDm) {
+            val tryDmFirst = (preferDmNext && !triedDm) || (triedSc && !triedDm)
+            if (tryDmFirst) {
+                triedDm = true
+                val dmRes = runCatching {
+                    val dm = DisplayManagerBridge(dpi, isolatedVirtualScreen = false)
+                    dm.configureDisplay(surface, info, outW, outH)
+                    dm
+                }
+                dmRes.onSuccess {
+                    active = it
+                    return
+                }
+                if (!triedSc) {
+                    triedSc = true
+                    preferDmNext = false
+                    val sc = SurfaceControlBridge()
+                    sc.configureDisplay(surface, info, outW, outH)
+                    active = sc
+                    return
+                }
+                throw dmRes.exceptionOrNull()!!
+            }
+            if (!triedSc) {
                 triedSc = true
                 val scRes = runCatching {
                     val sc = SurfaceControlBridge()
@@ -2502,11 +2582,17 @@ object ScreenAgent {
                     active = it
                     return
                 }
+                if (!triedDm) {
+                    triedDm = true
+                    preferDmNext = true
+                    val dm = DisplayManagerBridge(dpi, isolatedVirtualScreen = false)
+                    dm.configureDisplay(surface, info, outW, outH)
+                    active = dm
+                    return
+                }
+                throw scRes.exceptionOrNull()!!
             }
-            val dm = DisplayManagerBridge(dpi, isolatedVirtualScreen = false)
-            dm.configureDisplay(surface, info, outW, outH)
-            active = dm
-            switchedToDm = true
+            throw IllegalStateException("Both SurfaceControl and DisplayManager bridges failed")
         }
 
         override fun destroyDisplay() {

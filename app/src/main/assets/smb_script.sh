@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3105
+# smb-rev: 3106
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -2707,6 +2707,57 @@ def sys_env():
     return e
 
 
+_HOST_EXEC_CACHE = None
+
+
+def _host_exec_prefix():
+    """When running inside the Standalone Alpine chroot, enter Android PID 1's mount namespace and root."""
+    global _HOST_EXEC_CACHE
+    if _HOST_EXEC_CACHE is not None:
+        return list(_HOST_EXEC_CACHE)
+    if not os.path.exists("/etc/alpine-release"):
+        _HOST_EXEC_CACHE = []
+        return []
+    bins = []
+    which_ns = shutil.which("nsenter")
+    if which_ns:
+        bins.append([which_ns])
+    for cand in ("/usr/bin/nsenter", "/bin/nsenter", "/system/bin/nsenter"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            item = [cand]
+            if item not in bins:
+                bins.append(item)
+    for bb in ("/data/adb/magisk/busybox", "/data/adb/ksu/bin/busybox", "/data/adb/ap/bin/busybox", "/sbin/.magisk/busybox/busybox"):
+        if os.path.isfile(bb) and os.access(bb, os.X_OK):
+            bins.append([bb, "nsenter"])
+    probe = [
+        "/system/bin/sh", "-c",
+        "test ! -e /etc/alpine-release && (test -x /system/bin/app_process64 || test -x /system/bin/app_process32 || test -x /system/bin/screencap)",
+    ]
+    base_env = sys_env()
+    for base in bins:
+        for flags in (["-t", "1", "-m", "-r", "--"], ["-t", "1", "-m", "-r/proc/1/root", "--"]):
+            prefix = base + flags
+            try:
+                r = subprocess.run(
+                    prefix + probe,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=base_env, timeout=2.0,
+                )
+                if r.returncode == 0:
+                    _HOST_EXEC_CACHE = list(prefix)
+                    return list(_HOST_EXEC_CACHE)
+            except (OSError, subprocess.SubprocessError):
+                continue
+    _HOST_EXEC_CACHE = []
+    return []
+
+
+def _host_cmd(cmd):
+    p = _host_exec_prefix()
+    return (p + list(cmd)) if p else list(cmd)
+
+
 def term_ids():
     st = os.stat(cfg()["prefix"])
     return st.st_uid, st.st_gid
@@ -3026,13 +3077,15 @@ def _refresh_staged_apk(src_apk, staged_apk):
             os.makedirs(os.path.dirname(staged_apk), exist_ok=True)
             tmp_p = staged_apk + ".tmp"
             shutil.copyfile(src_apk, tmp_p)
-            os.chmod(tmp_p, 0o644)
+            os.chmod(tmp_p, 0o444)
             os.utime(tmp_p, (st_src.st_atime, st_src.st_mtime))
             os.replace(tmp_p, staged_apk)
             SCREEN_STATE["agent_unsupported"] = False
             SCREEN_STATE["agent_unsupported_until"] = 0.0
             SCREEN_STATE["mse_failed_until"] = 0.0
             INPUT_AGENT["dead_until"] = 0.0
+        elif (st_dst.st_mode & 0o222) != 0:
+            os.chmod(staged_apk, 0o444)
         return staged_apk
     except OSError:
         return src_apk
@@ -3052,7 +3105,7 @@ def screen_apk(force=False):
     if os.path.exists("/system/bin/app_process"):
         live_apk, _ = _find_apk_in_data_app(pkg)
         if not live_apk and (force or not os.path.isfile(staged_apk)):
-            ok, out = run(["/system/bin/pm", "path", pkg], env=sys_env(), timeout=6.0)
+            ok, out = run(_host_cmd(["/system/bin/pm", "path", pkg]), env=sys_env(), timeout=6.0)
             if ok:
                 for ln in out.splitlines():
                     p = ln[8:].strip() if ln.startswith("package:") else ""
@@ -3062,6 +3115,11 @@ def screen_apk(force=False):
     if live_apk and os.path.isfile(live_apk) and os.path.getsize(live_apk) > 0:
         apk = _refresh_staged_apk(live_apk, staged_apk)
     elif os.path.isfile(staged_apk) and os.path.getsize(staged_apk) > 0:
+        try:
+            if (os.stat(staged_apk).st_mode & 0o222) != 0:
+                os.chmod(staged_apk, 0o444)
+        except OSError:
+            pass
         apk = staged_apk
     if apk:
         try:
@@ -3104,11 +3162,11 @@ def _adb_tcp_listening(port=5555):
 
 def _set_adb_tcp(enable=True, port=5555):
     target_val = str(int(port)) if enable else "-1"
-    run(["/system/bin/setprop", "service.adb.tcp.port", target_val], env=sys_env(), timeout=2.0)
-    ok_r, _ = run(["/system/bin/setprop", "ctl.restart", "adbd"], env=sys_env(), timeout=3.0)
+    run(_host_cmd(["/system/bin/setprop", "service.adb.tcp.port", target_val]), env=sys_env(), timeout=2.0)
+    ok_r, _ = run(_host_cmd(["/system/bin/setprop", "ctl.restart", "adbd"]), env=sys_env(), timeout=3.0)
     if not ok_r:
-        run(["/system/bin/stop", "adbd"], env=sys_env(), timeout=2.0)
-        run(["/system/bin/start", "adbd"], env=sys_env(), timeout=2.0)
+        run(_host_cmd(["/system/bin/stop", "adbd"]), env=sys_env(), timeout=2.0)
+        run(_host_cmd(["/system/bin/start", "adbd"]), env=sys_env(), timeout=2.0)
     deadline = time.time() + 1.8
     listening = _adb_tcp_listening(port)
     while time.time() < deadline and listening != bool(enable):
@@ -3209,6 +3267,8 @@ def agent_env(apk):
             e[k] = d
     if os.path.isdir("/data/local/tmp") and os.access("/data/local/tmp", os.W_OK):
         e["TMPDIR"] = "/data/local/tmp"
+    elif _host_exec_prefix() and e.get("TMPDIR") == "/tmp":
+        e["TMPDIR"] = "/data/local/tmp"
     return e
 
 
@@ -3254,7 +3314,7 @@ def screen_awake(force=False):
         return True
 
     awake = None
-    ok, out = run(["/system/bin/dumpsys", "power"], env=sys_env(), timeout=2.0)
+    ok, out = run(_host_cmd(["/system/bin/dumpsys", "power"]), env=sys_env(), timeout=2.0)
     if ok and out:
         low = out.lower()
         # Check explicit global wakefulness state first so auxiliary displays/AOD never cause false sleep.
@@ -3262,7 +3322,7 @@ def screen_awake(force=False):
         if m_wake:
             awake = (m_wake.group(1) == "awake")
         if awake is None:
-            ok_d, out_d = run(["/system/bin/dumpsys", "display"], env=sys_env(), timeout=2.0)
+            ok_d, out_d = run(_host_cmd(["/system/bin/dumpsys", "display"]), env=sys_env(), timeout=2.0)
             if ok_d and out_d:
                 low_d = out_d.lower()
                 m_ds = re.search(r"(?:display\s+state|mscreenstate)\s*=\s*(on|off|doze|doze_suspend)", low_d)
@@ -3291,7 +3351,7 @@ def screen_dims(force=False):
         return SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
     w, h, rot = SCREEN_STATE["w"], SCREEN_STATE["h"], SCREEN_STATE["rot"]
     got = False
-    ok_d, out_d = run(["/system/bin/dumpsys", "display"], env=sys_env(), timeout=2.5)
+    ok_d, out_d = run(_host_cmd(["/system/bin/dumpsys", "display"]), env=sys_env(), timeout=2.5)
     if ok_d:
         m = (re.search(r"mOverrideDisplayInfo=DisplayInfo\{[^\n]*?\bdisplayId\s+0\b[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
              or re.search(r"mBaseDisplayInfo=DisplayInfo\{[^\n]*?\bdisplayId\s+0\b[^\n]*?\breal\s+(\d+)\s*x\s*(\d+)\b[^\n]*?\brotation\s+(\d)", out_d)
@@ -3303,12 +3363,12 @@ def screen_dims(force=False):
             if dw >= 240 and dh >= 240:
                 w, h, rot, got = dw, dh, drot, True
     if not got:
-        ok, out = run(["/system/bin/wm", "size"], env=sys_env(), timeout=2.5)
+        ok, out = run(_host_cmd(["/system/bin/wm", "size"]), env=sys_env(), timeout=2.5)
         if ok:
             m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(r"Physical size:\s*(\d+)x(\d+)", out)
             if m:
                 w, h = int(m.group(1)), int(m.group(2))
-        ok2, out2 = run(["/system/bin/dumpsys", "input"], env=sys_env(), timeout=2.5)
+        ok2, out2 = run(_host_cmd(["/system/bin/dumpsys", "input"]), env=sys_env(), timeout=2.5)
         if ok2:
             m2 = re.search(r"SurfaceOrientation:\s*(\d)", out2)
             if m2:
@@ -3411,7 +3471,7 @@ def _capture_single_frame(ff, q_name):
     preset = SCREEN_PRESETS.get(q_name, SCREEN_PRESETS["balanced"])
     if ff:
         try:
-            r = subprocess.run(["/system/bin/screencap"], capture_output=True, env=sys_env(), timeout=3)
+            r = subprocess.run(_host_cmd(["/system/bin/screencap"]), capture_output=True, env=sys_env(), timeout=3)
             raw = r.stdout
             if len(raw) >= 16:
                 fw, fh, _fmt = struct.unpack("<III", raw[:12])
@@ -3431,7 +3491,7 @@ def _capture_single_frame(ff, q_name):
                             return "image/jpeg", ff_r.stdout
         except (OSError, subprocess.SubprocessError):
             pass
-    r2 = subprocess.run(["/system/bin/screencap", "-p"], capture_output=True, env=sys_env(), timeout=4)
+    r2 = subprocess.run(_host_cmd(["/system/bin/screencap", "-p"]), capture_output=True, env=sys_env(), timeout=4)
     png = r2.stdout
     if len(png) > 24 and png[:8] == b"\x89PNG\r\n\x1a\n":
         try:
@@ -3450,7 +3510,7 @@ def _screen_device_props():
         return cached
     model, release, sdk = "Android", "", 29
     ok, out = run(
-        ["/system/bin/sh", "-c", "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk"],
+        _host_cmd(["/system/bin/sh", "-c", "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk"]),
         env=sys_env(), timeout=1.8,
     )
     if ok and out:
@@ -3515,10 +3575,10 @@ def save_screen_cfg(raw, apply_sys=True, force_sys=False):
     if apply_sys:
         if force_sys or cfg_obj["show_touches"] != prev["show_touches"]:
             st_val = "1" if cfg_obj["show_touches"] else "0"
-            run(["/system/bin/settings", "put", "system", "show_touches", st_val], env=sys_env(), timeout=2.5)
+            run(_host_cmd(["/system/bin/settings", "put", "system", "show_touches", st_val]), env=sys_env(), timeout=2.5)
         if force_sys or cfg_obj["stay_awake"] != prev["stay_awake"]:
             stay_val = "true" if cfg_obj["stay_awake"] else "false"
-            run(["/system/bin/svc", "power", "stayon", stay_val], env=sys_env(), timeout=2.5)
+            run(_host_cmd(["/system/bin/svc", "power", "stayon", stay_val]), env=sys_env(), timeout=2.5)
     return cfg_obj
 
 
@@ -3654,7 +3714,7 @@ def api_screen_diag(key, force=False):
         for bpath in (agent_bin(), "/system/bin/app_process32"):
             if not os.path.exists(bpath):
                 continue
-            ok, out = run([bpath, "/", "com.example.remote.ScreenAgent", "--info"], env=agent_env(apk), timeout=5.0)
+            ok, out = run(_host_cmd([bpath, "/", "com.example.remote.ScreenAgent", "--info"]), env=agent_env(apk), timeout=5.0)
             if ok and out.strip():
                 first_ln = out.strip().splitlines()[0].strip()
                 try:
@@ -3673,6 +3733,7 @@ def api_screen_diag(key, force=False):
         "ok": bool(agent_info),
         "apk": apk,
         "agent_bin": agent_bin(),
+        "host_exec": (" ".join(_host_exec_prefix()) if _host_exec_prefix() else ("chroot" if os.path.exists("/etc/alpine-release") else "direct")),
         "ffmpeg": bool(ff),
         "screenrecord": os.path.exists("/system/bin/screenrecord"),
         "adb5555": _adb_tcp_listening(5555),
@@ -4049,7 +4110,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
     wlist = [fd for fd in ()]
     try:
         proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            _host_cmd(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=agent_env(apk), start_new_session=True, bufsize=0,
         )
         threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
@@ -4254,7 +4315,7 @@ def _run_screenrecord_ffmpeg(handler, my_gen, key, ff, q_name, sparams, r_wake, 
         ff_err = {"last": ""}
         try:
             sr_proc = subprocess.Popen(
-                sr_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                _host_cmd(sr_cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=sys_env(), start_new_session=True, bufsize=0,
             )
             ff_proc = subprocess.Popen(
@@ -4355,7 +4416,7 @@ def _run_persistent_raw_fallback(handler, my_gen, key, ff, sparams, r_wake, bina
             t0 = time.time()
             if ff:
                 try:
-                    r = subprocess.run(["/system/bin/screencap"], capture_output=True, env=env_sys, timeout=3)
+                    r = subprocess.run(_host_cmd(["/system/bin/screencap"]), capture_output=True, env=env_sys, timeout=3)
                     raw = r.stdout
                     if len(raw) >= 16:
                         fw, fh, _fmt = struct.unpack("<III", raw[:12])
@@ -4427,7 +4488,7 @@ def _run_persistent_raw_fallback(handler, my_gen, key, ff, sparams, r_wake, bina
                     _kill_proc_tree(ff_proc)
                     ff_proc = None
             try:
-                r2 = subprocess.run(["/system/bin/screencap", "-p"], capture_output=True, env=env_sys, timeout=4)
+                r2 = subprocess.run(_host_cmd(["/system/bin/screencap", "-p"]), capture_output=True, env=env_sys, timeout=4)
                 png = r2.stdout
                 if len(png) > 24 and png[:8] == b"\x89PNG\r\n\x1a\n":
                     pw = ph = 0
@@ -4616,7 +4677,7 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
             cmd.append("--screen-off")
 
         proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            _host_cmd(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=agent_env(apk), start_new_session=True, bufsize=0,
         )
         threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
@@ -4860,7 +4921,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
             if sparams.get("screen_off") and sparams.get("source") == "screen":
                 cmd.append("--screen-off")
             proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                _host_cmd(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=agent_env(apk), start_new_session=True, bufsize=0,
             )
             threading.Thread(target=_drain_stderr, args=(proc.stderr, err_info), daemon=True).start()
@@ -5228,7 +5289,7 @@ def _ensure_input_proc_locked(allow_spawn=True):
             p_try = None
             try:
                 p_try = subprocess.Popen(
-                    [bpath, "/", "com.example.remote.ScreenAgent", "--input"],
+                    _host_cmd([bpath, "/", "com.example.remote.ScreenAgent", "--input"]),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=agent_env(apk), start_new_session=True, bufsize=0,
                 )
@@ -5317,7 +5378,7 @@ def screen_input(key, d):
             return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
                     "awake": SCREEN_STATE["awake"], "seconds_left": term_left(key)}
         px, py = parsed
-        subprocess.run(["/system/bin/input", "tap", str(px), str(py)],
+        subprocess.run(_host_cmd(["/system/bin/input", "tap", str(px), str(py)]),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=sys_env(), timeout=4)
         return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
                 "awake": screen_awake(force=False), "seconds_left": term_left(key)}
@@ -5333,15 +5394,15 @@ def screen_input(key, d):
     env = sys_env()
     if kind == "tap":
         px, py = parsed
-        subprocess.run(["/system/bin/input", "tap", str(px), str(py)],
+        subprocess.run(_host_cmd(["/system/bin/input", "tap", str(px), str(py)]),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
     elif kind == "swipe":
         px1, py1, px2, py2, ms = parsed
-        subprocess.run(["/system/bin/input", "swipe", str(px1), str(py1), str(px2), str(py2), str(ms)],
+        subprocess.run(_host_cmd(["/system/bin/input", "swipe", str(px1), str(py1), str(px2), str(py2), str(ms)]),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5)
     elif kind == "key":
         kname, code = parsed
-        subprocess.run(["/system/bin/input", "keyevent", code],
+        subprocess.run(_host_cmd(["/system/bin/input", "keyevent", code]),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
         if kname == "power":
             SCREEN_STATE["awake_at"] = 0.0
@@ -5353,10 +5414,10 @@ def screen_input(key, d):
             if clean_line:
                 encoded = clean_line.replace("%", "").replace(" ", "%s")
                 if encoded:
-                    subprocess.run(["/system/bin/input", "text", encoded],
+                    subprocess.run(_host_cmd(["/system/bin/input", "text", encoded]),
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=6)
             if idx < len(lines) - 1:
-                subprocess.run(["/system/bin/input", "keyevent", "66"],
+                subprocess.run(_host_cmd(["/system/bin/input", "keyevent", "66"]),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
     return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
             "awake": screen_awake(force=(kind == "key")), "seconds_left": term_left(key)}
@@ -7687,7 +7748,7 @@ function teardownMse(){
  clearInterval(c.mseVidTimer);c.mseVidTimer=null;
  clearInterval(c.msePlayT);c.msePlayT=null;
  const vid=$('#scrvid');
- if(vid){try{vid.playbackRate=1.0;vid.pause();vid.removeAttribute('src');vid.load()}catch(e){}}
+ if(vid){try{vid.onerror=null;vid.onloadedmetadata=null;vid.playbackRate=1.0;vid.pause();vid.removeAttribute('src');vid.load()}catch(e){}}
  if(c.mseObjUrl){try{URL.revokeObjectURL(c.mseObjUrl)}catch(e){}c.mseObjUrl=''}
 }
 function stopScreenStream(notify,sendStop){
@@ -8095,6 +8156,7 @@ async function startMseStream(gen){
   const objUrl=URL.createObjectURL(ms);
   c.mseObjUrl=objUrl;
   vid.onloadedmetadata=()=>{try{vid.play().catch(()=>{})}catch(e){}};
+  vid.onerror=failMseNow;
   vid.src=objUrl;
   await new Promise((res,rej)=>{
    const to=setTimeout(()=>rej(new Error('MSE open timeout')),3000);
@@ -8408,7 +8470,7 @@ async function loadScreenRecordings(){
 }
 function scrDiagHtml(d){
  if(!d)return '';
- return `<b>Diagnostics</b> &middot; ${d.ok?'<span style="color:var(--ok)">Agent OK</span>':'<span style="color:var(--bad)">Agent Error</span>'} &middot; ABI: ${E((d.agent&&d.agent.abi)||'?')} &middot; SC:${d.agent&&d.agent.sc_api?'yes':'no'} DM:${d.agent&&d.agent.dm_api?'yes':'no'} &middot; Pref bridge: ${E(d.pref_bridge||'auto')}<br>Encoders: ${E(((d.agent&&d.agent.encoders)||[]).map(x=>x.name+(x.hw?'(HW)':'(SW)')).join(', ')||'none')}${d.last_err?'<br><span style="color:var(--warn)">Last note: '+E(d.last_err)+'</span>':''}`;
+ return `<b>Diagnostics</b> &middot; ${d.ok?'<span style="color:var(--ok)">Agent OK</span>':'<span style="color:var(--bad)">Agent Error</span>'} &middot; ABI: ${E((d.agent&&d.agent.abi)||'?')} &middot; SC:${d.agent&&d.agent.sc_api?'yes':'no'} DM:${d.agent&&d.agent.dm_api?'yes':'no'} &middot; Pref bridge: ${E(d.pref_bridge||'auto')} &middot; Host exec: ${E(d.host_exec||'direct')}<br>Encoders: ${E(((d.agent&&d.agent.encoders)||[]).map(x=>x.name+(x.hw?'(HW)':'(SW)')).join(', ')||'none')}${d.last_err?'<br><span style="color:var(--warn)">Last note: '+E(d.last_err)+'</span>':''}`;
 }
 function scrOverHtml(){
  const c=S.scr;
@@ -9280,7 +9342,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; img-src 'self' blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'")
+                         "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'")
         for k, v in extra:
             self.send_header(k, v)
         self.end_headers()
@@ -9815,7 +9877,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3105" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3106" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10214,7 +10276,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3105)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3106)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10816,7 +10878,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3105)"
+    echo " RootSMB Doctor  (v31 / rev 3106)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10840,7 +10902,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3105" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3106" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi

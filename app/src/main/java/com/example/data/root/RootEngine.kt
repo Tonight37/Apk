@@ -469,8 +469,10 @@ class LibsuRootEngine : RootEngine {
                       if [ ! -f "${'$'}STAGED_APK" ] || [ "${'$'}APK_SRC" -nt "${'$'}STAGED_APK" ] || [ "${'$'}SRC_SZ" != "${'$'}DST_SZ" ]; then
                         mkdir -p "${'$'}PREFIX/var/lib/a30s-admin" 2>/dev/null || true
                         cp -f "${'$'}APK_SRC" "${'$'}STAGED_APK.tmp" 2>/dev/null && \
-                          chmod 644 "${'$'}STAGED_APK.tmp" 2>/dev/null && \
+                          chmod 444 "${'$'}STAGED_APK.tmp" 2>/dev/null && \
                           mv -f "${'$'}STAGED_APK.tmp" "${'$'}STAGED_APK" 2>/dev/null || true
+                      else
+                        chmod 444 "${'$'}STAGED_APK" 2>/dev/null || true
                       fi
                     fi
                     ADMIN_NOTE=""
@@ -1310,7 +1312,7 @@ class LibsuRootEngine : RootEngine {
                 if [ -f "${'$'}APK_PATH" ]; then
                   mkdir -p "${'$'}PREFIX/var/lib/a30s-admin" 2>/dev/null || true
                   cp -f "${'$'}APK_PATH" "${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk.tmp" 2>/dev/null && \
-                    chmod 644 "${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk.tmp" 2>/dev/null && \
+                    chmod 444 "${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk.tmp" 2>/dev/null && \
                     mv -f "${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk.tmp" "${'$'}PREFIX/var/lib/a30s-admin/ScreenAgent.apk" 2>/dev/null || true
                 fi
                 if [ ! -f "${'$'}APK_PATH" ]; then
@@ -2082,7 +2084,7 @@ SHIM
                 fi
               fi
             done
-            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /system_dlkm /vendor_dlkm /vendor_overlay /data/app /data/dalvik-cache /data/misc /data/local/tmp /data/adb /data/media; do
+            for android_dir in /system /vendor /apex /linkerconfig /product /system_ext /odm /system_dlkm /vendor_dlkm /vendor_overlay /oem /metadata /my_product /mnt/vendor /data/app /data/dalvik-cache /data/resource-cache /data/misc /data/local/tmp /data/adb /data/media; do
               bind_dir "${'$'}android_dir" "${'$'}ROOTFS${'$'}android_dir"
             done
             chmod 1777 "${'$'}ROOTFS/data/local/tmp" 2>/dev/null || true
