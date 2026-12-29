@@ -3701,6 +3701,15 @@ def _sock_unsent(handler):
     return 0
 
 
+def _tune_screen_stream_socket(handler):
+    try:
+        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("@ll", 3, 0))
+    except (OSError, struct.error):
+        pass
+
+
 _SOCK_UNSENT_LIMIT = 98304
 
 
@@ -3806,11 +3815,6 @@ def _ws_handshake(handler):
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.close_connection = True
-    try:
-        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-    except OSError:
-        pass
     return True
 
 
@@ -4500,11 +4504,7 @@ def stream_screen(handler, key, q_name, binary=False, cg=0, override=None):
         handler.send_header("Pragma", "no-cache")
         handler.send_header("Connection", "close")
         handler.end_headers()
-        try:
-            handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-        except OSError:
-            pass
+        _tune_screen_stream_socket(handler)
 
         apk = screen_apk()
         ff = screen_ffmpeg()
@@ -4679,11 +4679,7 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
         handler.send_header("Pragma", "no-cache")
         handler.send_header("Connection", "close")
         handler.end_headers()
-        try:
-            handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-        except OSError:
-            pass
+        _tune_screen_stream_socket(handler)
 
         SCREEN_STATE["note"] = ""
         SCREEN_STATE["mse_failed_until"] = 0.0
@@ -4839,6 +4835,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
         if is_mse:
             if not _ws_handshake(handler):
                 return
+            _tune_screen_stream_socket(handler)
             _start_ws_reader(handler, ws_lock, w_cli)
             with SCREEN_LOCK:
                 SCREEN_STATE["engine"] = "h264-mse"
@@ -4976,6 +4973,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
         else:
             if not _ws_handshake(handler):
                 return
+            _tune_screen_stream_socket(handler)
             _start_ws_reader(handler, ws_lock, w_cli)
             use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
             use_sr = bool(ff and os.path.exists("/system/bin/screenrecord"))
@@ -5108,6 +5106,7 @@ def ws_screen_ctrl(handler, key):
                 continue
             kind = str(d.get("type") or "")
             if kind == "ping":
+                term_touch(key)
                 _ws_send_frame(handler.wfile, 0x1, json.dumps({
                     "type": "pong",
                     "seconds_left": term_left(key),
@@ -8192,12 +8191,10 @@ async function startMseStream(gen){
   clearInterval(c.mseVidTimer);c.mseVidTimer=null;
   c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';c.boundEl=null;
   if(!rotated&&S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
-   if(!c.hasFrame)c.consecFails++;else c.consecFails=0;
+   if(!c.hasFrame)c.consecFails=Math.min(10,c.consecFails+1);else c.consecFails=0;
    updateScreenOverlays();
-   if(c.consecFails<5){
-    clearTimeout(c.retryT);
-    c.retryT=setTimeout(()=>syncStreamSrc(true),Math.min(3500,600*Math.max(1,c.consecFails)));
-   }
+   clearTimeout(c.retryT);
+   c.retryT=setTimeout(()=>syncStreamSrc(true),Math.min(5000,600*Math.max(1,c.consecFails)));
   }
  }
 }
@@ -8330,7 +8327,7 @@ async function startBinaryStream(gen){
   retryDelay=gotAny?350:1100;
  }catch(e){
   if(e&&e.name==='AbortError')return;
-  c.errN++;
+  c.errN=Math.min(10,c.errN+1);
   if(!c.hasFrame&&c.errN>=3){c.runtimeFallback=effectiveStreamCodec()==='h264-wc'?'gpu':'mjpeg';syncStreamSrc(true);return}
   retryDelay=Math.min(4000,700*c.errN);
  }
@@ -8338,7 +8335,7 @@ async function startBinaryStream(gen){
   clearTimeout(c.binWatchT);c.binWatchT=null;
   c.abortCtrl=null;c.vidWs=null;c.vidTransport='';c.streamSig='';c.boundEl=null;
   if(S.tab==='screen'&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden){
-   if(!gotAny&&!c.hasFrame)c.consecFails++;else if(gotAny)c.consecFails=0;
+   if(!gotAny&&!c.hasFrame)c.consecFails=Math.min(10,c.consecFails+1);else if(gotAny)c.consecFails=0;
    if(!c.hasFrame&&c.consecFails>=2){
     c.runtimeFallback=effectiveStreamCodec()==='h264-wc'?'gpu':'mjpeg';
     c.consecFails=0;
@@ -8346,16 +8343,14 @@ async function startBinaryStream(gen){
     return;
    }
    updateScreenOverlays();
-   if(c.consecFails<5){
-    clearTimeout(c.retryT);
-    c.retryT=setTimeout(()=>syncStreamSrc(true),Math.max(retryDelay,Math.min(4000,700*c.consecFails)));
-   }
+   clearTimeout(c.retryT);
+   c.retryT=setTimeout(()=>syncStreamSrc(true),Math.max(retryDelay,Math.min(5000,700*c.consecFails)));
   }
  }
 }
 function syncStreamSrc(force){
  const c=S.scr,cv=$('#scrcanvas'),im=$('#scrimg'),vid=$('#scrvid');if(!cv&&!im&&!vid)return;
- const want=S.tab==='screen'&&c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden&&c.consecFails<5;
+ const want=S.tab==='screen'&&c.enabled&&c.unlocked&&(c.awake||c.screenOff)&&!c.paused&&!document.hidden;
  if(!want){stopScreenStream(false);updateScreenOverlays();if(!c.unlocked||!c.enabled||S.tab!=='screen'||document.hidden)closeCtrlWs();return}
  openCtrlWs();
  const eff=effectiveStreamCodec();
@@ -8424,7 +8419,7 @@ function scrOverHtml(){
 function scrWaitHtml(){
  const c=S.scr,isOff=(!c.awake&&!c.screenOff)||c.paused;
  if(isOff||c.hasFrame)return '';
- if(c.consecFails>=5)return `<div class=scrover>${ic('alert','l')}<b>Stream unavailable</b><div class=sub style="color:#94a3b8;margin:0">${E(c.binErr||c.note||'Could not start video capture on the phone.')}</div><div class=btns style="justify-content:center"><button class="btn sm" data-act=scrretry>${ic('refresh','s')} Retry Stream</button><button class="btn g sm" data-act=scrmode>Switch Mode</button></div></div>`;
+ if(c.consecFails>=5)return `<div class=scrover>${ic('alert','l')}<b>Reconnecting to stream</b><div class=sub style="color:#94a3b8;margin:0">${E(c.binErr||c.note||'Video has not started yet. Automatic retries will continue.')}</div><div class=btns style="justify-content:center"><button class="btn sm" data-act=scrretry>${ic('refresh','s')} Retry Now</button><button class="btn g sm" data-act=scrmode>Switch Mode</button></div></div>`;
  return '<div id=scrwait class=scrwait>Starting live stream...</div>';
 }
 function updateScreenOverlays(){
@@ -8920,8 +8915,8 @@ function bindScreenEvents(){
    im.removeAttribute('src');
    S.scr.streamMode='';S.scr.boundEl=null;
    if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.awake||S.scr.screenOff)&&!S.scr.paused&&!document.hidden){
-    S.scr.errN++;S.scr.consecFails++;updateScreenOverlays();
-    if(S.scr.consecFails<5){clearTimeout(S.scr.retryT);const d=Math.min(4000,900*S.scr.errN);S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)}
+    S.scr.errN=Math.min(10,S.scr.errN+1);S.scr.consecFails=Math.min(10,S.scr.consecFails+1);updateScreenOverlays();
+    clearTimeout(S.scr.retryT);const d=Math.min(5000,900*S.scr.errN);S.scr.retryT=setTimeout(()=>syncStreamSrc(true),d)
    }
   });
  }

@@ -194,6 +194,31 @@ class RootSmbEngineAndViewModelTest {
     }
 
     @Test
+    fun adminMirrorRefreshesActiveSessionsAndKeepsRetryingTransientFailures() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val bundled = app.assets.open("smb_script.sh").bufferedReader().use { it.readText() }
+
+        val controlPing = bundled.substringAfter("if kind == \"ping\":")
+            .substringBefore("res = screen_input(key, d)")
+        assertTrue(controlPing.contains("term_touch(key)"))
+        assertTrue(controlPing.indexOf("term_touch(key)") < controlPing.indexOf("\"seconds_left\": term_left(key)"))
+
+        val streamHandlers = listOf(
+            bundled.substringAfter("def stream_screen(handler,").substringBefore("def stream_screen_mp4("),
+            bundled.substringAfter("def stream_screen_mp4(").substringBefore("def _start_ws_reader("),
+            bundled.substringAfter("def ws_screen_video(").substringBefore("def _can_live_drag()"),
+        )
+        assertTrue(streamHandlers.all { it.contains("_tune_screen_stream_socket(handler)") })
+        assertTrue(bundled.contains("socket.SO_SNDTIMEO"))
+
+        val syncStream = bundled.substringAfter("function syncStreamSrc(force){")
+            .substringBefore("async function loadScreenLogs()")
+        assertFalse(syncStream.contains("consecFails<5"))
+        assertTrue(bundled.contains("Automatic retries will continue."))
+        assertFalse(bundled.contains("if(c.consecFails<5){"))
+    }
+
+    @Test
     fun cleanTerminalLineStripsAnsiSequences() {
         val raw = "\u001B[32mPASS\u001B[0m  web page OK"
         assertEquals("PASS  web page OK", LibsuRootEngine.cleanTerminalLine(raw))
