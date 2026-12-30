@@ -1128,7 +1128,9 @@ class LibsuRootEngine : RootEngine {
                 val sysBlock = if (applySystemToggles) {
                     val touchesVal = if (config.showTouches) "1" else "0"
                     val stayVal = if (config.stayAwake) "true" else "false"
+                    val stayPlug = if (config.stayAwake) "7" else "0"
                     "\n/system/bin/settings put system show_touches $touchesVal 2>/dev/null || true\n" +
+                        "/system/bin/settings put global stay_on_while_plugged_in $stayPlug 2>/dev/null || true\n" +
                         "/system/bin/svc power stayon $stayVal 2>/dev/null || true"
                 } else {
                     ""
@@ -1186,6 +1188,7 @@ class LibsuRootEngine : RootEngine {
                 com.example.data.model.MaxSize.P1080 -> 1080
                 com.example.data.model.MaxSize.P720 -> 720
                 com.example.data.model.MaxSize.P480 -> 480
+                com.example.data.model.MaxSize.P360 -> 360
                 com.example.data.model.MaxSize.AUTO -> 0
             }
             val cmd = """

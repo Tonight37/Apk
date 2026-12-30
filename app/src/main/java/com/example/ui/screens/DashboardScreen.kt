@@ -190,7 +190,7 @@ fun DashboardScreen(
 
         // Outdated runtime script upgrade banner
         if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
-            item(key = "upgrade_v31_banner") {
+            item(key = "upgrade_v35_banner") {
                 val installedLabel = when {
                     state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
                         "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"

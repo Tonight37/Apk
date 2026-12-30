@@ -249,6 +249,7 @@ object ScreenAgent {
         data class Swipe(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val durationMs: Int) : InputCmd()
         data class Key(val keyCode: Int) : InputCmd()
         data class Text(val value: String) : InputCmd()
+        data class SetDisplay(val displayId: Int) : InputCmd()
         object Ping : InputCmd()
     }
 
@@ -487,6 +488,7 @@ object ScreenAgent {
     private class Camera2Bridge(
         private val outW: Int,
         private val outH: Int,
+        private val targetFps: Int = 30,
     ) : DisplayBridge {
         override fun bridgeName(): String = "Camera2"
         private val ctx = obtainSystemContext()
@@ -576,6 +578,19 @@ object ScreenAgent {
                             val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             req.addTarget(surface)
                             req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            val fpsRanges = cm.getCameraCharacteristics(cameraId)
+                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                            if (!fpsRanges.isNullOrEmpty()) {
+                                val desired = targetFps.coerceIn(10, 60)
+                                val bestRange = fpsRanges.minByOrNull { r ->
+                                    val upperDiff = abs(r.upper - desired) * 4
+                                    val spanDiff = abs(r.upper - r.lower)
+                                    upperDiff + spanDiff
+                                }
+                                if (bestRange != null) {
+                                    req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
+                                }
+                            }
                             s.setRepeatingRequest(req.build(), null, handler)
                         }.onFailure { sessErr.compareAndSet(null, it) }
                         sessLatch.countDown()
@@ -820,14 +835,15 @@ object ScreenAgent {
             when (parsed.source) {
                 MirrorSource.CAMERA -> {
                     val (camW, camH) = computeScaledSize(curInfo.width, curInfo.height, maxShortSideArg, align = 16)
-                    displayBridge = Camera2Bridge(camW, camH)
+                    displayBridge = Camera2Bridge(camW, camH, maxFps)
                     val actual = (displayBridge as Camera2Bridge).chosenCameraSize
                     curInfo = curInfo.copy(width = actual.first, height = actual.second)
                 }
                 MirrorSource.VIRTUAL -> {
                     displayBridge = try {
                         DisplayManagerBridge(dpi, isolatedVirtualScreen = true)
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        System.err.println("VIRTUAL_FALLBACK=1 ${(t.cause ?: t).message ?: "isolated VirtualDisplay denied"}")
                         // Fall back seamlessly to shared DisplayBridge if isolated VirtualDisplay is restricted.
                         val selected = createBestDisplayBridge(dpi, curInfo, parsed.bridge)
                         if (selected is DisplayBridge) selected else {
@@ -862,6 +878,9 @@ object ScreenAgent {
         if (parsed.screenOff && parsed.source == MirrorSource.SCREEN) {
             if (setPrimaryDisplayPower(off = true)) {
                 physicalPowerOffActive.set(true)
+                System.err.println("SCREEN_OFF=ok")
+            } else {
+                System.err.println("SCREEN_OFF=unsupported")
             }
         }
 
@@ -1845,7 +1864,7 @@ object ScreenAgent {
                             if (isKey) {
                                 gotFirstKey = true
                                 lastKeyMs = SystemClock.elapsedRealtime()
-                            } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 1400L) {
+                            } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 2500L) {
                                 lastKeyMs = SystemClock.elapsedRealtime()
                                 runCatching {
                                     val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
@@ -1879,7 +1898,7 @@ object ScreenAgent {
                         if (effectiveKey) {
                             gotFirstKey = true
                             lastKeyMs = SystemClock.elapsedRealtime()
-                        } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 1400L) {
+                        } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 2500L) {
                             lastKeyMs = SystemClock.elapsedRealtime()
                             runCatching {
                                 val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
@@ -2251,8 +2270,13 @@ object ScreenAgent {
         var touchDown = false
         var downTime = 0L
 
+        var activeDisplayId = Display.DEFAULT_DISPLAY
+
         val mSetDisplayId = runCatching {
             MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        }.getOrNull()
+        val mKeySetDisplayId = runCatching {
+            KeyEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
         }.getOrNull()
         val pointerProps = arrayOf(
             MotionEvent.PointerProperties().apply {
@@ -2289,7 +2313,7 @@ object ScreenAgent {
                 0,
             )
             if (mSetDisplayId != null) {
-                runCatching { mSetDisplayId.invoke(ev, Display.DEFAULT_DISPLAY) }
+                runCatching { mSetDisplayId.invoke(ev, activeDisplayId) }
             }
             try {
                 mInject.invoke(imInstance, ev, injectAsync)
@@ -2308,6 +2332,10 @@ object ScreenAgent {
                 now, now + 8L, KeyEvent.ACTION_UP, keyCode,
                 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD,
             )
+            if (mKeySetDisplayId != null && activeDisplayId != Display.DEFAULT_DISPLAY) {
+                runCatching { mKeySetDisplayId.invoke(down, activeDisplayId) }
+                runCatching { mKeySetDisplayId.invoke(up, activeDisplayId) }
+            }
             mInject.invoke(imInstance, down, injectAsync)
             mInject.invoke(imInstance, up, injectAsync)
         }
@@ -2327,6 +2355,10 @@ object ScreenAgent {
             val reply = try {
                 when (val cmd = parseInputCommand(line)) {
                     is InputCmd.Ping -> "OK\n"
+                    is InputCmd.SetDisplay -> {
+                        activeDisplayId = cmd.displayId.coerceAtLeast(Display.DEFAULT_DISPLAY)
+                        "OK\n"
+                    }
                     is InputCmd.Down -> {
                         val now = SystemClock.uptimeMillis()
                         if (touchDown) {
@@ -2465,6 +2497,10 @@ object ScreenAgent {
                     String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8)
                 }.getOrNull() ?: return null
                 InputCmd.Text(decoded)
+            }
+            "V" -> {
+                val id = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 1024) ?: return null
+                InputCmd.SetDisplay(id)
             }
             else -> null
         }

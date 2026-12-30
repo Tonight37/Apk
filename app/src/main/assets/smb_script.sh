@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3107
+# A30s file server manager (v35) -- Standalone Alpine + Termux
+# smb-rev: 3500
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -1474,6 +1474,8 @@ SCREEN_STATE = {
     "engine": "", "bridge": "", "enc": "", "note": "", "dev": None,
     "pref_bridge": "", "force_bin": "", "last_err": "",
     "tx_fps": 0.0, "tx_kbps": 0.0, "tx_drops": 0,
+    "neg_size": "", "neg_fps": 0, "neg_bps": 0,
+    "screen_off_status": "", "virtual_display_id": 0,
     "diag_cache": None, "diag_at": 0.0,
 }
 SCREEN_PRESETS = {
@@ -2667,24 +2669,55 @@ WAKE_CHECK = WAKE_HELD + r"""if held; then echo "RESULT: the wake lock is ON."; 
 show
 """
 BUTTONS = [
-    {"id": "status", "group": "Server", "label": "Status", "cmd": "smb status"},
-    {"id": "test", "group": "Server", "label": "Self-test", "cmd": "smb test"},
-    {"id": "restart", "group": "Server", "label": "Restart everything", "cmd": "smb start",
+    {"id": "start", "group": "Services", "label": "Start all", "cmd": "smb start"},
+    {"id": "restart", "group": "Services", "label": "Restart everything", "cmd": "smb start",
      "confirm": "This restarts SMB, the web page and this admin page. The page reconnects by itself after about a minute."},
-    {"id": "restart-smb", "group": "Server", "label": "Restart SMB only", "cmd": "smb smb restart"},
-    {"id": "restart-web", "group": "Server", "label": "Restart Web only", "cmd": "smb web restart"},
-    {"id": "stop", "group": "Server", "label": "Stop everything", "cmd": "smb stop",
+    {"id": "stop", "group": "Services", "label": "Stop everything", "cmd": "smb stop",
      "confirm": "This stops SMB, the web page and this admin page. To use them again run  smb start  in Termux."},
-    {"id": "users", "group": "Server", "label": "List users", "cmd": "smb users"},
-    {"id": "logs", "group": "Server", "label": "Show logs", "cmd": "smb logs"},
-    {"id": "autostart", "group": "Server", "label": "Autostart status", "cmd": "smb autostart status"},
+    {"id": "restart-smb", "group": "Services", "label": "Restart SMB", "cmd": "smb smb restart"},
+    {"id": "smb-stop", "group": "Services", "label": "Stop SMB", "cmd": "smb smb stop",
+     "confirm": "Stop only the SMB file server (Web and Admin stay running)?"},
+    {"id": "restart-web", "group": "Services", "label": "Restart Web", "cmd": "smb web restart"},
+    {"id": "web-stop", "group": "Services", "label": "Stop Web", "cmd": "smb web stop",
+     "confirm": "Stop only the web page (SMB and Admin stay running)?"},
+    {"id": "restart-admin", "group": "Services", "label": "Restart Admin", "cmd": "smb admin",
+     "confirm": "Restart the admin page? It reconnects automatically in a few seconds."},
+    {"id": "admin-stop", "group": "Services", "label": "Stop Admin", "cmd": "smb admin stop",
+     "confirm": "Stop only this admin page (SMB and Web stay running)?"},
+    {"id": "status", "group": "Diagnostics", "label": "Status", "cmd": "smb status"},
+    {"id": "test", "group": "Diagnostics", "label": "Self-test", "cmd": "smb test"},
+    {"id": "doctor", "group": "Diagnostics", "label": "Doctor", "cmd": "smb doctor"},
+    {"id": "who", "group": "Diagnostics", "label": "Connected", "cmd": "smb who"},
+    {"id": "users", "group": "Diagnostics", "label": "Extra users", "cmd": "smb users"},
+    {"id": "conf", "group": "Diagnostics", "label": "Active conf", "cmd": "smb conf"},
+    {"id": "version", "group": "Diagnostics", "label": "Version", "cmd": "smb version"},
+    {"id": "autostart", "group": "Diagnostics", "label": "Boot status", "cmd": "smb autostart status"},
+    {"id": "autostart-on", "group": "Diagnostics", "label": "Autostart ON", "cmd": "smb autostart on"},
+    {"id": "autostart-off", "group": "Diagnostics", "label": "Autostart OFF", "cmd": "smb autostart off",
+     "confirm": "Remove Magisk and Termux:Boot startup scripts so servers stay off after reboot?"},
+    {"id": "logs", "group": "Logs", "label": "SMB log", "cmd": "smb logs"},
+    {"id": "logs-web", "group": "Logs", "label": "Web log", "cmd": "smb logs web"},
+    {"id": "logs-admin", "group": "Logs", "label": "Admin log", "cmd": "smb logs admin"},
+    {"id": "logs-install", "group": "Logs", "label": "Install log", "cmd": "smb logs install"},
+    {"id": "webupdate", "group": "Movies & Web", "label": "Update Web", "cmd": "smb webupdate"},
+    {"id": "movies-setup", "group": "Movies & Web", "label": "Movies setup", "cmd": "smb movies setup"},
+    {"id": "movies-check", "group": "Movies & Web", "label": "Movies check", "cmd": "smb movies check"},
+    {"id": "movies-convert", "group": "Movies & Web", "label": "Convert movies", "cmd": "smb movies convert"},
+    {"id": "movies-status", "group": "Movies & Web", "label": "Movies status", "cmd": "smb movies status"},
+    {"id": "movies-stop", "group": "Movies & Web", "label": "Movies stop", "cmd": "smb movies stop",
+     "confirm": "Stop the running movie conversion job?"},
     {"id": "wake-on", "group": "Phone", "label": "Wake lock ON", "cmd": WAKE_ON, "root": True},
     {"id": "wake-off", "group": "Phone", "label": "Wake lock OFF", "cmd": WAKE_OFF, "root": True},
-    {"id": "wake-check", "group": "Phone", "label": "Check wake lock", "cmd": WAKE_CHECK, "root": True},
+    {"id": "wake-check", "group": "Phone", "label": "Wake status", "cmd": WAKE_CHECK, "root": True},
     {"id": "storage", "group": "Phone", "label": "Free space", "cmd": "df -h /storage/emulated/0"},
     {"id": "ip", "group": "Phone", "label": "IP address", "cmd": "ip -4 addr show | grep inet"},
     {"id": "battery", "group": "Phone", "label": "Battery",
      "cmd": 'for d in /sys/class/power_supply/*; do [ "$(cat $d/type 2>/dev/null | tr A-Z a-z)" = battery ] && [ -r "$d/capacity" ] && { echo "$(cat $d/capacity)%  $(cat $d/status 2>/dev/null)"; break; }; done'},
+    {"id": "id", "group": "Phone", "label": "Who am I (id)", "cmd": "id", "root": True},
+    {"id": "ports", "group": "Phone", "label": "Open ports",
+     "cmd": "ss -tuln 2>/dev/null || cat /proc/net/tcp /proc/net/tcp6 | head -n 40", "root": True},
+    {"id": "procs", "group": "Phone", "label": "Server procs",
+     "cmd": "ps -A | grep -E 'smbd|nmbd|quantum|filebrowser|smbadmin|miniserve'", "root": True},
     {"id": "reboot", "group": "Phone", "label": "Reboot phone", "cmd": "/system/bin/reboot", "root": True,
      "confirm": "This restarts the whole phone. Everything starts again by itself only if autostart is set up."},
     {"id": "poweroff", "group": "Phone", "label": "Power off", "cmd": "/system/bin/reboot -p", "root": True,
@@ -3403,7 +3436,7 @@ def _fast_dims():
     return screen_dims(force=False)
 
 
-def _kill_proc_tree(proc):
+def _kill_proc_tree(proc, graceful=False):
     if not proc:
         return
     try:
@@ -3413,7 +3446,7 @@ def _kill_proc_tree(proc):
             except OSError:
                 pass
             try:
-                proc.wait(timeout=0.12)
+                proc.wait(timeout=0.45 if graceful else 0.12)
             except subprocess.TimeoutExpired:
                 pass
         if proc.poll() is None:
@@ -3422,7 +3455,7 @@ def _kill_proc_tree(proc):
             except OSError:
                 proc.terminate()
             try:
-                proc.wait(timeout=0.22)
+                proc.wait(timeout=0.45 if graceful else 0.22)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -3462,8 +3495,9 @@ def stop_screen_stream(bump_gen=True, target_cg=None, stop_input=False):
             os.write(ww, b"x")
         except OSError:
             pass
+    was_scr_off = bool(SCREEN_STATE.get("screen_off_status") == "ok")
     for p in procs:
-        _kill_proc_tree(p)
+        _kill_proc_tree(p, graceful=was_scr_off)
     if stop_input:
         _stop_input_agent()
 
@@ -3585,14 +3619,27 @@ def save_screen_cfg(raw, apply_sys=True, force_sys=False):
     prev = load_screen_cfg()
     cfg_obj = _normalize_screen_cfg(raw, base=prev)
     write_atomic(SCREEN_CFG_FILE, json.dumps(cfg_obj, indent=1), 0o644)
+    warnings = []
     if apply_sys:
         if force_sys or cfg_obj["show_touches"] != prev["show_touches"]:
             st_val = "1" if cfg_obj["show_touches"] else "0"
-            run(_host_cmd(["/system/bin/settings", "put", "system", "show_touches", st_val]), env=sys_env(), timeout=2.5)
+            ok_st, out_st = run(_host_cmd(["/system/bin/settings", "put", "system", "show_touches", st_val]), env=sys_env(), timeout=2.5)
+            if not ok_st:
+                warnings.append("Show Touches setting failed: %s" % (out_st.strip()[:80] or "permission denied"))
         if force_sys or cfg_obj["stay_awake"] != prev["stay_awake"]:
             stay_val = "true" if cfg_obj["stay_awake"] else "false"
-            run(_host_cmd(["/system/bin/svc", "power", "stayon", stay_val]), env=sys_env(), timeout=2.5)
-    return cfg_obj
+            stay_plug = "7" if cfg_obj["stay_awake"] else "0"
+            ok_p, out_p = run(_host_cmd(["/system/bin/settings", "put", "global", "stay_on_while_plugged_in", stay_plug]), env=sys_env(), timeout=2.5)
+            ok_s, out_s = run(_host_cmd(["/system/bin/svc", "power", "stayon", stay_val]), env=sys_env(), timeout=2.5)
+            if not (ok_p or ok_s):
+                warnings.append("Stay Awake setting failed: %s" % ((out_p or out_s).strip()[:80] or "permission denied"))
+    if cfg_obj["source"] != "virtual":
+        SCREEN_STATE["virtual_display_id"] = 0
+        if INPUT_AGENT.get("ready"):
+            _send_via_input_agent("V 0\n", allow_spawn=False)
+    if not cfg_obj["screen_off"]:
+        SCREEN_STATE["screen_off_status"] = ""
+    return cfg_obj, warnings
 
 
 def _screen_captures_dir():
@@ -3697,6 +3744,11 @@ def api_screen_info(key, fast=False):
         "tx_fps": round(float(SCREEN_STATE.get("tx_fps") or 0.0), 1),
         "tx_kbps": round(float(SCREEN_STATE.get("tx_kbps") or 0.0), 1),
         "tx_drops": int(SCREEN_STATE.get("tx_drops") or 0),
+        "neg_size": SCREEN_STATE.get("neg_size") or "",
+        "neg_fps": int(SCREEN_STATE.get("neg_fps") or 0),
+        "neg_bps": int(SCREEN_STATE.get("neg_bps") or 0),
+        "screen_off_status": SCREEN_STATE.get("screen_off_status") or "",
+        "virtual_display_id": int(SCREEN_STATE.get("virtual_display_id") or 0),
         "adb5555": _adb_tcp_listening(5555),
         "presets": list(SCREEN_PRESETS.keys()),
         "device": dev,
@@ -3719,6 +3771,7 @@ def api_screen_diag(key, force=False):
     if force:
         SCREEN_STATE["agent_unsupported"] = False
         SCREEN_STATE["agent_unsupported_until"] = 0.0
+        SCREEN_STATE["pref_bridge"] = ""
     apk = screen_apk(force=force)
     ff = screen_ffmpeg()
     agent_info = None
@@ -3775,16 +3828,24 @@ def _sock_unsent(handler):
     return 0
 
 
-def _tune_screen_stream_socket(handler):
+def _tune_screen_stream_socket(handler, bitrate_bps=4000000):
     try:
+        sndbuf = max(131072, min(262144, int(bitrate_bps or 4000000) // 24))
         handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
         handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("@ll", 3, 0))
-    except (OSError, struct.error):
+    except (OSError, struct.error, ValueError):
         pass
 
 
 _SOCK_UNSENT_LIMIT = 98304
+
+
+def _sock_unsent_limit(bitrate_bps=4000000):
+    try:
+        return max(98304, min(393216, int(bitrate_bps or 4000000) // 32))
+    except (TypeError, ValueError):
+        return _SOCK_UNSENT_LIMIT
 
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -4036,6 +4097,34 @@ def _drain_stderr(pipe, store):
                     m_en = re.search(r"enc=(\S+)", s)
                     if m_en:
                         SCREEN_STATE["enc"] = m_en.group(1)
+                    m_sz = re.search(r"size=(\d+x\d+)", s)
+                    if m_sz:
+                        SCREEN_STATE["neg_size"] = m_sz.group(1)
+                    m_fp = re.search(r"fps=(\d+)", s)
+                    if m_fp:
+                        SCREEN_STATE["neg_fps"] = int(m_fp.group(1))
+                    m_bp = re.search(r"bps=(\d+)", s)
+                    if m_bp:
+                        SCREEN_STATE["neg_bps"] = int(m_bp.group(1))
+                if "AGENT_DIM" in s:
+                    m_sz = re.search(r"size=(\d+x\d+)", s)
+                    if m_sz:
+                        SCREEN_STATE["neg_size"] = m_sz.group(1)
+                if "SCREEN_OFF=ok" in s:
+                    SCREEN_STATE["screen_off_status"] = "ok"
+                elif "SCREEN_OFF=unsupported" in s:
+                    SCREEN_STATE["screen_off_status"] = "unsupported"
+                    SCREEN_STATE["note"] = "Screen Off Mirror is unsupported on this device ROM."
+                if "VIRTUAL_DISPLAY_ID=" in s:
+                    m_vd = re.search(r"VIRTUAL_DISPLAY_ID=(\d+)", s)
+                    if m_vd:
+                        vd_id = int(m_vd.group(1))
+                        SCREEN_STATE["virtual_display_id"] = vd_id
+                        if vd_id > 0 and INPUT_AGENT.get("ready"):
+                            _send_via_input_agent("V %d\n" % vd_id, allow_spawn=False)
+                if "VIRTUAL_FALLBACK=1" in s:
+                    SCREEN_STATE["virtual_display_id"] = 0
+                    SCREEN_STATE["note"] = "Isolated Virtual Screen unavailable on this ROM; mirroring main screen instead."
                 if "logical=" in s:
                     m_dim = re.search(r"logical=(\d+)x(\d+)", s)
                     if m_dim:
@@ -4067,8 +4156,13 @@ def _resolve_stream_params(q_name, scfg, override=None):
         size_val = "0" if c["size"] == "auto" else c["size"]
         fps_val = int(c["fps"])
         bps_val = int(c["bitrate"])
-    jpgq = 82 if size_val in ("0", "1080") else (62 if size_val == "480" else 74)
-    qv = 4 if size_val in ("0", "1080") else (10 if size_val == "480" else 7)
+    # Map both resolution and bitrate into JPEG quality / ffmpeg qv so Bitrate affects GPU JPEG & MJPEG too.
+    base_jpgq = 82 if size_val in ("0", "1080") else (74 if size_val == "720" else (62 if size_val == "480" else 50))
+    base_qv = 4 if size_val in ("0", "1080") else (7 if size_val == "720" else (10 if size_val == "480" else 13))
+    bps_delta_j = 8 if bps_val >= 10000000 else (4 if bps_val >= 6000000 else (-8 if bps_val <= 2800000 else 0))
+    bps_delta_q = -2 if bps_val >= 10000000 else (-1 if bps_val >= 6000000 else (2 if bps_val <= 2800000 else 0))
+    jpgq = max(40, min(92, base_jpgq + bps_delta_j))
+    qv = max(2, min(18, base_qv + bps_delta_q))
     pref_bridge = SCREEN_STATE.get("pref_bridge") or "auto"
     return {
         "source": c["source"],
@@ -4149,7 +4243,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
                 last_awake_chk = now
                 if not screen_awake(force=False):
                     return "sleep"
-            if pending_rsm is not None and _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT:
+            if pending_rsm is not None and _sock_unsent(handler) <= _sock_unsent_limit(sparams["bitrate"]):
                 p_frame, p_w, p_h = pending_rsm
                 _send_stream_frame(handler, use_bin, "image/jpeg", p_frame, p_w, p_h, b"RSM1", 0, ws_lock=ws_lock)
                 frames_sent += 1
@@ -4203,7 +4297,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
                 if magic == "RSH1":
                     SCREEN_STATE["engine"] = "h264-hw"
                     is_cfg_or_key = (flags & 3) != 0
-                    if not is_cfg_or_key and (rsh_wait_key or _sock_unsent(handler) > _SOCK_UNSENT_LIMIT):
+                    if not is_cfg_or_key and (rsh_wait_key or _sock_unsent(handler) > _sock_unsent_limit(sparams["bitrate"])):
                         rsh_wait_key = True
                         SCREEN_STATE["tx_drops"] = int(SCREEN_STATE.get("tx_drops") or 0) + 1
                         continue
@@ -4215,7 +4309,7 @@ def _run_screen_agent(handler, my_gen, key, apk, ff, q_name, sparams, r_wake, bi
                     stat_bytes += len(frame) + 16
                 else:
                     SCREEN_STATE["engine"] = "gpu"
-                    if _sock_unsent(handler) <= _SOCK_UNSENT_LIMIT or frames_sent == 0:
+                    if _sock_unsent(handler) <= _sock_unsent_limit(sparams["bitrate"]) or frames_sent == 0:
                         _send_stream_frame(handler, use_bin, "image/jpeg", frame, ow, oh, b"RSM1", 0, ws_lock=ws_lock)
                         frames_sent += 1
                         stat_frames += 1
@@ -4578,7 +4672,7 @@ def stream_screen(handler, key, q_name, binary=False, cg=0, override=None):
         handler.send_header("Pragma", "no-cache")
         handler.send_header("Connection", "close")
         handler.end_headers()
-        _tune_screen_stream_socket(handler)
+        _tune_screen_stream_socket(handler, sparams["bitrate"])
 
         apk = screen_apk()
         ff = screen_ffmpeg()
@@ -4753,7 +4847,7 @@ def stream_screen_mp4(handler, key, q_name, cg=0, override=None):
         handler.send_header("Pragma", "no-cache")
         handler.send_header("Connection", "close")
         handler.end_headers()
-        _tune_screen_stream_socket(handler)
+        _tune_screen_stream_socket(handler, sparams["bitrate"])
 
         SCREEN_STATE["note"] = ""
         SCREEN_STATE["mse_failed_until"] = 0.0
@@ -4909,7 +5003,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
         if is_mse:
             if not _ws_handshake(handler):
                 return
-            _tune_screen_stream_socket(handler)
+            _tune_screen_stream_socket(handler, sparams["bitrate"])
             _start_ws_reader(handler, ws_lock, w_cli)
             with SCREEN_LOCK:
                 SCREEN_STATE["engine"] = "h264-mse"
@@ -5047,7 +5141,7 @@ def ws_screen_video(handler, key, q_name, cg=0, override=None, mode="bin"):
         else:
             if not _ws_handshake(handler):
                 return
-            _tune_screen_stream_socket(handler)
+            _tune_screen_stream_socket(handler, sparams["bitrate"])
             _start_ws_reader(handler, ws_lock, w_cli)
             use_gpu = bool(apk) and time.time() >= SCREEN_STATE.get("agent_unsupported_until", 0.0)
             use_sr = bool(ff and os.path.exists("/system/bin/screenrecord"))
@@ -7168,6 +7262,7 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:14px}li{margin:4p
 .scrover{position:absolute;inset:0;background:rgba(5,8,20,.84);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;color:#e2e8f0;gap:10px;line-height:1.4}
 .scrwait{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#cbd5e1;font-size:13.5px;font-weight:600;background:rgba(5,8,20,.65);pointer-events:none;line-height:1.4}
 .tapdot{position:absolute;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;border:2.5px solid #38bdf8;background:rgba(56,189,248,.24);pointer-events:none;animation:tapring .42s ease-out forwards}
+.tapdot.hold{width:22px;height:22px;margin:-11px 0 0 -11px;border-width:2px;background:rgba(56,189,248,.32);animation:none;opacity:.92}
 @keyframes tapring{0%{transform:scale(.45);opacity:1}100%{transform:scale(1.45);opacity:0}}
 .hwgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
 .hwgrid .btn{padding:10px 6px;font-size:13px;justify-content:center}
@@ -7243,7 +7338,7 @@ let S={tab:'users',_anim:true,users:[],info:{main:'',host:'',sd:[],shares:[]},co
 
 S.term={loaded:false,enabled:false,unlocked:false,until:0,wake:null,buttons:[],jobs:[],job:null,root:false,cmd:'',pw:'',epw:'',busy:false,poll:null,tick:null};
 S.scr={loaded:false,enabled:false,unlocked:false,unlockBusy:false,until:0,awake:true,w:720,h:1560,gpu:true,ffmpeg:true,engine:'gpu',bridge:'',prefBridge:'',enc:'',note:'',
- txFps:0,txKbps:0,txDrops:0,adb5555:false,adbBusy:false,diag:null,diagBusy:false,
+ txFps:0,txKbps:0,txDrops:0,negSize:'',negFps:0,negBps:0,screenOffStatus:'',virtualDisplayId:0,adb5555:false,adbBusy:false,diag:null,diagBusy:false,
  source:'screen',size:'720',fps:60,bitrate:4000000,codec:'auto',screenOff:false,showTouches:false,stayAwake:false,
  subtab:'cfg',device:{model:'',release:'',sdk:0,camera_supported:false},recs:[],logs:[],cfgBusy:false,cfgSeq:0,snapBusy:false,
  q:(function(){try{return localStorage.getItem('a30s_scr_q')||'balanced'}catch(e){return 'balanced'}})(),
@@ -7579,7 +7674,7 @@ function vLog(){
 
 /* ---------- terminal ---------- */
 const clean=t=>String(t).replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'');
-const BIC={status:'activity',test:'check',restart:'refresh',stop:'power',users:'users',logs:'file',autostart:'clock','wake-on':'zap','wake-off':'moon','wake-check':'search',storage:'disk',ip:'wifi',battery:'battery',reboot:'refresh',poweroff:'power'};
+const BIC={start:'zap',status:'activity',test:'check',doctor:'shield',who:'users',conf:'sliders',version:'info',restart:'refresh','restart-smb':'refresh','restart-web':'refresh','restart-admin':'refresh','smb-stop':'power','web-stop':'power','admin-stop':'power',stop:'power',users:'users',logs:'file','logs-web':'globe','logs-admin':'shield','logs-install':'down',autostart:'clock','autostart-on':'check','autostart-off':'moon',webupdate:'globe','movies-setup':'film','movies-check':'search','movies-convert':'zap','movies-status':'activity','movies-stop':'power','wake-on':'zap','wake-off':'moon','wake-check':'search',storage:'disk',ip:'wifi',battery:'battery',id:'key',ports:'server',procs:'chip',reboot:'refresh',poweroff:'power'};
 async function loadTerm(bg){
  if(bg&&document.hidden)return;
  const t=S.term;
@@ -7709,6 +7804,7 @@ function openCtrlWs(){
   ws.onopen=()=>{
    if(c.ctrlWs!==ws)return;
    c.ctrlWsReady=true;
+    const cc=$('#scrctrlchip');if(cc){cc.className='chip ok';cc.textContent='WS Touch'}
    if(c.liveInput===undefined)c.liveInput=true;
    clearInterval(c.ctrlWsTimer);
    c.ctrlWsTimer=setInterval(()=>{
@@ -7737,6 +7833,7 @@ function openCtrlWs(){
   ws.onclose=()=>{
    if(c.ctrlWs!==ws)return;
    c.ctrlWs=null;c.ctrlWsReady=false;
+    const cc=$('#scrctrlchip');if(cc){cc.className='chip';cc.textContent='HTTP Touch'}
    clearInterval(c.ctrlWsTimer);c.ctrlWsTimer=null;
    if(S.tab==='screen'&&c.enabled&&c.unlocked&&!S.login&&!document.hidden){
     clearTimeout(c.ctrlWsRetry);
@@ -8068,13 +8165,13 @@ async function startMseStream(gen){
    if(lag>0.04){try{vid.currentTime=Math.max(start,end-0.015)}catch(e){}}
    return;
   }
-  if(lag>0.28){
-   try{vid.currentTime=Math.max(start,end-0.025)}catch(e){}
+  if(lag>0.22){
+   try{vid.currentTime=Math.max(start,end-0.02)}catch(e){}
    if(vid.playbackRate!==1.0)vid.playbackRate=1.0;
-  }else if(lag>0.14){
-   if(vid.playbackRate!==1.25)vid.playbackRate=1.25;
+  }else if(lag>0.12){
+   if(vid.playbackRate!==1.2)vid.playbackRate=1.2;
   }else if(lag>0.05){
-   if(vid.playbackRate!==1.08)vid.playbackRate=1.08;
+   if(vid.playbackRate!==1.06)vid.playbackRate=1.06;
   }else if(vid.playbackRate!==1.0){
    vid.playbackRate=1.0;
   }
@@ -8100,8 +8197,8 @@ async function startMseStream(gen){
  };
  const pushMediaBytes=raw=>{
   if(!raw||!raw.length||mseBroken||rotated)return;
-  const nb=new Uint8Array(mediaBuf.length+raw.length);
-  nb.set(mediaBuf,0);nb.set(raw,mediaBuf.length);mediaBuf=nb;
+  if(mediaBuf.length===0){mediaBuf=raw}
+  else{const nb=new Uint8Array(mediaBuf.length+raw.length);nb.set(mediaBuf,0);nb.set(raw,mediaBuf.length);mediaBuf=nb}
   let off=0;
   while(off+8<=mediaBuf.length){
    const sz1=((mediaBuf[off]<<24)|(mediaBuf[off+1]<<16)|(mediaBuf[off+2]<<8)|mediaBuf[off+3])>>>0;
@@ -8210,7 +8307,8 @@ async function startMseStream(gen){
   clearInterval(c.msePlayT);
   c.msePlayT=setInterval(()=>{
    if(c.gen!==gen){clearInterval(c.msePlayT);c.msePlayT=null;return}
-   if(vid.paused&&!c.paused&&c.unlocked&&initDone){try{vid.play().catch(()=>{})}catch(e){}}
+   if(document.hidden||c.paused)return;
+   if(vid.paused&&c.unlocked&&initDone){try{vid.play().catch(()=>{})}catch(e){}}
    tuneMseSync();
   },55);
   let usedWs=false;
@@ -8553,6 +8651,8 @@ function syncScrUi(){
  const rh=$('[data-act=scrretryh264]');if(rh)rh.style.display=c.runtimeFallback?'inline-flex':'none';
  const adbChip=$('#scradbchip');if(adbChip){adbChip.className='chip '+(c.adb5555?'ok':'');adbChip.textContent=c.adb5555?'ADB :5555 active':'ADB :5555 off'}
  const adbBtn=$('[data-act=scradb]');if(adbBtn){adbBtn.disabled=!!c.adbBusy;adbBtn.className='mini '+(c.adb5555?'on':'');adbBtn.textContent=c.adbBusy?'Working...':(c.adb5555?'Disable :5555':'Enable :5555')}
+ const negChip=$('#scrneg');if(negChip){const parts=[];if(c.negSize)parts.push(c.negSize);if(c.negFps>0)parts.push(c.negFps+'fps');if(c.negBps>0)parts.push((c.negBps/1000000).toFixed(c.negBps%1000000===0?0:1)+'M');const nTxt=parts.length?('Out: '+parts.join(' · ')):'';negChip.textContent=nTxt;negChip.style.display=nTxt?'inline-flex':'none'}
+ const ctrlChip=$('#scrctrlchip');if(ctrlChip){const wsOn=!!(c.ctrlWs&&c.ctrlWs.readyState===1);ctrlChip.className='chip '+(wsOn?'ok':'');ctrlChip.textContent=wsOn?'WS Touch':'HTTP Touch'}
  const db=$('[data-act=scrdiag]');if(db){db.disabled=!!c.diagBusy;db.innerHTML=ic('activity','s')+' '+(c.diagBusy?'Probing encoders...':'Run Diagnostics')}
  const dbox=$('#scrdiagbox');if(dbox){dbox.style.display=c.diag?'block':'none';if(c.diag)dbox.innerHTML=scrDiagHtml(c.diag)}
  updateScreenOverlays();
@@ -8561,13 +8661,19 @@ async function saveScreenCfg(restart){
  const c=S.scr;
  const seq=++c.cfgSeq;
  c.cfgBusy=true;
- if(restart){c.runtimeFallback='';c.consecFails=0;c.binErr='';c.hasFrame=false;if($('#scrstage'))syncScrUi()}
+ c.q=(c.size==='1080'||c.size==='auto')?'sharp':((c.size==='480'||c.size==='360')?'fast':'balanced');
+ if(restart){
+  c.runtimeFallback='';c.consecFails=0;c.binErr='';c.note='';c.hasFrame=false;c.negSize='';c.negFps=0;c.negBps=0;
+  stopScreenStream(false,false);
+  if($('#scrstage'))syncScrUi();
+ }
  try{
-  const r=await api('/api/screen/config',scrConfigPayload(restart),6000);
+  const r=await api('/api/screen/config',scrConfigPayload(restart),7000);
   if(seq!==c.cfgSeq)return;
   if(r&&r.config)applyCfgFromServer(r.config);
+  if(r&&r.warnings&&r.warnings.length)toast(r.warnings.join(' · '),true);
   if($('#scrstage'))syncScrUi();
-  if(restart){stopScreenStream(false,false);syncStreamSrc(true)}
+  if(restart)syncStreamSrc(true);
  }catch(e){if(seq===c.cfgSeq)toast(e.message,true)}
  finally{if(seq===c.cfgSeq)c.cfgBusy=false}
 }
@@ -8601,6 +8707,7 @@ async function loadScreenInfo(soft){
   c.awake=r.awake;c.w=r.w||720;c.h=r.h||1560;c.gpu=!!r.gpu;c.ffmpeg=r.ffmpeg;c.engine=r.engine||'gpu';c.bridge=r.bridge||'';c.prefBridge=r.pref_bridge||'';c.enc=r.enc||'';c.note=r.note||'';c.err='';c.softErr=0;
   if(r.live_drag!==undefined&&r.live_drag!==null)c.liveInput=!!r.live_drag;
   c.txFps=r.tx_fps||0;c.txKbps=r.tx_kbps||0;c.txDrops=r.tx_drops||0;c.adb5555=!!r.adb5555;
+  c.negSize=r.neg_size||'';c.negFps=r.neg_fps||0;c.negBps=r.neg_bps||0;c.screenOffStatus=r.screen_off_status||'';c.virtualDisplayId=r.virtual_display_id||0;
   if(r.device)c.device=r.device;
   if(r.config&&!c.cfgBusy)applyCfgFromServer(r.config);
   if(S.info.term)S.info.term.enabled=r.enabled;
@@ -8703,21 +8810,25 @@ function vScreen(){
  const camAllowed=!dev.sdk||dev.sdk>=31;
  const eff=effectiveStreamCodec();
  const liveLbl=scrLabel();
- const fsSizes=[['1080','1080p'],['720','720p'],['480','480p'],['auto','Auto']].map(s=>`<button class="mini ${c.size===s[0]?'on':''}" data-act=scrsz data-v="${s[0]}">${s[1]}</button>`).join('');
+ const fsSizes=[['1080','1080p'],['720','720p'],['480','480p'],['360','360p'],['auto','Auto']].map(s=>`<button class="mini ${c.size===s[0]?'on':''}" data-act=scrsz data-v="${s[0]}">${s[1]}</button>`).join('');
  const isLand=c.w>c.h,isOff=(!c.awake&&!c.screenOff)||c.paused;
  const over=scrOverHtml();
  const waitOver=scrWaitHtml();
+ const negTxt=(()=>{const p=[];if(c.negSize)p.push(c.negSize);if(c.negFps>0)p.push(c.negFps+'fps');if(c.negBps>0)p.push((c.negBps/1000000).toFixed(c.negBps%1000000===0?0:1)+'M');return p.length?('Out: '+p.join(' · ')):''})();
+ const wsCtrlOn=!!(c.ctrlWs&&c.ctrlWs.readyState===1);
  const headerCard=`<div class=card style="padding:12px 14px"><div class=row style="flex-wrap:wrap;gap:8px">
   <span id=scrstat class="chip ${c.paused||(!c.awake&&!c.screenOff)?'warn':'ok'}">${liveLbl}</span>
   <span class=sub style="margin:0"><span id=scrres>${c.w}&times;${c.h}</span> &middot; <span id=scrtimer>${fmtLeft(scrLeft())}</span> left</span>
   <div class=grow></div>
   <button class="btn sm" data-act=scrfull>${ic('max','s')} Fullscreen</button>
   <button class="btn g sm" data-act=scrsnap ${c.snapBusy?'disabled':''}>${c.snapBusy?'Saving...':'Snapshot'}</button>
-  <button class="btn g sm" data-act=scrmode title="Transport">${eff==='h264-mse'?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG'}</button>
+  <button class="btn g sm" data-act=scrmode title="Cycle transport mode">${eff==='h264-mse'?'H.264 MSE':eff==='h264-wc'?'H.264 HW':eff==='mjpeg'?'MJPEG':'GPU JPEG'}</button>
   <button class="btn sm" data-act=scrretryh264 style="${c.runtimeFallback?'':'display:none'}">${ic('refresh','s')} Retry H.264</button>
   <button class="btn g sm" data-act=scrpause>${c.paused?'Resume':'Pause'}</button>
   <button class="btn g sm" data-act=scrlock>${ic('shield','s')} Lock</button></div>
   <div class=row style="margin-top:6px;flex-wrap:wrap;gap:6px"><div class=sub style="margin:0">Target: <b>${targetTxt}</b></div>
+   <span id=scrctrlchip class="chip ${wsCtrlOn?'ok':''}">${wsCtrlOn?'WS Touch':'HTTP Touch'}</span>
+   <span id=scrneg class=chip style="${negTxt?'':'display:none'}">${E(negTxt)}</span>
    <span id=screng class=chip style="${(c.bridge||c.enc)?'':'display:none'}">${E([c.bridge,c.enc].filter(Boolean).join(' · '))}</span>
    <span id=scrtx class=chip style="${c.txKbps>0?'':'display:none'}">${c.txKbps>0?'Server TX: '+c.txFps+' fps · '+fmtScrRate(c.txKbps)+(c.txDrops?' · '+c.txDrops+' drops':''):''}</span>
    <span id=scradbchip class="chip ${c.adb5555?'ok':''}">${c.adb5555?'ADB :5555 active':'ADB :5555 off'}</span>
@@ -8745,7 +8856,7 @@ function vScreen(){
   const dis=x[0]==='camera'&&!camAllowed;
   return `<button class="${c.source===x[0]?'on':''}" data-act=scrsrc data-v="${x[0]}" ${dis?'disabled':''}>${x[1]}</button>`;
  }).join('');
- const szBtns=[['1080','1080p'],['720','720p'],['480','480p'],['auto','Auto']].map(x=>`<button class="${c.size===x[0]?'on':''}" data-act=scrsz data-v="${x[0]}">${x[1]}</button>`).join('');
+ const szBtns=[['1080','1080p'],['720','720p'],['480','480p'],['360','360p'],['auto','Auto']].map(x=>`<button class="${c.size===x[0]?'on':''}" data-act=scrsz data-v="${x[0]}">${x[1]}</button>`).join('');
  const fpsBtns=[60,30,15].map(x=>`<button class="${c.fps===x?'on':''}" data-act=scrfps data-v="${x}">${x} FPS</button>`).join('');
  const bpsBtns=[[12000000,'12 Mbps'],[8000000,'8 Mbps'],[4000000,'4 Mbps'],[2000000,'2 Mbps']].map(x=>`<button class="${c.bitrate===x[0]?'on':''}" data-act=scrbps data-v="${x[0]}">${x[1]}</button>`).join('');
  const cdcBtns=[['auto','Auto'],['h264','H.264 HW'],['gpu','GPU JPEG'],['mjpeg','MJPEG']].map(x=>`<button class="${c.codec===x[0]?'on':''}" data-act=scrcodec data-v="${x[0]}">${x[1]}</button>`).join('');
@@ -8780,7 +8891,7 @@ function vScreen(){
   </div>
   <div class=scrside>
    <div class=card>
-    <div class=sec>scrcpy Wireless Configurator</div>
+    <div class=row style="margin-bottom:4px"><div class=sec style="margin:0">scrcpy Wireless Configurator</div><div class=grow></div><button class=mini data-act=scrreset>Reset</button></div>
     <div class=scrcfg-lbl>Quick Profiles</div>
     <div class=scropts>${presetBtns}</div>
     <div class=scrcfg-lbl>Video Source</div>
@@ -8801,7 +8912,7 @@ function vScreen(){
     <div style="margin-top:10px">
      <div class=scrsw><span>Screen Off Mirror</span><button class="btn sm ${c.screenOff?'':'g'}" data-act=scrtog data-k=screenOff>${c.screenOff?'ON':'Off'}</button></div>
      <div class=scrsw><span>Show Touches</span><button class="btn sm ${c.showTouches?'':'g'}" data-act=scrtog data-k=showTouches>${c.showTouches?'ON':'Off'}</button></div>
-     <div class=scrsw><span>Stay Awake</span><button class="btn sm ${c.stayAwake?'':'g'}" data-act=scrtog data-k=stayAwake>${c.stayAwake?'ON':'Off'}</button></div>
+     <div class=scrsw><span>Stay Awake (charging)</span><button class="btn sm ${c.stayAwake?'':'g'}" data-act=scrtog data-k=stayAwake>${c.stayAwake?'ON':'Off'}</button></div>
     </div>
    </div>
    <div class=card><div class=sec>Navigation &amp; hardware keys</div>
@@ -8962,7 +9073,14 @@ function bindScreenEvents(){
   e.preventDefault();
   sendScreenInput({type:'key',key:'back'},false);
  });
- let scrMoveRaf=0,scrPendingMove=null;
+ let scrMoveRaf=0,scrPendingMove=null,scrHoldDot=null;
+ const setHoldDot=(cx,cy)=>{
+  const br=bz.getBoundingClientRect();
+  if(!scrHoldDot){scrHoldDot=document.createElement('div');scrHoldDot.className='tapdot hold';bz.appendChild(scrHoldDot)}
+  scrHoldDot.style.left=Math.max(0,Math.min(br.width,cx-br.left))+'px';
+  scrHoldDot.style.top=Math.max(0,Math.min(br.height,cy-br.top))+'px';
+ };
+ const clearHoldDot=()=>{if(scrHoldDot){scrHoldDot.remove();scrHoldDot=null}};
  const flushPendingMove=()=>{
   if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}
   const mp=scrPendingMove;scrPendingMove=null;
@@ -8979,9 +9097,11 @@ function bindScreenEvents(){
   if(e.target&&e.target.closest&&e.target.closest('button'))return;
   if(e.button===2||!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;
   e.preventDefault();
+  try{bz.focus({preventScroll:true})}catch(x){}
   try{bz.setPointerCapture(e.pointerId)}catch(x){}
   const p=norm(e),canLive=S.scr.liveInput!==false;
   scrPendingMove=null;
+  setHoldDot(p.cx,p.cy);
   scrPtr={x:p.x,y:p.y,cx:p.cx,cy:p.cy,t:Date.now(),id:e.pointerId,moved:false,lastMoveT:0,sentDown:canLive};
   if(canLive)sendScreenInput({type:'down',x:p.x,y:p.y},true).then(r=>{if(scrPtr&&scrPtr.id===e.pointerId&&r&&r.live_drag===false)scrPtr.sentDown=false});
  });
@@ -8989,6 +9109,7 @@ function bindScreenEvents(){
   if(!scrPtr||scrPtr.id!==e.pointerId)return;
   const p=norm(e),dist=Math.hypot(p.cx-scrPtr.cx,p.cy-scrPtr.cy);
   if(dist>=4)scrPtr.moved=true;
+  setHoldDot(p.cx,p.cy);
   if(!scrPtr.sentDown||S.scr.liveInput===false)return;
   scrPendingMove=p;
   const now=performance.now(),minGap=(S.scr.ctrlWs&&S.scr.ctrlWs.readyState===1)?8:18;
@@ -9003,6 +9124,7 @@ function bindScreenEvents(){
   const end=norm(e),dt=Date.now()-scrPtr.t,dist=Math.hypot(end.cx-scrPtr.cx,end.cy-scrPtr.cy),st=scrPtr;
   if(st.sentDown&&S.scr.liveInput!==false&&scrPendingMove)flushPendingMove();
   else{if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}scrPendingMove=null}
+  clearHoldDot();
   scrPtr=null;
   if(st.sentDown&&S.scr.liveInput!==false){
    if(!st.moved)showTapDot(end.x,end.y,end.cx,end.cy);
@@ -9016,7 +9138,7 @@ function bindScreenEvents(){
   }
  };
  bz.addEventListener('pointerup',finishPtr);
- bz.addEventListener('pointercancel',e=>{if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}scrPendingMove=null;if(scrPtr&&scrPtr.id===e.pointerId&&scrPtr.sentDown&&S.scr.liveInput!==false){const end=norm(e);sendScreenInput({type:'up',x:end.x,y:end.y},true)}scrPtr=null});
+ bz.addEventListener('pointercancel',e=>{clearHoldDot();if(scrMoveRaf){cancelAnimationFrame(scrMoveRaf);scrMoveRaf=0}scrPendingMove=null;if(scrPtr&&scrPtr.id===e.pointerId&&scrPtr.sentDown&&S.scr.liveInput!==false){const end=norm(e);sendScreenInput({type:'up',x:end.x,y:end.y},true)}scrPtr=null});
  bz.addEventListener('wheel',e=>{if(!S.scr.unlocked||S.scr.paused||(!S.scr.awake&&!S.scr.screenOff))return;e.preventDefault();scrWheelDy+=e.deltaY;clearTimeout(scrWheelT);
   scrWheelT=setTimeout(()=>{const d=scrWheelDy;scrWheelDy=0;if(Math.abs(d)<4)return;const down=d>0;sendScreenInput({type:'swipe',x1:.5,y1:down?.68:.32,x2:.5,y2:down?.32:.68,ms:180},false)},85)},{passive:false});
  if(im){
@@ -9128,8 +9250,9 @@ const acts={
  scrdel:async d=>{try{await api('/api/screen/delete-capture',{name:d.n});toast('Deleted '+d.n);await loadScreenRecordings()}catch(x){toast(x.message,true)}},
  scrlogref:()=>loadScreenLogs(),
  scrrecref:()=>loadScreenRecordings(),
+ scrreset:()=>{Object.assign(S.scr,{source:'screen',size:'720',fps:60,bitrate:4000000,codec:'auto',screenOff:false,showTouches:false,stayAwake:false,mode:'auto',runtimeFallback:'',binErr:'',note:'',consecFails:0,wcWarned:false});saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render();toast('Screen settings reset to defaults')},
  scrq:d=>{S.scr.q=d.v;S.scr.consecFails=0;try{localStorage.setItem('a30s_scr_q',d.v)}catch(e){}if($('#scrstage'))syncScrUi();else render();syncStreamSrc(true)},
- scrmode:()=>{const order=['auto','gpu','mjpeg'];const cur=order.indexOf(S.scr.codec);const next=order[(cur+1)%order.length];S.scr.codec=next;S.scr.mode=next==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.consecFails=0;S.scr.errN=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
+ scrmode:()=>{const order=['auto','h264','gpu','mjpeg'];const cur=order.indexOf(S.scr.codec);const next=order[(cur+1)%order.length];S.scr.codec=next;S.scr.mode=next==='mjpeg'?'mjpeg':'auto';S.scr.runtimeFallback='';S.scr.binErr='';S.scr.note='';S.scr.consecFails=0;S.scr.errN=0;saveScreenCfg(true);if($('#scrstage'))syncScrUi();else render()},
  scrfull:()=>{toggleScreenFull()},
  scrfit:()=>{S.scr.fit=!S.scr.fit;const bz=$('#scrbox');if(bz){bz.classList.toggle('fit',S.scr.fit);const b=document.querySelector('[data-act=scrfit]');if(b)b.textContent=S.scr.fit?'Full height':'Fit window'}else render()},
  scrkey:d=>{sendScreenInput({type:'key',key:d.k})},
@@ -9669,10 +9792,15 @@ class H(BaseHTTPRequestHandler):
             if self.path == "/api/screen/config":
                 term_check(unlock_key(self.token()))
                 SCREEN_STATE["mse_failed_until"] = 0.0
-                saved = save_screen_cfg(d, apply_sys=True)
+                saved, warnings = save_screen_cfg(d, apply_sys=True)
                 if d.get("restart_stream"):
+                    SCREEN_STATE["note"] = ""
+                    SCREEN_STATE["last_err"] = ""
+                    SCREEN_STATE["neg_size"] = ""
+                    SCREEN_STATE["neg_fps"] = 0
+                    SCREEN_STATE["neg_bps"] = 0
                     stop_screen_stream(bump_gen=True)
-                return self.send(200, json.dumps({"ok": True, "config": saved}))
+                return self.send(200, json.dumps({"ok": True, "config": saved, "warnings": warnings}))
             if self.path == "/api/screen/snapshot":
                 return self.send(200, json.dumps(api_screen_snapshot(unlock_key(self.token()))))
             if self.path == "/api/screen/delete-capture":
@@ -9946,7 +10074,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3107" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v35 --rev 3500" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10345,7 +10473,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3107)."
+        echo "Installed: the  smb  command is now this version (v35, rev 3500)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10947,7 +11075,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3107)"
+    echo " RootSMB Doctor  (v35 / rev 3500)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10971,7 +11099,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3107" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3500" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi
@@ -11053,6 +11181,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v31" ;;
+    version|-v|--version) echo "smb v35" ;;
     *)              usage ;;
 esac

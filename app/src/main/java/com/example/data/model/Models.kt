@@ -47,8 +47,8 @@ data class RootInfo(
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
-        const val BUNDLED_SCRIPT_VERSION = "v31"
-        const val BUNDLED_SCRIPT_REV = 3107
+        const val BUNDLED_SCRIPT_VERSION = "v35"
+        const val BUNDLED_SCRIPT_REV = 3500
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")
@@ -254,6 +254,7 @@ enum class MaxSize(val apiValue: String, val label: String) {
     P1080("1080", "1080p"),
     P720("720", "720p"),
     P480("480", "480p"),
+    P360("360", "360p"),
     AUTO("auto", "Auto"),
     ;
     companion object {
