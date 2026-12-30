@@ -58,6 +58,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -646,18 +647,20 @@ private fun MirrorDiagnosticsCard(
                 }
 
                 if (diagnostics.encoders.isNotEmpty()) {
-                    val hw = diagnostics.encoders.filter { it.hardware }
-                    val sw = diagnostics.encoders.filter { !it.hardware }
-                    val summary = buildString {
-                        if (hw.isNotEmpty()) {
-                            append("HW AVC: ")
-                            append(hw.joinToString(", ") { it.name })
-                        } else {
-                            append("No HW AVC encoder reported")
-                        }
-                        if (sw.isNotEmpty()) {
-                            append(" • SW: ")
-                            append(sw.joinToString(", ") { it.name })
+                    val summary = remember(diagnostics.encoders) {
+                        val hw = diagnostics.encoders.filter { it.hardware }
+                        val sw = diagnostics.encoders.filter { !it.hardware }
+                        buildString {
+                            if (hw.isNotEmpty()) {
+                                append("HW AVC: ")
+                                append(hw.joinToString(", ") { it.name })
+                            } else {
+                                append("No HW AVC encoder reported")
+                            }
+                            if (sw.isNotEmpty()) {
+                                append(" • SW: ")
+                                append(sw.joinToString(", ") { it.name })
+                            }
                         }
                     }
                     Text(
@@ -1214,14 +1217,16 @@ private fun MirrorLogsCard(
     onFetchAdminLogs: () -> Unit,
     onGoToConsole: () -> Unit,
 ) {
-    val filtered = state.consoleLogs.filter {
-        it.stream == LogStream.STDERR ||
-            it.text.contains("screen", ignoreCase = true) ||
-            it.text.contains("admin", ignoreCase = true) ||
-            it.text.contains("mirror", ignoreCase = true) ||
-            it.text.contains("snapshot", ignoreCase = true) ||
-            it.text.contains("record", ignoreCase = true)
-    }.takeLast(40)
+    val filtered = remember(state.consoleLogs) {
+        state.consoleLogs.filter {
+            it.stream == LogStream.STDERR ||
+                it.text.contains("screen", ignoreCase = true) ||
+                it.text.contains("admin", ignoreCase = true) ||
+                it.text.contains("mirror", ignoreCase = true) ||
+                it.text.contains("snapshot", ignoreCase = true) ||
+                it.text.contains("record", ignoreCase = true)
+        }.takeLast(40)
+    }
 
     Card(
         shape = MaterialTheme.shapes.medium,
@@ -1341,7 +1346,9 @@ private fun CaptureItemRow(
     onOpen: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val stamp = SimpleDateFormat("MMM dd, HH:mm", Locale.US).format(Date(item.modifiedSec * 1000L))
+    val stamp = remember(item.modifiedSec) {
+        SimpleDateFormat("MMM dd, HH:mm", Locale.US).format(Date(item.modifiedSec * 1000L))
+    }
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # A30s file server manager (v31) -- Standalone Alpine + Termux
-# smb-rev: 3106
+# smb-rev: 3107
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -2105,16 +2105,17 @@ def proc_running(name):
 
 def port_ok(p):
     try:
-        hx = ":%04X " % int(p)
+        hx = ":%04X" % int(p)
         for fn in ("/proc/net/tcp", "/proc/net/tcp6"):
             try:
                 with open(fn) as f:
                     for line in f:
-                        if hx in line and (" 0A " in line or line.split()[3] == "0A"):
+                        cols = line.split()
+                        if len(cols) >= 4 and cols[1].upper().endswith(hx) and cols[3] == "0A":
                             return True
             except (OSError, IndexError):
                 pass
-        with socket.create_connection(("127.0.0.1", int(p)), timeout=0.4):
+        with socket.create_connection(("127.0.0.1", int(p)), timeout=2.0):
             return True
     except (OSError, ValueError):
         return False
@@ -2432,14 +2433,14 @@ def control_service(sid, act):
             return res
 
 
-def wd_try(name, ok, restart_fn, label):
-    """Restart a stopped service, but only after two bad checks in a row and at most 3 times in 30 minutes."""
+def wd_try(name, ok, restart_fn, label, min_fails=2):
+    """Restart a stopped service, but only after consecutive bad checks and at most 3 times in 30 minutes."""
     st = WD.setdefault(name, {"fails": 0, "restarts": []})
     if ok:
         st["fails"], st["quiet"] = 0, False
         return
     st["fails"] += 1
-    if st["fails"] < 2:
+    if st["fails"] < min_fails:
         return
     now = time.time()
     st["restarts"] = [t for t in st["restarts"] if now - t < 1800]
@@ -2467,18 +2468,22 @@ def watchdog_tick():
         wd_try("smb", sv["smb"]["ok"], restart_smb, "SMB server")
         if sv["smb"]["ok"]:
             wd_try("nmbd", sv["nmbd"]["ok"], restart_nmbd, "Network name service")
-    if fb_backend() in ("filebrowser", "quantum"):
+    be = fb_backend()
+    if be in ("filebrowser", "quantum"):
         if svc_held("web"):
             WD.setdefault("web", {"fails": 0, "restarts": []})["fails"] = 0
         else:
-            wd_try("web", sv["web"]["ok"], restart_web, "Web page")
-    if fb_backend() == "quantum" and not svc_held("web"):
+            # Never prematurely kill a live web server experiencing transient I/O load while streaming a movie
+            web_alive = proc_exists("fbquantum" if be == "quantum" else "filebrowser")
+            wd_try("web", sv["web"]["ok"], restart_web, "Web page", min_fails=4 if web_alive else 2)
+    if be == "quantum" and not svc_held("web"):
         qb_trim_log()
 
 
 def watchdog_loop():
     CTX.ip = "watchdog"
     time.sleep(float(os.environ.get("A30S_WD_DELAY", "90")))     # let `smb start` finish before judging anything
+    env_tick = os.environ.get("A30S_WD_TICK")
     while True:
         try:
             if not os.path.exists(WD_OFF_FILE):
@@ -2486,7 +2491,15 @@ def watchdog_loop():
             jobs_janitor()
         except Exception as e:
             audit("watchdog error: %s: %s" % (type(e).__name__, e), "watchdog", "error")
-        time.sleep(float(os.environ.get("A30S_WD_TICK", "30")))
+        if env_tick:
+            sleep_s = float(env_tick)
+        elif os.path.exists(WD_OFF_FILE) or (svc_stopped("smb") and svc_stopped("web")):
+            sleep_s = 120.0
+        elif any(v.get("fails", 0) > 0 for v in WD.values()):
+            sleep_s = 20.0
+        else:
+            sleep_s = 60.0
+        time.sleep(sleep_s)
 
 
 def health_text():
@@ -5651,8 +5664,14 @@ def fb_stop():
 def fb_start():
     c = cfg()
     with open(c.get("web_log") or os.devnull, "ab") as lg:
-        subprocess.Popen([c["fb_bin"], "--database", c["fb_db"]], stdin=subprocess.DEVNULL, stdout=lg,
-                         stderr=subprocess.STDOUT, start_new_session=True, env=fb_env())
+        p = subprocess.Popen([c["fb_bin"], "--database", c["fb_db"]], stdin=subprocess.DEVNULL, stdout=lg,
+                             stderr=subprocess.STDOUT, start_new_session=True, env=fb_env())
+    threading.Thread(target=p.wait, daemon=True).start()
+    try:
+        with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
+            f.write("-500")
+    except OSError:
+        pass
     for _ in range(40):
         if fb_port_open():
             FBTOK[0] = ""
@@ -5816,11 +5835,11 @@ def qb_env(s):
         e.pop("LD_PRELOAD", None)
         e.update(HOME=s.get("web_dir") or DIR, TMPDIR="/tmp",
                  PATH="/usr/local/bin:/usr/bin:/bin:" + os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
-                 TZ="UTC")
+                 TZ="UTC", GOGC=e.get("GOGC") or "50")
     else:
         e.update(LD_LIBRARY_PATH=os.path.join(s["prefix"], "lib"), HOME=s.get("web_dir") or DIR,
                  TMPDIR=os.path.join(s["prefix"], "tmp"), PATH=os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
-                 TZ="UTC")      # Quantum's log lines then carry UTC times, which web_sessions() relies on
+                 TZ="UTC", GOGC=e.get("GOGC") or "50")      # UTC timestamps + tighter Go GC for phone RAM
     return e
 
 
@@ -5949,7 +5968,8 @@ def qb_config(s, sources, defaults, level):
     q = json.dumps
     c = ["http:", "  port: %d" % int(s["port"]), "server:", "  database:", "    path: %s" % q(s["db"])]
     if level >= 1:
-        c += ["  logging:", "    - output: stdout", '      levels: "info|warning|error"']
+        cache_dir = os.path.join(s.get("web_dir") or DIR, "cache")
+        c += ["  cacheDir: %s" % q(cache_dir), "  logging:", "    - output: stdout", '      levels: "info|warning|error"']
     c += ["  sources:"]
     for path, name in sorted(sources.items(), key=lambda kv: kv[1].lower()):
         rw = defaults.get(name) == "rw"
@@ -6104,6 +6124,10 @@ def qb_stop(s):
 
 def qb_spawn(s, cfgfile, level, truncate):
     """Start Quantum with this config file and wait until it answers. True if it came up."""
+    try:
+        os.makedirs(os.path.join(s.get("web_dir") or DIR, "cache"), exist_ok=True)
+    except OSError:
+        pass
     with open(s.get("log") or os.devnull, "wb" if truncate else "ab") as lg:
         lg.write(("\n== %s: starting FileBrowser Quantum (config level %d) ==\n" % (time.strftime("%H:%M:%S"), level)).encode())
         lg.flush()
@@ -6202,7 +6226,7 @@ def qb_run(s, sources, users, fresh=False):
     return notes
 
 
-def qb_trim_log(limit=4 * 1024 * 1024, keep=1024 * 1024):
+def qb_trim_log(limit=8 * 1024 * 1024, keep=2 * 1024 * 1024):
     """The web page's log would grow forever (every request is logged): when it gets big keep only the end."""
     try:
         path = qb_settings().get("log")
@@ -6215,6 +6239,7 @@ def qb_trim_log(limit=4 * 1024 * 1024, keep=1024 * 1024):
         with open(path, "r+b") as f:        # the program writes in append mode, so it simply carries on at the new end
             f.truncate(0)
             f.write(tail)
+            f.flush()
     except (FBError, OSError):
         pass
 
@@ -7040,7 +7065,7 @@ svg.i.s{width:16px;height:16px}svg.i.l{width:26px;height:26px}
 h1{font-size:18px;margin:0;line-height:1.2}h2{font-size:17px;margin:0 0 4px}
 .sub{color:var(--mut);font-size:13.5px;margin:2px 0;word-break:break-word}
 .grow{flex:1;min-width:0}
-.ibtn{width:38px;height:38px;border:0;border-radius:12px;background:var(--chip);color:var(--tx);display:grid;place-items:center;flex:none}
+.ibtn{width:42px;height:42px;border:0;border-radius:12px;background:var(--chip);color:var(--tx);display:grid;place-items:center;flex:none}
 .ibtn:active{transform:scale(.93)}
 .pills{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
 .chip{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;border-radius:999px;padding:3px 10px;background:var(--chip);color:var(--mut);white-space:nowrap;text-decoration:none}
@@ -7057,11 +7082,12 @@ h1{font-size:18px;margin:0;line-height:1.2}h2{font-size:17px;margin:0 0 4px}
 .frow .fi{color:var(--mut)}
 .fname{font-weight:600;word-break:break-word}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:12px;background:var(--ac);color:#fff;padding:10px 16px;font-size:15px;font-weight:600;transition:transform .08s}
-.btn:active{transform:scale(.97)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:12px;background:var(--ac);color:#fff;padding:10px 16px;font-size:15px;font-weight:600;transition:transform .08s;cursor:pointer}
+.btn:active:not(:disabled){transform:scale(.97)}
+.btn:disabled,.mini:disabled{opacity:.55;cursor:not-allowed}
 .btn.g{background:var(--chip);color:var(--tx)}.btn.danger{background:var(--badbg);color:var(--bad)}
 .btn.big{width:100%;padding:14px;font-size:16px}.btn.sm{padding:7px 12px;font-size:13.5px;border-radius:10px}
-.mini{border:0;border-radius:9px;background:var(--chip);color:var(--tx);padding:6px 11px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:5px}
+.mini{border:0;border-radius:9px;background:var(--chip);color:var(--tx);padding:6px 12px;min-height:36px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:5px;cursor:pointer}
 .mini.bad{color:var(--bad)}
 input{width:100%;background:var(--bg);color:var(--tx);border:1px solid var(--ln);border-radius:12px;padding:12px;font-size:16px;margin:5px 0 12px}
 input:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px rgba(var(--acrgb),.18)}
@@ -7210,12 +7236,13 @@ const IC={
 const ic=(n,c)=>`<svg class="i ${c||''}" viewBox="0 0 24 24" aria-hidden="true">${IC[n]||''}</svg>`;
 const CATS=[['all','All','file'],['signin','Sign-ins','in'],['security','Security','shield'],['users','Users','users'],['account','Account','key'],['watchdog','Watchdog','activity'],['web','Web page','globe'],['terminal','Terminal','terminal'],['system','System','server']];
 const CATIC=Object.fromEntries(CATS.map(c=>[c[0],c[2]]));
-let S={tab:'users',_anim:true,users:[],info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:''},
- login:false,lg:{u:'',p:'',r:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,
+let S={tab:'users',_anim:true,users:[],info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:'',busy:false},
+ login:false,loginBusy:false,lg:{u:'',p:'',r:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,wdBusy:false,acctBusy:false,yesBusy:false,kickBusy:{},userBusy:{},
+ _lastConn:'',_lastStatus:'',_lastMv:'',
  acct:{u:'',cur:'',nw:'',rep:'',show:false},log:{cat:'all',q:'',entries:[],total:0,limit:60,summary:null,loaded:false,qt:null}};
 
-S.term={loaded:false,enabled:false,unlocked:false,until:0,wake:null,buttons:[],jobs:[],job:null,root:false,cmd:'',pw:'',epw:'',poll:null,tick:null};
-S.scr={loaded:false,enabled:false,unlocked:false,until:0,awake:true,w:720,h:1560,gpu:true,ffmpeg:true,engine:'gpu',bridge:'',prefBridge:'',enc:'',note:'',
+S.term={loaded:false,enabled:false,unlocked:false,until:0,wake:null,buttons:[],jobs:[],job:null,root:false,cmd:'',pw:'',epw:'',busy:false,poll:null,tick:null};
+S.scr={loaded:false,enabled:false,unlocked:false,unlockBusy:false,until:0,awake:true,w:720,h:1560,gpu:true,ffmpeg:true,engine:'gpu',bridge:'',prefBridge:'',enc:'',note:'',
  txFps:0,txKbps:0,txDrops:0,adb5555:false,adbBusy:false,diag:null,diagBusy:false,
  source:'screen',size:'720',fps:60,bitrate:4000000,codec:'auto',screenOff:false,showTouches:false,stayAwake:false,
  subtab:'cfg',device:{model:'',release:'',sdk:0,camera_supported:false},recs:[],logs:[],cfgBusy:false,cfgSeq:0,snapBusy:false,
@@ -7271,22 +7298,32 @@ const meter=(used,total,cls)=>{const p=total?Math.round(used*100/total):0;return
 /* ---------- loading ---------- */
 async function loadUsers(){S.users=(await api('/api/users')).users}
 async function loadInfo(){S.info=await api('/api/info');if(!S.acct.u)S.acct.u=S.info.main}
-async function loadConn(){
+async function loadConn(bg){
+ if(bg&&document.hidden)return;
  try{S.conn=await api('/api/connected')}catch(e){if(e.message==='signin')return;S.conn={error:e.message,rows:null}}
+ const sig=JSON.stringify(S.conn);
+ if(bg&&(S.confirm||document.hidden||sig===S._lastConn))return;
+ S._lastConn=sig;
  if(S.tab==='conn'&&!S.edit&&!S.pick)render()}
-async function loadStatus(){
+async function loadStatus(bg){
+ if(bg&&document.hidden)return;
  try{S.status=await api('/api/status')}catch(e){if(e.message==='signin')return;S.status={error:e.message}}
+ const sig=JSON.stringify(S.status);
+ if(bg&&(S.confirm||document.hidden||sig===S._lastStatus))return;
+ S._lastStatus=sig;
  if(S.tab==='status'&&!S.edit&&!S.pick)render()}
 async function loadLog(listOnly){
+ if(listOnly&&document.hidden)return;
  const g=S.log;
  try{const r=await api('/api/log?cat='+encodeURIComponent(g.cat)+'&q='+encodeURIComponent(g.q)+'&limit='+g.limit);
-  g.entries=r.entries;g.total=r.total;g.summary=r.summary;g.loaded=true}
+  g.entries=r.entries;g.total=r.total;g.summary=r.summary;g.loaded=true;g.err=''}
  catch(e){if(e.message==='signin')return;g.loaded=true;g.err=e.message}
- if(S.edit||S.pick||S.tab!=='log')return;
+ if(S.edit||S.pick||S.tab!=='log'||S.confirm||document.hidden)return;
  if(listOnly&&$('#loglist')){$('#loglist').innerHTML=logList()}else render()}
-async function loadAll(){
- try{await Promise.all([loadInfo(),loadUsers()]);render();loadConn();loadStatus()}
- catch(e){toast(e.message,true);render()}}
+async function loadAll(bg){
+ if(bg&&document.hidden)return;
+ try{await Promise.all([loadInfo(),loadUsers()]);if(bg&&(S.confirm||document.hidden||S.tab==='about')){if(S.tab==='about'&&!S.edit&&!S.pick&&!S.confirm)schedulePoll();return}render();if(!bg){loadConn();loadStatus()}}
+ catch(e){if(!bg)toast(e.message,true);if(!S.confirm&&!document.hidden)render()}}
 
 /* ---------- pieces ---------- */
 function head(){
@@ -7365,7 +7402,7 @@ function vEdit(){
  <button class="${e.web==='ro'?'on':''}" data-act=web data-v=ro>Read only</button>
  <button class="${e.web==='rw'?'on':''}" data-act=web data-v=rw>Read &amp; write</button></div>
  <div class=note>${e.web==='auto'?'Auto: read &amp; write only if every folder above is read &amp; write, otherwise read only.':e.web==='ro'?'Can look at and download files, but not change anything.':'Can also upload, rename, edit and delete files in all of this user\'s folders.'}</div></div>
- <button class="btn big" data-act=save>${e.saving?'Saving...':'Save'}</button></div>`}
+ <button class="btn big" data-act=save ${e.saving?'disabled':''}>${e.saving?'Saving...':'Save'}</button></div>`}
 
 function vPick(){
  const r=S.pick,mv=r.mode==='movies',have=p=>mv?false:S.edit.folders.some(f=>f.path===p);
@@ -7445,8 +7482,8 @@ function vStatus(){
  return top+`<div class=card><div class=sec>Services</div><div style="margin-top:4px">${svc}</div></div>`+wkCard+`
  <div class=card><div class=sec>Phone</div>${warn?'<div style="margin:8px 0">'+warn+'</div>':''}<div class=tiles style="margin-top:8px">${tiles.join('')}</div>${bars}${mem}</div>
  <div class=card><div class=row><div class=grow><b>Watchdog</b> <span class="chip ${wd.on?'ok':'bad'}">${wd.on?'on':'paused'}</span>
-  <div class=sub style="margin-bottom:0">Restarts SMB, the web page and the name service if they stop (checked every 30 seconds, at most 3 times in 30 minutes).${rs?' Restarts lately: '+E(rs)+'.':''}</div></div></div>
-  <div class=btns><button class="btn g sm" data-act=wd>${wd.on?'Pause watchdog':'Turn watchdog on'}</button></div>
+  <div class=sub style="margin-bottom:0">Restarts SMB, the web page and the name service if they stop (checked every 60 seconds when healthy, at most 3 times in 30 minutes).${rs?' Restarts lately: '+E(rs)+'.':''}</div></div></div>
+  <div class=btns><button class="btn g sm" data-act=wd ${S.wdBusy?'disabled':''}>${S.wdBusy?'Working...':(wd.on?'Pause watchdog':'Turn watchdog on')}</button></div>
   <div style="margin-top:10px">${evs}</div></div>`}
 
 /* ---------- movies ---------- */
@@ -7454,12 +7491,16 @@ const MVL={ok:'OK',remux:'Re-wrap',audio:'Fix sound',convert:'Re-encode',broken:
 const mvDo=i=>(i.action==='remux'||i.action==='audio'||i.action==='convert')&&!i.web_copy;
 const fmtDur=s=>s?Math.floor(s/3600)+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+' h':'';
 function mvBusy(){const d=S.mv.data;if(!d)return false;const c=d.convert;return d.scan.state==='scanning'||!!(c&&c.state==='running'&&c.alive)}
-async function loadMovies(){
+async function loadMovies(bg){
+ if(bg&&document.hidden)return;
  const m=S.mv;
  try{const d=await api('/api/movies');m.data=d;m.err='';
   if(!m.folder&&d.default)m.folder=d.default;
   if(d.scan.state==='done'&&d.scan.t!==m.seen){m.seen=d.scan.t;m.sel={};d.scan.items.forEach(i=>{if(mvDo(i))m.sel[i.path]=true})}}
  catch(e){if(e.message==='signin')return;m.err=e.message}
+ const sig=JSON.stringify([m.data,m.err]);
+ if(bg&&(S.confirm||document.hidden||sig===S._lastMv))return;
+ S._lastMv=sig;
  if(S.tab==='movies'&&!S.edit&&!S.pick)render()}
 function mvConvCard(cv){
  const run=cv.state==='running'&&cv.alive,cur=cv.current;
@@ -7539,16 +7580,17 @@ function vLog(){
 /* ---------- terminal ---------- */
 const clean=t=>String(t).replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'');
 const BIC={status:'activity',test:'check',restart:'refresh',stop:'power',users:'users',logs:'file',autostart:'clock','wake-on':'zap','wake-off':'moon','wake-check':'search',storage:'disk',ip:'wifi',battery:'battery',reboot:'refresh',poweroff:'power'};
-async function loadTerm(){
+async function loadTerm(bg){
+ if(bg&&document.hidden)return;
  const t=S.term;
  try{const r=await api('/api/term-info');t.loaded=true;t.enabled=r.enabled;t.unlocked=r.unlocked;t.until=Date.now()+r.seconds_left*1000;t.wake=r.wake;t.buttons=r.buttons;t.err='';
   if(S.info.term)S.info.term.enabled=r.enabled;
   if(r.unlocked)loadJobs()}
  catch(e){if(e.message==='signin')return;t.loaded=true;t.err=e.message}
- if(S.tab==='term'&&!S.edit&&!S.pick)render()}
+ if(S.tab==='term'&&!S.edit&&!S.pick&&!S.confirm&&!document.hidden)render()}
 async function loadJobs(){
  try{S.term.jobs=(await api('/api/term-jobs')).jobs}catch(e){}
- if(S.tab==='term'&&!S.edit&&!S.pick)render()}
+ if(S.tab==='term'&&!S.edit&&!S.pick&&!S.confirm&&!document.hidden)render()}
 function termLeft(){return Math.max(0,Math.round((S.term.until-Date.now())/1000))}
 function fmtLeft(n){return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
 function jobStatus(j){return !j.done?'<span class="chip ac">Running...</span>':(j.rc===0?'<span class="chip ok">Done</span>':j.rc===-9?'<span class="chip warn">Stopped / interrupted</span>':`<span class="chip bad">Exit code ${E(j.rc)}</span>`)}
@@ -7579,7 +7621,7 @@ function vTerm(){
  if(!t.unlocked)return `<div class=card><div class=row><span class="ring" style="background:var(--warnbg);color:var(--warn)">${ic('shield','l')}</span><div class=grow><h2>Terminal is locked</h2>
   <div class=sub style="margin:0">Enter your password to run commands. It locks itself again after 10 idle minutes.</div></div></div>
   <div style="margin-top:14px"><label>Password</label><input data-term=pw type=password value="${E(t.pw)}" autocomplete=current-password></div>
-  <button class="btn big" data-act=termunlock>${ic('key','s')} Unlock</button></div>`;
+  <button class="btn big" data-act=termunlock ${t.busy?'disabled':''}>${ic('key','s')} ${t.busy?'Unlocking...':'Unlock'}</button></div>`;
  const grp={};t.buttons.forEach(b=>{(grp[b.group]=grp[b.group]||[]).push(b)});
  const wk=t.wake===true?'<span class="chip ok">Wake lock: ON</span>':t.wake===false?'<span class="chip">Wake lock: off</span>':'<span class="chip">Wake lock: unknown</span>';
  const groups=Object.keys(grp).map(g=>`<div class=sec style="margin-top:14px">${E(g)}${g==='Phone'?' &nbsp;'+wk:''}</div><div class=qgrid>`+
@@ -8655,7 +8697,7 @@ function vScreen(){
  if(!c.unlocked)return `<div class=card><div class=row><span class="ring" style="background:var(--warnbg);color:var(--warn)">${ic('shield','l')}</span><div class=grow><h2>Remote Screen is locked</h2>
   <div class=sub style="margin:0">Enter your admin password to view and control the phone. Locks automatically after 10 idle minutes.</div></div></div>
   <div style="margin-top:14px"><label>Password</label><input data-scr=pw type=password value="${E(c.pw)}" autocomplete=current-password></div>
-  <button class="btn big" data-act=scrunlock>${ic('key','s')} Unlock</button></div>`;
+  <button class="btn big" data-act=scrunlock ${c.unlockBusy?'disabled':''}>${ic('key','s')} ${c.unlockBusy?'Unlocking...':'Unlock'}</button></div>`;
  const dev=c.device||{};
  const targetTxt=dev.model?`${E(dev.model)}${dev.release?' &bull; Android '+E(dev.release):''}${dev.sdk?' (API '+dev.sdk+')':''}`:'Target device';
  const camAllowed=!dev.sdk||dev.sdk>=31;
@@ -8803,14 +8845,14 @@ function vAbout(){
  <label>New password <span class=hint>(leave empty to keep it)</span></label><input data-acct=nw type="${T}" value="${E(a.nw)}" autocomplete=new-password autocapitalize=off>
  <label>New password again</label><input data-acct=rep type="${T}" value="${E(a.rep)}" autocomplete=new-password autocapitalize=off></div>
  <div class=note style="margin:0 0 10px">Username: letters, numbers and _ . - &middot; Password: 6-64 characters, letters, numbers and _ . @ # + = : , - &middot; Everyone is signed out afterwards.</div>
- <div class=btns style="margin-top:4px"><button class=btn data-act=acctsave>${ic('check','s')} Save changes</button><button class="btn g" data-act=pweye>${a.show?'Hide':'Show'}</button></div></div>
+ <div class=btns style="margin-top:4px"><button class=btn data-act=acctsave ${S.acctBusy?'disabled':''}>${ic('check','s')} ${S.acctBusy?'Saving...':'Save changes'}</button><button class="btn g" data-act=pweye>${a.show?'Hide':'Show'}</button></div></div>
  <div class=card><div class=row><span class="ring" style="background:var(--chip);color:var(--mut)">${ic('terminal','l')}</span><div class=grow><h2>Terminal &amp; Remote Screen (advanced)</h2>
  <div class=sub style="margin:0">Run Termux commands or mirror &amp; control the phone screen. Off by default.</div></div></div>
  ${S.info.term&&S.info.term.enabled?`<div class=note>Terminal &amp; Remote Screen are ON. They ask for your password each time and lock after 10 idle minutes. Anyone who knows the admin password can control the phone - keep it private.</div>
- <div class=btns><button class="btn danger sm" data-act=termoff>Switch off</button></div>`:
+ <div class=btns><button class="btn danger sm" data-act=termoff ${S.term.busy?'disabled':''}>${S.term.busy?'Working...':'Switch off'}</button></div>`:
  `<div class=note>Switching it on lets you unlock both Termux commands and the scrcpy-style Remote Screen viewer using your admin password. Streaming stops completely when paused, closed, or when the phone sleeps.</div>
  <div style="margin-top:10px"><label>Your password</label><input data-term=epw type=password value="${E(S.term.epw)}" autocomplete=current-password></div>
- <div class=btns style="margin-top:4px"><button class=btn data-act=termon>Switch on</button></div>`}</div>
+ <div class=btns style="margin-top:4px"><button class=btn data-act=termon ${S.term.busy?'disabled':''}>${S.term.busy?'Working...':'Switch on'}</button></div>`}</div>
  <div class=card><div class=sec>Appearance</div>
  <div class=seg style="display:flex;margin-top:8px">${[['auto','Auto'],['light','Light'],['dark','Dark']].map(t=>`<button class="${theme()===t[0]?'on':''}" data-act=theme data-v="${t[0]}">${t[1]}</button>`).join('')}</div>
  <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div></div>
@@ -8839,13 +8881,20 @@ function vLogin(){
  <label>Password</label><input data-lg=p type=password value="${E(S.lg.p)}" autocomplete=current-password>
  <label class=chk><input type=checkbox data-lg=r ${S.lg.r?'checked':''}> Keep me signed in on this device (30 days)</label>
  ${S.loginNote?`<div class="msg ok">${E(S.loginNote)}</div>`:''}${S.loginErr?`<div class="msg bad">${E(S.loginErr)}</div>`:''}
- <button class="btn big" data-act=dologin>Sign in</button></div></div>`}
+ <button class="btn big" data-act=dologin ${S.loginBusy?'disabled':''}>${S.loginBusy?'Signing in...':'Sign in'}</button></div></div>`}
 
 function modal(){
  const c=S.confirm;if(!c)return '';
  return `<div class=modal><div class=card><h2>${E(c.title)}</h2><div class=sub>${E(c.text)}</div>
  <div class=btns><button class="btn ${c.danger?'danger':''}" data-act=yes>${E(c.label)}</button><button class="btn g" data-act=noask>Cancel</button></div></div></div>`}
 
+function schedulePoll(){
+ clearTimeout(S.timer);
+ if(S.login||S.edit||S.pick||document.hidden)return;
+ S.timer=setTimeout(()=>{
+  if(document.hidden)return;
+  S.tab==='conn'?loadConn(true):S.tab==='status'?loadStatus(true):S.tab==='movies'?loadMovies(true):S.tab==='log'?loadLog(true):S.tab==='screen'?loadScreenInfo(true):S.tab==='term'?loadTerm(true):loadAll(true)
+ },S.tab==='conn'?8000:S.tab==='status'?12000:S.tab==='screen'?12000:S.tab==='movies'?(mvBusy()?3000:15000):S.tab==='log'?10000:S.tab==='term'?20000:30000)}
 function render(){
  clearTimeout(S.timer);
  const appEl=$('#app');
@@ -8873,11 +8922,11 @@ function render(){
   if(S.tab==='term'&&!S.term.loaded)loadTerm();
   if(S.tab==='screen'&&!S.scr.loaded)loadScreenInfo();
   if(S.tab==='screen'){bindScreenEvents();syncStreamSrc()}
-  if(S.tab==='screen'&&S.scr.unlocked&&!S.scr.tick)S.scr.tick=setInterval(()=>{const e=$('#scrtimer');if(e){const n=scrLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.scr.tick);S.scr.tick=null;stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()}}},1000);
-  if(S.tab!=='screen'&&S.scr.tick){clearInterval(S.scr.tick);S.scr.tick=null}
-  if(S.tab==='term'&&S.term.unlocked&&!S.term.tick)S.term.tick=setInterval(()=>{const e=$('#tleft');if(e){const n=termLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.term.tick);S.term.tick=null;S.term.unlocked=false;S.scr.unlocked=false;render()}}},1000);
-  if(S.tab!=='term'&&S.term.tick){clearInterval(S.term.tick);S.term.tick=null}
-  S.timer=setTimeout(()=>{S.tab==='conn'?loadConn():S.tab==='status'?loadStatus():S.tab==='movies'?loadMovies():S.tab==='log'?loadLog(true):S.tab==='screen'?loadScreenInfo(true):S.tab==='term'?loadTerm():loadAll()},S.tab==='conn'?6000:S.tab==='status'?10000:S.tab==='screen'?12000:S.tab==='movies'?(mvBusy()?2500:15000):S.tab==='log'?8000:S.tab==='term'?20000:30000)}}
+  if(!document.hidden&&S.tab==='screen'&&S.scr.unlocked&&!S.scr.tick)S.scr.tick=setInterval(()=>{const e=$('#scrtimer');if(e){const n=scrLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.scr.tick);S.scr.tick=null;stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()}}},1000);
+  if((S.tab!=='screen'||document.hidden)&&S.scr.tick){clearInterval(S.scr.tick);S.scr.tick=null}
+  if(!document.hidden&&S.tab==='term'&&S.term.unlocked&&!S.term.tick)S.term.tick=setInterval(()=>{const e=$('#tleft');if(e){const n=termLeft();e.textContent=fmtLeft(n);if(n<=0){clearInterval(S.term.tick);S.term.tick=null;S.term.unlocked=false;S.scr.unlocked=false;render()}}},1000);
+  if((S.tab!=='term'||document.hidden)&&S.term.tick){clearInterval(S.term.tick);S.term.tick=null}
+  schedulePoll()}}
 
 /* ---------- actions ---------- */
 async function openPick(p,mode){
@@ -8984,7 +9033,7 @@ function bindScreenEvents(){
  }
 }
 const acts={
- tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
+ tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;S._lastConn='';S._lastStatus='';S._lastMv='';if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
  refresh:()=>{S.log.loaded=false;loadAll()},
  new:()=>{S._anim=true;S.edit={isNew:true,name:'',pw:'',show:false,web:'auto',folders:[]};render()},
  edit:d=>{S._anim=true;const u=S.users.find(x=>x.name===d.n);S.edit={isNew:false,name:u.name,pw:'',show:false,web:u.web.mode,folders:JSON.parse(JSON.stringify(u.folders))};render()},
@@ -9004,56 +9053,63 @@ const acts={
    S.edit=null;await loadUsers();render();toast(r.warning||'Saved',!!r.warning)}
   catch(x){e.saving=false;render();toast(x.message,true)}},
  info:d=>{S.open=S.open===d.n?null:d.n;render()},
- toggle:async d=>{const u=S.users.find(x=>x.name===d.n);
+ toggle:async d=>{if(S.userBusy[d.n])return;const u=S.users.find(x=>x.name===d.n);if(!u)return;S.userBusy[d.n]=true;
   try{const r=await api('/api/toggle',{name:d.n,disabled:!u.disabled});await loadUsers();render();toast(r.warning||(u.disabled?'Enabled':'Disabled'),!!r.warning)}
-  catch(x){toast(x.message,true)}},
+  catch(x){toast(x.message,true)}finally{delete S.userBusy[d.n]}},
  ask:d=>{S.confirm={title:'Delete '+d.n+'?',text:'Their login and access are removed and any open connection is dropped. Files are not touched.',label:'Delete',danger:true,fn:'del',arg:d.n};render()},
  logclear:()=>{S.confirm={title:'Clear the log?',text:'All recorded sign-ins, changes and restarts are erased. This cannot be undone.',label:'Clear log',danger:true,fn:'logwipe'};render()},
  noask:()=>{S.confirm=null;render()},
- yes:async()=>{const c=S.confirm;S.confirm=null;
-  if(c.fn==='del'){try{const r=await api('/api/delete',{name:c.arg});await loadUsers();render();toast(r.warning||'Deleted',!!r.warning)}catch(x){render();toast(x.message,true)}}
-  else if(c.fn==='termconfirm'){c.arg.confirm=true;termGo(c.arg)}
-  else if(c.fn==='logwipe'){try{await api('/api/log-clear',{});S.log.loaded=false;await loadLog();toast('Log cleared')}catch(x){render();toast(x.message,true)}}
+ yes:async()=>{const c=S.confirm;if(!c||S.yesBusy)return;S.yesBusy=true;S.confirm=null;
+  try{
+   if(c.fn==='del'){try{const r=await api('/api/delete',{name:c.arg});await loadUsers();render();toast(r.warning||'Deleted',!!r.warning)}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='termconfirm'){c.arg.confirm=true;termGo(c.arg)}
+   else if(c.fn==='logwipe'){try{await api('/api/log-clear',{});S.log.loaded=false;await loadLog();toast('Log cleared')}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='svcstop'){S.svcBusy[c.arg.id]=true;render();try{const r=await api('/api/service',{id:c.arg.id,act:'stop'});toast((c.arg.id==='smb'?'SMB server':'Web page')+' stopped');await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy[c.arg.id];render()}}
    else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
-   else if(c.fn==='mvgo'){try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths});toast('Started: '+r.n+' movie'+(r.n===1?'':'s'));await loadMovies()}catch(x){render();toast(x.message,true)}}},
+   else if(c.fn==='mvgo'){try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths});toast('Started: '+r.n+' movie'+(r.n===1?'':'s'));await loadMovies()}catch(x){render();toast(x.message,true)}}
+  }finally{S.yesBusy=false}},
  mvpick:()=>openPick(S.mv.folder||S.info.internal||'/storage/emulated/0','movies'),
  usemv:d=>{S.mv.folder=d.p;S.pick=null;render()},
- mvcheck:async()=>{try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;await loadMovies()}catch(x){toast(x.message,true)}},
+ mvcheck:async()=>{if(S.mv.busy)return;S.mv.busy=true;try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false}},
  mvtoggle:d=>{S.mv.sel[d.p]=!S.mv.sel[d.p];render()},
  mvall:()=>{S.mv.sel={};((S.mv.data&&S.mv.data.scan.items)||[]).forEach(i=>{if(mvDo(i))S.mv.sel[i.path]=true});render()},
  mvnone:()=>{S.mv.sel={};render()},
  mvstart:()=>{const its=((S.mv.data&&S.mv.data.scan.items)||[]).filter(i=>mvDo(i)&&S.mv.sel[i.path]),nre=its.filter(i=>i.action==='convert').length;
   S.confirm={title:'Make web copies of '+its.length+' movie'+(its.length===1?'':'s')+'?',text:'Each copy is saved next to its original as Name.web.mp4 and the original is never changed.'+(nre?' '+nre+' of them need a full re-encode, which is slow and makes the phone warm: keep it charging.':' This should be quick.')+' It keeps going in the background and you can stop it any time.',label:'Start',fn:'mvgo'};render()},
- mvstop:async()=>{try{const r=await api('/api/movies-stop',{});toast(r.msg);await loadMovies()}catch(x){toast(x.message,true)}},
+ mvstop:async()=>{if(S.mv.busy)return;S.mv.busy=true;try{const r=await api('/api/movies-stop',{});toast(r.msg);S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false}},
  wask:d=>{S.confirm={title:'Sign out '+d.n+'?',text:'The web page can only sign everybody out at once, so this signs out every web page visitor, not just '+d.n+'. They can log in again straight away and uploads in progress are interrupted. To keep '+d.n+' out, switch them off on the Users tab.',label:'Sign everyone out',danger:true,fn:'wsignout'};render()},
- kick:async d=>{try{await api('/api/kick',{pid:+d.pid});toast('Disconnected');setTimeout(loadConn,800)}catch(x){toast(x.message,true)}},
+ kick:async d=>{const pid=+d.pid;if(S.kickBusy[pid])return;S.kickBusy[pid]=true;try{await api('/api/kick',{pid});toast('Disconnected');setTimeout(()=>loadConn(false),800)}catch(x){toast(x.message,true)}finally{delete S.kickBusy[pid]}},
  svcact:async d=>{
   const id=d.id,act=d.sact,lbl=id==='smb'?'SMB server':'Web page';
+  if(S.svcBusy[id])return;
   if(act==='stop'){S.confirm={title:'Stop '+lbl+'?',text:'Connections to '+lbl+' will close until you start it again. The other services stay running.',label:'Stop '+lbl,danger:true,fn:'svcstop',arg:{id}};render();return}
   S.svcBusy[id]=true;render();
-  try{const r=await api('/api/service',{id,act});toast(lbl+' '+(act==='start'?'started':'restarted')+(r.detail?' ('+r.detail+')':''));await Promise.all([loadInfo(),loadStatus()])}
+  try{const r=await api('/api/service',{id,act});toast(lbl+' '+(act==='start'?'started':'restarted')+(r.detail?' ('+r.detail+')':''));S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}
   catch(x){toast(x.message,true)}finally{delete S.svcBusy[id];render()}},
  wakelock:async()=>{if(S.wkBusy)return;S.wkBusy=true;const next=!(S.status&&S.status.wakelock&&S.status.wakelock.held);render();
   try{const r=await api('/api/wakelock',{on:next});if(S.status)S.status.wakelock=r;toast(r.held?'Wake lock ON':'Wake lock released')}
-  catch(x){toast(x.message,true)}finally{S.wkBusy=false;await loadStatus()}},
- wd:async()=>{try{await api('/api/watchdog',{on:!S.status.watchdog.on});await loadStatus();toast(S.status.watchdog.on?'Watchdog is on':'Watchdog paused')}catch(x){toast(x.message,true)}},
+  catch(x){toast(x.message,true)}finally{S.wkBusy=false;S._lastStatus='';await loadStatus()}},
+ wd:async()=>{if(S.wdBusy||!S.status||!S.status.watchdog)return;S.wdBusy=true;render();try{const r=await api('/api/watchdog',{on:!S.status.watchdog.on});toast(r.on?'Watchdog is on':'Watchdog paused');S._lastStatus='';await loadStatus()}catch(x){toast(x.message,true)}finally{S.wdBusy=false;render()}},
  logcat:d=>{S.log.cat=d.c;S.log.limit=60;S.log.loaded=false;render()},
  logmore:()=>{S.log.limit+=60;loadLog(true)},
  theme:d=>{try{localStorage.setItem('a30s_theme',d.v)}catch(e){}applyTheme();render()},
  accent:d=>{try{localStorage.setItem('a30s_accent',d.v)}catch(e){}applyTheme();render()},
  pweye:()=>{S.acct.show=!S.acct.show;render()},
- acctsave:async()=>{const a=S.acct;
+ acctsave:async()=>{if(S.acctBusy)return;const a=S.acct;
+  const u=String(a.u||'').trim();
+  if(!u||!/^[A-Za-z0-9_.-]+$/.test(u)){toast('Username can only use letters, numbers and _ . -',true);return}
   if(a.nw!==a.rep){toast('The new password and the repeat do not match',true);return}
+  if(a.nw&&(a.nw.length<6||a.nw.length>64)){toast('New password must be 6-64 characters',true);return}
   if(!a.cur){toast('Enter your current password to save',true);return}
-  try{const r=await api('/api/account',{current:a.cur,username:a.u,new:a.nw});
-   goLogin('Login changed'+(r.warning?' (note: '+r.warning+')':'')+'. Sign in with the new details.',a.u)}
-  catch(x){toast(x.message,true)}},
- termon:async()=>{try{await api('/api/term-enable',{on:true,password:S.term.epw});S.term.epw='';S.info.term={enabled:true};S.term.loaded=false;S.scr.loaded=false;toast('Terminal & Remote Screen switched on');S.tab='term';render()}catch(x){toast(x.message,true)}},
- termoff:async()=>{try{await api('/api/term-enable',{on:false});stopScreenStream(true);toggleScreenFull(false);S.info.term={enabled:false};S.term.enabled=false;S.term.unlocked=false;S.term.job=null;S.scr.enabled=false;S.scr.unlocked=false;if(S.tab==='term'||S.tab==='screen')S.tab='about';toast('Switched off');render()}catch(x){toast(x.message,true)}},
- termunlock:async()=>{try{await api('/api/term-unlock',{password:S.term.pw});S.term.pw='';S.term.loaded=false;S.scr.loaded=false;await loadTerm()}catch(x){S.term.pw='';render();toast(x.message,true)}},
+  S.acctBusy=true;render();
+  try{const r=await api('/api/account',{current:a.cur,username:u,new:a.nw});
+   goLogin('Login changed'+(r.warning?' (note: '+r.warning+')':'')+'. Sign in with the new details.',u)}
+  catch(x){toast(x.message,true)}finally{S.acctBusy=false;if(!S.login)render()}},
+ termon:async()=>{if(S.term.busy)return;if(!S.term.epw){toast('Enter your password first',true);return}S.term.busy=true;render();try{await api('/api/term-enable',{on:true,password:S.term.epw});S.term.epw='';S.info.term={enabled:true};S.term.loaded=false;S.scr.loaded=false;toast('Terminal & Remote Screen switched on');S.tab='term'}catch(x){toast(x.message,true)}finally{S.term.busy=false;render()}},
+ termoff:async()=>{if(S.term.busy)return;S.term.busy=true;render();try{await api('/api/term-enable',{on:false});stopScreenStream(true);toggleScreenFull(false);S.info.term={enabled:false};S.term.enabled=false;S.term.unlocked=false;S.term.job=null;S.scr.enabled=false;S.scr.unlocked=false;if(S.tab==='term'||S.tab==='screen')S.tab='about';toast('Switched off')}catch(x){toast(x.message,true)}finally{S.term.busy=false;render()}},
+ termunlock:async()=>{if(S.term.busy)return;S.term.busy=true;render();try{await api('/api/term-unlock',{password:S.term.pw});S.term.pw='';S.term.loaded=false;S.scr.loaded=false;await loadTerm()}catch(x){S.term.pw='';toast(x.message,true)}finally{S.term.busy=false;render()}},
  termlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.term.unlocked=false;S.scr.unlocked=false;S.term.job=null;clearTimeout(S.term.poll);render()},
- scrunlock:async()=>{try{await api('/api/term-unlock',{password:S.scr.pw});S.scr.pw='';S.scr.loaded=false;S.term.loaded=false;await loadScreenInfo()}catch(x){S.scr.pw='';render();toast(x.message,true)}},
+ scrunlock:async()=>{if(S.scr.unlockBusy)return;S.scr.unlockBusy=true;render();try{await api('/api/term-unlock',{password:S.scr.pw});S.scr.pw='';S.scr.loaded=false;S.term.loaded=false;await loadScreenInfo()}catch(x){S.scr.pw='';toast(x.message,true)}finally{S.scr.unlockBusy=false;render()}},
  scrlock:async()=>{try{await api('/api/term-lock',{})}catch(x){}stopScreenStream(true);toggleScreenFull(false);S.scr.unlocked=false;S.term.unlocked=false;render()},
  scrretry:()=>{S.scr.err='';S.scr.consecFails=0;S.scr.errN=0;S.scr.binErr='';S.scr.hasFrame=false;if($('#scrstage')){updateScreenOverlays();loadScreenInfo(true);syncStreamSrc(true)}else{S.scr.loaded=false;loadScreenInfo();render()}},
  scrpause:()=>{S.scr.paused=!S.scr.paused;if(S.scr.paused)stopScreenStream(true);else{S.scr.consecFails=0;S.scr.errN=0}if($('#scrstage')){syncScrUi();syncStreamSrc(true)}else render()},
@@ -9077,7 +9133,7 @@ const acts={
  scrfull:()=>{toggleScreenFull()},
  scrfit:()=>{S.scr.fit=!S.scr.fit;const bz=$('#scrbox');if(bz){bz.classList.toggle('fit',S.scr.fit);const b=document.querySelector('[data-act=scrfit]');if(b)b.textContent=S.scr.fit?'Full height':'Fit window'}else render()},
  scrkey:d=>{sendScreenInput({type:'key',key:d.k})},
- scrwake:async()=>{await sendScreenInput({type:'key',key:'power'});setTimeout(()=>loadScreenInfo(true),450)},
+ scrwake:async()=>{await sendScreenInput({type:'key',key:'power'});setTimeout(()=>{if(S.tab==='screen'&&!document.hidden)loadScreenInfo(true)},450)},
  scrsend:()=>{const s=S.scr.text;if(!s)return;S.scr.text='';document.querySelectorAll('[data-scr=text]').forEach(el=>el.value='');sendScreenInput({type:'text',text:s})},
  termroot:d=>{S.term.root=d.v==='1';render()},
  termbtn:d=>{termGo({button:d.b})},
@@ -9086,9 +9142,9 @@ const acts={
  termcopy:()=>{if(S.term.job)copy(clean(S.term.job.out))},
  termclear:()=>{clearTimeout(S.term.poll);S.term.job=null;render()},
  termopen:async d=>{try{const r=await api('/api/term-job?id='+d.id+'&from=0');clearTimeout(S.term.poll);S.term.job={id:r.id,cmd:r.cmd,root:r.root,out:r.out,pos:r.pos,done:r.done,rc:r.rc,err:0};render();if(!r.done)pollJob()}catch(x){toast(x.message,true)}},
- dologin:async()=>{const g=S.lg;S.loginErr='';S.loginNote='';
+ dologin:async()=>{if(S.loginBusy)return;const g=S.lg;S.loginBusy=true;S.loginErr='';S.loginNote='';render();
   try{await api('/api/login',{username:g.u,password:g.p,remember:g.r});S.login=false;g.p='';await loadAll()}
-  catch(e){S.loginErr=e.message;g.p='';render()}},
+  catch(e){S.loginErr=e.message;g.p=''}finally{S.loginBusy=false;if(S.login)render()}},
  signout:async()=>{try{await api('/api/logout',{})}catch(e){}goLogin('',S.lg.u)},
  signoutall:async()=>{try{await api('/api/logout-all',{})}catch(e){}goLogin('',S.lg.u)}
 };
@@ -9130,8 +9186,21 @@ document.addEventListener('paste',e=>{
  }});
 document.addEventListener('visibilitychange',()=>{
  const c=S.scr;clearTimeout(c.hideT);
- if(document.hidden){c.hideT=setTimeout(()=>{if(document.hidden)stopScreenStream(true)},1500)}
- else if(S.tab==='screen'){c.consecFails=0;c.errN=0;loadScreenInfo(true);syncStreamSrc(false)}
+ if(document.hidden){
+  clearTimeout(S.timer);S.timer=null;
+  if(S.scr.tick){clearInterval(S.scr.tick);S.scr.tick=null}
+  if(S.term.tick){clearInterval(S.term.tick);S.term.tick=null}
+  c.hideT=setTimeout(()=>{if(document.hidden)stopScreenStream(true)},1500)
+ }else if(!S.login){
+  if(S.tab==='screen'){c.consecFails=0;c.errN=0;loadScreenInfo(true);syncStreamSrc(false)}
+  else if(S.tab==='conn')loadConn(false);
+  else if(S.tab==='status')loadStatus(false);
+  else if(S.tab==='movies')loadMovies(false);
+  else if(S.tab==='log')loadLog(true);
+  else if(S.tab==='term')loadTerm(false);
+  else if(S.tab==='users')loadAll(false);
+  schedulePoll();
+ }
 });
 window.addEventListener('pagehide',()=>stopScreenStream(true));
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme)}catch(e){}
@@ -9877,7 +9946,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3106" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v31 --rev 3107" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10276,7 +10345,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v31, rev 3106)."
+        echo "Installed: the  smb  command is now this version (v31, rev 3107)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -10878,7 +10947,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v31 / rev 3106)"
+    echo " RootSMB Doctor  (v31 / rev 3107)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -10902,7 +10971,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3106" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "3107" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi

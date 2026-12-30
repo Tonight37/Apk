@@ -48,7 +48,7 @@ data class RootInfo(
 
     companion object {
         const val BUNDLED_SCRIPT_VERSION = "v31"
-        const val BUNDLED_SCRIPT_REV = 3106
+        const val BUNDLED_SCRIPT_REV = 3107
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")

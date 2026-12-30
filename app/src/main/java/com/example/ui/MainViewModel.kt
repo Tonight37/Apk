@@ -1,6 +1,4 @@
 package com.example.ui
-
-import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.net.Uri
@@ -799,7 +797,7 @@ class MainViewModel private constructor(
         if (telemetryPollingJob?.isActive == true) return
         telemetryPollingJob = viewModelScope.launch {
             while (isActive) {
-                delay(10_000)
+                delay(15_000)
                 val s = _uiState.value
                 if (s.rootInfo.isGranted && s.activeTab == AppTab.CONTROL &&
                     s.activeJob?.isRunning != true && !s.isRefreshingTelemetry
@@ -826,7 +824,6 @@ class MainViewModel private constructor(
         }
     }
 
-    @SuppressLint("WakelockTimeout")
     fun toggleWakeLock(enable: Boolean? = null) {
         val currentState = _uiState.value
         val currentlyHeld = currentState.appWakeLockHeld || currentState.telemetry.wakeLockHeld
@@ -847,7 +844,7 @@ class MainViewModel private constructor(
                             appWakeLock = it
                         }
                         if (wl != null && !wl.isHeld) {
-                            wl.acquire()
+                            wl.acquire(12L * 60L * 60L * 1000L)
                         }
                         appHeld = wl?.isHeld == true
                     } else {

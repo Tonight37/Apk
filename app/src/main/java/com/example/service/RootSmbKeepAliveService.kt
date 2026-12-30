@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -29,6 +30,7 @@ class RootSmbKeepAliveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeTask: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -233,18 +235,38 @@ class RootSmbKeepAliveService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun acquireWakeLock() {
         runCatching {
-            if (wakeLock?.isHeld == true) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RootSMB::ServerKeepAlive").apply {
-                setReferenceCounted(false)
-                acquire(12L * 60L * 60L * 1000L)
+            if (wakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RootSMB::ServerKeepAlive").apply {
+                    setReferenceCounted(false)
+                    acquire(12L * 60L * 60L * 1000L)
+                }
+            }
+        }
+        runCatching {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "RootSMB::StreamWifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         }
     }
 
     private fun releaseWakeLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+            wifiLock = null
+        }
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             wakeLock = null
