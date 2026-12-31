@@ -158,6 +158,7 @@ fun DashboardScreen(
     onCopyMessage: (String) -> Unit,
     onGoToConsole: () -> Unit,
     onGoToScreenMirror: () -> Unit = {},
+    onGoToUsers: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var selectedActionGroup by remember { mutableStateOf<ActionGroup?>(null) }
@@ -388,6 +389,67 @@ fun DashboardScreen(
                             Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Extra Users Quick-Launch Card
+        item(key = "extra_users_card") {
+            GlowHeroSurface(
+                glowColor = MaterialTheme.colorScheme.primary,
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                shape = MaterialTheme.shapes.medium,
+            ) {
+                Surface(
+                    onClick = onGoToUsers,
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dashboard_users_card"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Filled.Group,
+                                    contentDescription = "Manage extra users",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Extra Users & Permissions", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "SMB shares + ${state.extraUsers.backendDisplayName} on port ${state.extraUsers.webPort}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        StatusBadge(
+                            label = if (state.extraUsers.users.isEmpty()) "Manage" else "${state.extraUsers.users.size}",
+                            active = true,
+                            accentColor = MaterialTheme.colorScheme.primary,
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
                     }

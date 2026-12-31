@@ -39,11 +39,13 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Badge
@@ -81,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -104,6 +107,7 @@ import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EditorScreen
 import com.example.ui.screens.ScreenMirrorScreen
+import com.example.ui.screens.UsersScreen
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -340,8 +344,11 @@ fun RootSmbAppScreen(
                                     label = {
                                         Text(
                                             text = tab.label,
+                                            fontSize = 10.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                             maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     },
                                     colors = NavigationBarItemDefaults.colors(
@@ -458,6 +465,7 @@ fun RootSmbAppScreen(
                                     onCopyMessage = { viewModel.showMessage(it) },
                                     onGoToConsole = { viewModel.selectTab(AppTab.CONSOLE) },
                                     onGoToScreenMirror = { viewModel.selectTab(AppTab.SCREEN) },
+                                    onGoToUsers = { viewModel.selectTab(AppTab.USERS) },
                                 )
                                 AppTab.SCREEN -> ScreenMirrorScreen(
                                     state = state,
@@ -484,6 +492,17 @@ fun RootSmbAppScreen(
                                     onRunDiagnostics = { viewModel.runMirrorDiagnostics() },
                                     onToggleAdbTcp = { viewModel.toggleAdbTcp() },
                                     onGoToConsole = { viewModel.selectTab(AppTab.CONSOLE) },
+                                    onNotify = { viewModel.showMessage(it) },
+                                )
+                                AppTab.USERS -> UsersScreen(
+                                    state = state,
+                                    onRequestRoot = { viewModel.requestRootAndRefresh() },
+                                    onRefresh = { viewModel.refreshExtraUsers(silent = false) },
+                                    onSyncWeb = { viewModel.syncExtraUsersWeb() },
+                                    onSaveUser = { req, onResult -> viewModel.saveExtraUser(req, onResult) },
+                                    onToggleUser = { name, disabled -> viewModel.toggleExtraUser(name, disabled) },
+                                    onDeleteUser = { name -> viewModel.requestDeleteExtraUser(name) },
+                                    onBrowseFolders = { path -> viewModel.browseFolders(path) },
                                     onNotify = { viewModel.showMessage(it) },
                                 )
                                 AppTab.CONFIG -> ConfigScreen(
@@ -600,6 +619,7 @@ fun RootSmbAppScreen(
 private fun tabIcon(tab: AppTab, selected: Boolean): ImageVector = when (tab) {
     AppTab.CONTROL -> if (selected) Icons.Filled.Dashboard else Icons.Outlined.Dashboard
     AppTab.SCREEN -> if (selected) Icons.Filled.CastConnected else Icons.Outlined.Cast
+    AppTab.USERS -> if (selected) Icons.Filled.People else Icons.Outlined.PeopleOutline
     AppTab.CONFIG -> if (selected) Icons.Filled.Tune else Icons.Outlined.Tune
     AppTab.EDITOR -> if (selected) Icons.Filled.Code else Icons.Outlined.Code
     AppTab.CONSOLE -> if (selected) Icons.Filled.Terminal else Icons.Outlined.Terminal

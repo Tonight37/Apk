@@ -1224,9 +1224,13 @@ start_filebrowser() {
     out=$(fb users add "$FB_API_USER" "$FB_API_PASS" --perm.admin 2>&1)
     if [ $? -ne 0 ]; then
         out=$(fb users update "$FB_API_USER" --password "$FB_API_PASS" 2>&1) || {
-            log "-> (couldn't set up the web page's helper account, so extra web logins won't work: $out)"
+            log "-> (couldn't set up the web page's helper account, using CLI sync fallback: $out)"
             FB_API_PASS=""
         }
+    fi
+    if [ -n "$FB_API_PASS" ]; then
+        mk "$ADMIN_DIR" 2>/dev/null || true
+        as_root "printf '{\"user\":\"%s\",\"pass\":\"%s\"}\n' '$FB_API_USER' '$FB_API_PASS' > $(shq "$ADMIN_DIR/fb_api.json") && chmod 600 $(shq "$ADMIN_DIR/fb_api.json")" >/dev/null 2>&1 || true
     fi
 
     log "-> Starting File Browser..."
@@ -1235,7 +1239,7 @@ start_filebrowser() {
 }
 
 start_miniserve() {
-    local root mbin
+    local root mbin pybin out rc
     mbin=$(tool_bin miniserve 2>/dev/null || true)
     if [ ! -x "$mbin" ] || is_host_shim "$mbin"; then
         log "-> Installing miniserve..."
@@ -1245,8 +1249,21 @@ start_miniserve() {
     fi
     root=$(effective_web_root)
     echo "$root" > "$WEB_DIR/effective_root" 2>/dev/null || true
+    pybin=$(tool_bin python3 2>/dev/null || true)
+    if [ -n "$pybin" ] && [ -x "$pybin" ] && ! is_host_shim "$pybin"; then
+        mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null || true
+        write_admin_app
+        log "-> Starting miniserve with all saved users (root: $root)..."
+        out=$(as_root "printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") ms-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$root") --title $(shq "$WEB_TITLE") --bin $(shq "$mbin") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG")" 2>&1)
+        rc=$?
+        [ -n "$out" ] && echo "$out" | sed 's/^/   /'
+        if [ $rc -eq 0 ]; then
+            return 0
+        fi
+        log "-> Multi-user miniserve start failed, falling back to direct start..."
+    fi
     log "-> Starting miniserve (root: $root)..."
-    as_root "$LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth '$SMB_USER:$SMB_PASS' --title '$WEB_TITLE' --upload-files --dirs-first -- '$root' > $WEB_LOG 2>&1 < /dev/null &"
+    as_root "$LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth $(shq "$SMB_USER:$SMB_PASS") --title $(shq "$WEB_TITLE") --upload-files --dirs-first -- $(shq "$root") > $WEB_LOG 2>&1 < /dev/null &"
     wait_web
 }
 
@@ -2053,8 +2070,10 @@ def set_user(name, pw, folders, web="auto"):
             users[key]["folders"] = fl
         users[key]["web_rw"] = web if web in ("ro", "rw") else "auto"
         save_db(users)
+        if pw:
+            _save_extra_webpw(key, pw)
         warns = apply_changes()
-        warns += web_warn(fb_apply, key, users[key], pw or None)
+        warns += web_warn(fb_apply, key, users[key], pw or _get_extra_webpw(key))
         if pw or not fl:
             kick([key])
         shares = [s for s, _ in share_rows(key, users[key], set())]
@@ -2072,7 +2091,7 @@ def toggle_user(name, disabled):
         run([tool("smbpasswd"), "-d" if disabled else "-e", "-c", cfg()["conf"], users[key]["acct"]])
         audit("%s %s" % ("disabled" if disabled else "enabled", key), "users")
         warns = apply_changes()
-        warns += web_warn(fb_apply, key, users[key], None)
+        warns += web_warn(fb_apply, key, users[key], _get_extra_webpw(key))
         if disabled:
             kick([key])
         return warns
@@ -2088,6 +2107,7 @@ def del_user(name):
         smb_remove(users[key]["acct"])
         del users[key]
         save_db(users)
+        _del_extra_webpw(key)
         audit("deleted user %s" % key, "users", "warn")
         return apply_changes() + web_warn(fb_remove, key)
 
@@ -2597,8 +2617,16 @@ def health_text():
 
 def fb_set_main(name, new_name=None, pw=None):
     """Rename and/or give a new password to the main login on the web page. Raises FBError if it can't."""
-    if fb_backend() == "quantum":
+    be = fb_backend()
+    if pw:
+        try:
+            write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
+        except OSError:
+            pass
+    if be == "quantum":
         return qb_set_main(name, new_name, pw)
+    if be == "miniserve":
+        return ms_set_main(name, new_name, pw)
     try:
         ex = fb_find(fb_list(), name)
         if ex is None:
@@ -5664,9 +5692,15 @@ def _fb_raw(method, path, body=None, token=""):
 
 def fb_login():
     c = cfg()
-    if not c.get("fb_user") or not c.get("fb_pass"):
+    api_user, api_pass = c.get("fb_user", ""), c.get("fb_pass", "")
+    # Prefer fb_api.json when present (written on every classic File Browser restart).
+    fb_api_file = os.path.join(DIR, "fb_api.json")
+    api_rec = load_json(fb_api_file, None)
+    if isinstance(api_rec, dict) and api_rec.get("user") and api_rec.get("pass"):
+        api_user, api_pass = str(api_rec["user"]), str(api_rec["pass"])
+    if not api_user or not api_pass:
         raise FBError("the web page's helper account isn't set up -- run: smb start")
-    st, data = _fb_raw("POST", "/api/login", {"username": c["fb_user"], "password": c["fb_pass"]})
+    st, data = _fb_raw("POST", "/api/login", {"username": api_user, "password": api_pass})
     if st != 200:
         raise FBError("the web page refused the helper account (HTTP %d) -- run: smb start" % st)
     FBTOK[0] = data.strip()
@@ -5710,10 +5744,24 @@ def web_kind(u):
     return "rw" if all(f.get("rw") for f in u["folders"]) else "ro"
 
 
+def _effective_root():
+    c = cfg()
+    wd = c.get("web_dir") or ""
+    if wd:
+        ef = os.path.join(wd, "effective_root")
+        try:
+            er = open(ef, "r", encoding="utf-8", errors="ignore").readline().strip()
+            if er and os.path.isdir(er):
+                return os.path.normpath(er)
+        except OSError:
+            pass
+    return os.path.normpath(c.get("web_root") or STORAGE)
+
+
 def web_target(name, u, notes):
     """The folder (inside the web page's root) this login is confined to: its one folder, or a folder of links."""
     c = cfg()
-    root = os.path.normpath(c.get("web_root") or STORAGE)
+    root = _effective_root()
     base = os.path.join(c.get("share_path") or STORAGE + "/emulated/0", ".a30s-web")
     folders = [] if u.get("disabled") else u.get("folders", [])
     usable = []
@@ -5752,10 +5800,11 @@ def fb_apply_rest(name, u, password=None):
     """Make this extra user's web login match the saved settings (via the web page's HTTP interface)."""
     notes = []
     if fb_backend() != "filebrowser":
-        return ["Extra web logins need File Browser (the web page is using %s)." % (fb_backend() or "something else")]
+        return []
     if os.path.exists(WEBOFF_FILE):
         fb_remove(name)
         return ["Extra web logins are switched off (the safety check failed)."]
+    password = password or _get_extra_webpw(name)
     scope = web_target(name, u, notes)
     perm = fb_perm(web_kind(u))
     ex = fb_find(fb_list(), name)
@@ -5781,8 +5830,10 @@ def fb_apply_rest(name, u, password=None):
     if st != 200:
         raise FBError("the web page wouldn't set the folder/permissions of %s: %s" % (name, body.strip()[:150] or "HTTP %d" % st))
     now = fb_find(fb_list(), name) or {}
-    got = {k: bool((now.get("perm") or {}).get(k)) for k in PERM_KEYS}
-    if not _same_scope(now.get("scope"), scope) or got != perm:
+    now_perm = now.get("perm") or {}
+    got = {k: bool(now_perm.get(k)) for k in PERM_KEYS if k in now_perm}
+    want = {k: perm[k] for k in got}
+    if not _same_scope(now.get("scope"), scope) or (got and got != want):
         raise FBError("the web page didn't keep the folder/permissions of %s (wanted %s, it has %s)"
                       % (name, scope, now.get("scope")))
     return notes
@@ -5794,7 +5845,7 @@ def fb_remove_rest(name):
     ex = fb_find(fb_list(), name)
     if ex is not None:
         st, body = fb_call("DELETE", "/api/users/%s" % ex["id"])
-        if st not in (200, 204):
+        if st not in (200, 204, 404):
             raise FBError("the web page wouldn't delete the login of %s (HTTP %d)" % (name, st))
 
 
@@ -5869,11 +5920,13 @@ def fb_flags(scope, perm, lock=True):
 
 def fb_apply_cli(name, u, password=None):
     notes = []
+    password = password or _get_extra_webpw(name)
     scope = web_target(name, u, notes)
     perm = fb_perm(web_kind(u))
     with FBCLI:
         fb_stop()
         try:
+            out = ""
             for lock in (True, False):          # --lockPassword isn't known to very old versions
                 fl = fb_flags(scope, perm, lock)
                 if password:
@@ -5905,8 +5958,13 @@ def fb_remove_cli(name):
 
 def fb_apply(name, u, password=None):
     """Make this extra user's web login match the saved settings. Returns a list of warnings."""
-    if fb_backend() == "quantum":
+    be = fb_backend()
+    if be == "quantum":
         return qb_apply(name, u, password)
+    if be == "miniserve":
+        return ms_apply(name, u, password)
+    if be != "filebrowser":
+        return []
     try:
         return fb_apply_rest(name, u, password)
     except FBError as e:
@@ -5923,15 +5981,19 @@ def fb_remove(name):
     base = os.path.join(c.get("share_path") or STORAGE + "/emulated/0", ".a30s-web", name)
     if os.path.isdir(base) and not os.path.islink(base):
         shutil.rmtree(base, ignore_errors=True)
-    if fb_backend() == "quantum":
+    be = fb_backend()
+    if be == "quantum":
         return qb_remove(name)
-    if fb_backend() != "filebrowser":
-        return
+    if be == "miniserve":
+        return ms_remove(name)
+    if be != "filebrowser":
+        return []
     try:
         fb_remove_rest(name)
     except FBError as e:
         audit("web page HTTP interface failed deleting %s (%s) -- trying File Browser's command line" % (name, e), "web", "warn")
         fb_remove_cli(name)
+    return []
 
 
 def web_diag():
@@ -5976,6 +6038,44 @@ QB_WEBPW = os.path.join(DIR, "qb-webpw.json")      # the extra users' web passwo
 QB_FP = os.path.join(DIR, "qb.fingerprint")        # what Quantum was last started with (to skip needless restarts)
 QB_API_USER = "a30s-api"
 QBLOCK = threading.RLock()
+MS_FILE = os.path.join(DIR, "ms.json")
+MS_AUTH_FILE = os.path.join(DIR, "miniserve.auth")
+MS_FP = os.path.join(DIR, "ms.fingerprint")
+MSLOCK = threading.RLock()
+
+
+def _save_extra_webpw(name, pw):
+    if not name or not pw:
+        return
+    pws = load_json(QB_WEBPW, {})
+    pws = pws if isinstance(pws, dict) else {}
+    pws[name] = pw
+    write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
+
+
+def _get_extra_webpw(name):
+    pws = load_json(QB_WEBPW, {})
+    if not isinstance(pws, dict):
+        return None
+    if name in pws:
+        return pws[name]
+    low = str(name).lower()
+    for k, v in pws.items():
+        if str(k).lower() == low:
+            return v
+    return None
+
+
+def _del_extra_webpw(name):
+    pws = load_json(QB_WEBPW, {})
+    if not isinstance(pws, dict):
+        return
+    low = str(name).lower()
+    gone = [k for k in pws if str(k).lower() == low]
+    if gone:
+        for k in gone:
+            del pws[k]
+        write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
 
 
 def qb_settings():
@@ -6118,10 +6218,16 @@ def qb_plan(notes):
             if name not in pws:
                 notes.append("%s has no web login yet -- set a password to create it." % name)
                 continue
+            sd_list = []
+            try:
+                sd_list = sd_paths()
+            except OSError:
+                pass
             scopes = []
             for f in db[name].get("folders", []):
                 p = os.path.normpath(f["path"])
-                if not inside(p, root):
+                in_root = inside(p, root) or any(inside(p, sp) for sp in sd_list)
+                if not in_root:
                     notes.append("%s: the web page can't show %s (outside %s)" % (name, f["path"], root))
                 elif not os.path.isdir(p):
                     notes.append("%s: the web page skipped %s (the folder isn't there)" % (name, f["path"]))
@@ -6204,11 +6310,21 @@ def qb_list_users(s, tok):
     return {str(x.get("username")): x for x in data if isinstance(x, dict)}
 
 
+def _qb_find(have, name):
+    if name in have:
+        return have[name]
+    low = name.lower()
+    for k, v in have.items():
+        if str(k).lower() == low:
+            return v
+    return None
+
+
 def qb_check(have, users):
     """What Quantum actually stored, compared with what we asked for -> [(user, 'missing'|'admin'|'scopes')]"""
     bad = []
     for u in users:
-        h = have.get(u["name"])
+        h = _qb_find(have, u["name"])
         if h is None:
             bad.append((u["name"], "missing"))
             continue
@@ -6223,9 +6339,14 @@ def qb_check(have, users):
     return bad
 
 
-def qb_fix(s, tok, u, kinds):
-    """Ask Quantum (PATCH, partial update) to fix what it didn't take. The field-name spelling differs between
-    versions, so a few are tried, checking after each one."""
+def qb_fix(s, tok, u, kinds, have=None):
+    """Ask Quantum (PATCH/PUT, partial update) to fix what it didn't take. The field-name spelling and ID
+    format differ between Quantum versions, so safe variants are tried, checking after each one."""
+    rec = _qb_find(have or {}, u["name"]) or {}
+    targets = []
+    if rec.get("id") is not None:
+        targets.append(urllib.parse.quote(str(rec["id"]), safe=""))
+    targets.append(urllib.parse.quote(u["name"], safe=""))
     for kind in kinds:
         if kind == "admin":
             data, names = {"permissions": qb_user_perms(u)}, (["permissions"], ["Permissions"])
@@ -6234,10 +6355,20 @@ def qb_fix(s, tok, u, kinds):
             names = (["scopes"], ["Scopes"])
         else:
             continue
-        for which in names:
-            qb_http(s, "PATCH", "/api/users/" + urllib.parse.quote(u["name"], safe=""), {"which": which, "data": data},
-                    headers=qb_auth(s, tok))
-            if kind not in {k for _, k in qb_check(qb_list_users(s, tok) or {}, [u])}:
+        fixed = False
+        for target in targets:
+            for method in ("PATCH", "PUT"):
+                for which in names:
+                    st, _ = qb_http(s, method, "/api/users/" + target, {"which": which, "data": data},
+                                    headers=qb_auth(s, tok))
+                    if st in (404, 405):
+                        break
+                    if kind not in {k for _, k in qb_check(qb_list_users(s, tok) or {}, [u])}:
+                        fixed = True
+                        break
+                if fixed:
+                    break
+            if fixed:
                 break
 
 
@@ -6380,7 +6511,14 @@ def qb_run(s, sources, users, fresh=False):
         if not tok:
             raise FBError("FileBrowser Quantum is running but its internal login was refused (smb logs web)")
         for i, u in enumerate(users):
-            st, txt = qb_http(s, "POST", "/api/users", qb_user_body(u, defaults), headers=qb_auth(s, tok))
+            body = qb_user_body(u, defaults)
+            st, txt = qb_http(s, "POST", "/api/users", body, headers=qb_auth(s, tok))
+            if st in (400, 422):
+                alt = json.loads(json.dumps(body))
+                alt["data"]["permissions"].pop("realtime", None)
+                st, txt = qb_http(s, "POST", "/api/users", alt, headers=qb_auth(s, tok))
+            if st in (400, 422):
+                st, txt = qb_http(s, "POST", "/api/users", body["data"], headers=qb_auth(s, tok))
             if st not in (200, 201):
                 msg = "%s: the web login wasn't created (HTTP %s: %s)" % (u["name"], st, txt.strip()[:120])
                 if i == 0:
@@ -6395,7 +6533,7 @@ def qb_run(s, sources, users, fresh=False):
             for u in users:
                 kinds = [k for n, k in bad if n == u["name"]]
                 if kinds:
-                    qb_fix(s, tok, u, kinds)
+                    qb_fix(s, tok, u, kinds, have=have)
             bad = [b for b in qb_check(qb_list_users(s, tok) or {}, users) if b[1] != "missing"]
             if (users[0]["name"], "admin") in bad:
                 if qb_promote(s, users[0]["name"], cfgfile, level):
@@ -6536,20 +6674,14 @@ def qb_apply(name, u, password=None):
             qb_reload(notes)
             return ["Extra web logins are switched off (the safety check failed)."]
         if password:
-            pws = load_json(QB_WEBPW, {})
-            pws = pws if isinstance(pws, dict) else {}
-            pws[name] = password
-            write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
+            _save_extra_webpw(name, password)
         qb_reload(notes)
     return [n for n in notes if n.split(" ")[0].rstrip(":") == name]
 
 
 def qb_remove(name):
     with QBLOCK:
-        pws = load_json(QB_WEBPW, {})
-        if isinstance(pws, dict) and name in pws:
-            del pws[name]
-            write_atomic(QB_WEBPW, json.dumps(pws), 0o600)
+        _del_extra_webpw(name)
         qb_reload([])
 
 
@@ -6573,6 +6705,203 @@ def qb_set_main(name, new_name=None, pw=None):
             write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
             if keep_pw is not None:
                 write_atomic(QB_PASS_FILE, keep_pw, 0o600)
+            raise
+
+
+# ---------------------------------------------------------------- miniserve multi-user sync (port 8080)
+
+def ms_settings():
+    s = load_json(MS_FILE, None)
+    if not s or not s.get("bin"):
+        raise FBError("miniserve isn't set up yet -- run: smb web start")
+    return s
+
+
+def ms_env(s):
+    e = dict(os.environ)
+    if os.path.exists("/etc/alpine-release"):
+        e.pop("LD_LIBRARY_PATH", None)
+        e.pop("LD_PRELOAD", None)
+        e.update(HOME=s.get("web_dir") or DIR, TMPDIR="/tmp")
+    else:
+        e.update(LD_LIBRARY_PATH=os.path.join(s.get("prefix") or "", "lib"), HOME=s.get("web_dir") or DIR,
+                 TMPDIR=os.path.join(s.get("prefix") or "", "tmp"))
+    return e
+
+
+def ms_up(s):
+    try:
+        with socket.create_connection(("127.0.0.1", int(s.get("port", 8080))), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def ms_supports_auth_file(s):
+    try:
+        r = subprocess.run([s["bin"], "--help"], capture_output=True, text=True, timeout=6, env=ms_env(s))
+        return "--auth-file" in (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ms_auth_entries(s):
+    main_u = s.get("user") or ""
+    main_p = ""
+    try:
+        if os.path.isfile(MAIN_USER_FILE):
+            su = open(MAIN_USER_FILE, "r", encoding="utf-8", errors="ignore").readline().strip()
+            if su:
+                main_u = su
+    except OSError:
+        pass
+    try:
+        if os.path.isfile(MAIN_PASS_FILE):
+            main_p = open(MAIN_PASS_FILE, "r", encoding="utf-8", errors="ignore").readline().rstrip("\r\n")
+    except OSError:
+        pass
+    if not main_p:
+        try:
+            main_p = open(QB_PASS_FILE, "r", encoding="utf-8", errors="ignore").readline().rstrip("\r\n")
+        except OSError:
+            main_p = ""
+    entries = []
+    if main_u and main_p:
+        entries.append((main_u, main_p))
+    if not os.path.exists(WEBOFF_FILE):
+        db = load_db()
+        for name in sorted(db, key=str.lower):
+            if name in SELFTEST_USERS:
+                continue
+            u = db[name]
+            if web_kind(u) == "none":
+                continue
+            if name.lower() in (main_u.lower(), QB_API_USER):
+                continue
+            pw = _get_extra_webpw(name)
+            if pw and "\n" not in pw and "\r" not in pw:
+                entries.append((name, pw))
+    return entries
+
+
+def ms_stop(s):
+    kill_name("miniserve")
+    for _ in range(24):
+        if not ms_up(s) and not proc_exists("miniserve"):
+            return
+        time.sleep(0.25)
+    kill_name("miniserve", signal.SIGKILL)
+    for _ in range(12):
+        if not ms_up(s) and not proc_exists("miniserve"):
+            return
+        time.sleep(0.25)
+    raise FBError("couldn't stop miniserve to update its users")
+
+
+def ms_run(s, entries):
+    fp = hashlib.sha256(json.dumps([s.get("root"), s.get("port"), s.get("title"), entries], sort_keys=True).encode()).hexdigest()
+    cmd = [s["bin"], "--interfaces", "0.0.0.0", "--port", str(int(s.get("port", 8080))),
+           "--title", str(s.get("title") or "RootSMB"), "--upload-files", "--dirs-first"]
+    if s.get("use_auth_file"):
+        write_atomic(MS_AUTH_FILE, "".join("%s:%s\n" % (u, p) for u, p in entries), 0o600)
+        cmd += ["--auth-file", MS_AUTH_FILE]
+    else:
+        for u, p in entries:
+            cmd += ["--auth", "%s:%s" % (u, p)]
+    cmd += ["--", str(s.get("root") or STORAGE)]
+    with MSLOCK:
+        ms_stop(s)
+        with open(s.get("log") or os.devnull, "ab") as lg:
+            lg.write(("\n== %s: starting miniserve (%d login(s)) ==\n" % (time.strftime("%H:%M:%S"), len(entries))).encode())
+            lg.flush()
+            p = subprocess.Popen(cmd, cwd=s.get("web_dir") or DIR, stdin=subprocess.DEVNULL,
+                                 stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=ms_env(s))
+        threading.Thread(target=p.wait, daemon=True).start()
+        try:
+            with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
+                f.write("-500")
+        except OSError:
+            pass
+        for _ in range(40):
+            if p.poll() is not None:
+                raise FBError("miniserve exited early (check: smb logs web)")
+            if ms_up(s):
+                write_atomic(MS_FP, fp, 0o600)
+                return
+            time.sleep(0.25)
+        p.kill()
+        raise FBError("miniserve didn't start on port %s (check: smb logs web)" % s.get("port", 8080))
+
+
+def ms_reload(notes, force=False):
+    s = ms_settings()
+    with MSLOCK:
+        entries = ms_auth_entries(s)
+        fp = hashlib.sha256(json.dumps([s.get("root"), s.get("port"), s.get("title"), entries], sort_keys=True).encode()).hexdigest()
+        try:
+            same = open(MS_FP).read().strip() == fp
+        except OSError:
+            same = False
+        if same and not force and ms_up(s):
+            return
+        ms_run(s, entries)
+
+
+def ms_boot(a, pw):
+    web_dir = opt(a, "--web-dir")
+    s = {
+        "user": opt(a, "--user"),
+        "port": int(opt(a, "--port", "8080")),
+        "root": opt(a, "--root", STORAGE),
+        "title": opt(a, "--title", "RootSMB"),
+        "bin": opt(a, "--bin"),
+        "prefix": opt(a, "--prefix"),
+        "web_dir": web_dir,
+        "log": opt(a, "--log"),
+    }
+    if not s["user"] or not s["bin"] or not pw:
+        raise FBError("ms-start needs --user, --bin and the password on stdin")
+    s["use_auth_file"] = ms_supports_auth_file(s)
+    with MSLOCK:
+        write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
+        write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
+        entries = ms_auth_entries(s)
+        ms_run(s, entries)
+    return ["-> miniserve is up on port %d (%d login(s))." % (s["port"], len(entries))]
+
+
+def ms_apply(name, u, password=None):
+    with MSLOCK:
+        if os.path.exists(WEBOFF_FILE):
+            ms_reload([])
+            return ["Extra web logins are switched off (the safety check failed)."]
+        if password:
+            _save_extra_webpw(name, password)
+        ms_reload([])
+    return []
+
+
+def ms_remove(name):
+    with MSLOCK:
+        _del_extra_webpw(name)
+        ms_reload([])
+    return []
+
+
+def ms_set_main(name, new_name=None, pw=None):
+    with MSLOCK:
+        s = ms_settings()
+        keep_user = s["user"]
+        if new_name and new_name != name:
+            s["user"] = new_name
+            write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
+        if pw:
+            write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
+        try:
+            ms_reload([], force=True)
+        except FBError:
+            s["user"] = keep_user
+            write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
             raise
 
 
@@ -7572,8 +7901,8 @@ function vUsers(){
  <div class=sub style="margin-top:8px">${E(S.info.lockdown)}. Nobody but ${E(S.info.main)} can log in until it is fixed. Run <b>smb start</b> to check again.</div></div>`:'';
  const wi=S.info.web||{};
  const wban=wi.off?`<div class=card><span class="chip bad">${ic('alert','s')} Extra web logins are switched off</span><div class=sub style="margin-top:8px">The safety check found a problem, so only ${E(S.info.main)} can use the web page. Run <b>smb start</b> to check again.</div></div>`:
-  (wi.backend&&wi.backend!=='filebrowser'&&wi.backend!=='quantum'?`<div class=card><span class="chip bad">${ic('alert','s')} Web page logins unavailable</span><div class=sub style="margin-top:8px">The web page is running ${E(wi.backend)}, which has a single login. Extra users can still use SMB. Run <b>smb start</b> after File Browser installs.</div></div>`:'');
- const main=`<div class=card><div class=row>${avatar(S.info.main||'T')}<div class=grow><b>${E(S.info.main)}</b> <span class="chip ac">main login</span>
+  (wi.backend==='miniserve'?`<div class=card><span class="chip ac">${ic('globe','s')} Miniserve active on :${E(S.info.web_port||8080)}</span><div class=sub style="margin-top:8px">Extra users are synced to miniserve's login list automatically. Note: miniserve serves one root folder with no per-user folder isolation.</div></div>`:'');
+ const main=`<div class=card><div class=row>${avatar(S.info.main||'R')}<div class=grow><b>${E(S.info.main)}</b> <span class="chip ac">main login</span>
  <div class=sub>Full access to everything. Change its name or password under About.</div></div></div></div>`;
  const list=S.users.map(userCard).join('')||
  `<div class=empty><div class=big>${ic('users','l')}</div><b>No extra users yet</b><div class=sub>Add one to give someone access to only the folders you choose.</div></div>`;
@@ -7584,8 +7913,7 @@ function userCard(u){
  <span class="chip ${f.rw?'ok':''}">${f.rw?'Read &amp; write':'Read only'}</span></div>`).join('')||
  `<div class=frow><span class=fi>${ic('folder','s')}</span><div class="sub grow" style="margin:0">No folders yet - tap Edit to add some.</div></div>`;
  const wk={none:'no access',ro:'read only',rw:'read & write'}[u.web.kind];
- const wb=S.info.web&&S.info.web.backend&&S.info.web.backend!=='filebrowser'&&S.info.web.backend!=='quantum'?'<span class="chip">Web: unavailable</span>':
-  u.web.has===false?'<span class="chip bad">no web login - set a password</span>':`<span class="chip ${u.web.kind==='rw'?'ok':''}">Web: ${wk}</span>`;
+ const wb=u.web.has===false?'<span class="chip warn">no web login - set a password</span>':`<span class="chip ${u.web.kind==='rw'?'ok':''}">Web: ${wk}</span>`;
  const chips=(u.disabled?'<span class="chip bad">disabled</span> ':'')+(u.has_pw?'':'<span class="chip bad">no password</span> ')+wb;
  const open=S.open===u.name;
  return `<div class="card ${u.disabled?'off':''}"><div class=row>${avatar(u.name)}<div class=grow><b>${n}</b><div style="margin-top:5px">${chips}</div></div></div>
@@ -9584,10 +9912,13 @@ def api_info(host):
 def api_users():
     users, have, out = load_db(), pdb_accounts(), []
     try:
-        if fb_backend() == "quantum":
+        be = fb_backend()
+        if be in ("quantum", "miniserve"):
             wl = {str(k).lower() for k in (load_json(QB_WEBPW, {}) or {})}
+        elif be == "filebrowser":
+            wl = {str(x.get("username", "")).lower() for x in fb_list()}
         else:
-            wl = {str(x.get("username", "")).lower() for x in fb_list()} if fb_backend() == "filebrowser" else None
+            wl = None
     except (FBError, OSError):
         wl = None
     for name in sorted(users, key=str.lower):
@@ -10054,7 +10385,7 @@ class H(BaseHTTPRequestHandler):
             if self.path == "/api/save":
                 warns, shares = set_user(d.get("name", ""), d.get("password", ""), d.get("folders", []),
                                          d.get("web", "auto"))
-                return self.send(200, json.dumps({"ok": True, "shares": shares, "warning": " ".join(warns)}))
+                return self.send(200, json.dumps({"ok": True, "shares": shares, "warning": " ".join(warns), "web_backend": fb_backend()}))
             if self.path == "/api/toggle":
                 return self.send(200, json.dumps({"ok": True, "warning": " ".join(
                     toggle_user(d.get("name", ""), d.get("disabled")))}))
@@ -10147,6 +10478,14 @@ def main():
         except (FBError, ValueError, OSError) as e:
             print("ERROR: %s" % e)
             sys.exit(1)
+    elif cmd == "ms-start":
+        pw = sys.stdin.readline().rstrip("\n")
+        try:
+            for w in ms_boot(a, pw):
+                print(w)
+        except (FBError, ValueError, OSError) as e:
+            print("ERROR: %s" % e)
+            sys.exit(1)
     elif cmd == "web-sync" and fb_backend() == "quantum":
         notes = []
         try:
@@ -10156,6 +10495,15 @@ def main():
         for w in notes:
             print(w)
         print("-> web page logins checked for %d extra user(s)." % len(load_db()))
+    elif cmd == "web-sync" and fb_backend() == "miniserve":
+        notes = []
+        try:
+            ms_reload(notes)
+        except FBError as e:
+            notes.append("Web page: %s" % e)
+        for w in notes:
+            print(w)
+        print("-> web page logins synced for %d extra user(s)." % len(load_db()))
     elif cmd == "web-sync":
         users = load_db()
         for name in sorted(users, key=str.lower):
@@ -10213,7 +10561,52 @@ def main():
                 print("     (no folders yet)")
         if not users:
             print("   (no extra users yet -- add them on the admin page)")
+    elif cmd == "users-json":
+        c = cfg()
+        try:
+            sd = sd_paths()
+        except OSError:
+            sd = []
+        u = api_users()
+        print(json.dumps({
+            "main": c.get("user", ""),
+            "smb_port": smb_port() or int(c.get("fallback_port", 8445)),
+            "web_port": int(c.get("web_port", 8080)),
+            "web_backend": fb_backend(),
+            "web_off": os.path.exists(WEBOFF_FILE),
+            "lockdown": lockdown_reason(),
+            "internal": _best_internal_dir(),
+            "sd": sd,
+            "users": u["users"],
+        }))
+    elif cmd == "user-ls":
+        target = a[1] if len(a) > 1 else STORAGE
+        print(json.dumps(api_ls({"path": [target]})))
+    elif cmd == "user-toggle":
+        as_json = "--json" in a
+        pos = [x for x in a[1:] if x != "--json"]
+        if len(pos) < 2:
+            if as_json:
+                print(json.dumps({"ok": False, "error": "Usage: user-toggle NAME on|off"}))
+            else:
+                print("ERROR: Usage: user-toggle NAME on|off")
+            sys.exit(1)
+        disabled = pos[1].lower() in ("off", "disable", "disabled", "true", "1")
+        try:
+            warns = toggle_user(pos[0], disabled)
+        except ValueError as e:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(e)}))
+            else:
+                print("ERROR: %s" % e)
+            sys.exit(1)
+        if as_json:
+            print(json.dumps({"ok": True, "disabled": disabled, "warning": " ".join(warns)}))
+        else:
+            for w in warns:
+                print(w)
     elif cmd == "user-set":
+        as_json = "--json" in a
         folders = []
         for i, x in enumerate(a):
             if x == "--folder" and i + 1 < len(a):
@@ -10224,19 +10617,33 @@ def main():
         try:
             warns, shares = set_user(a[1], pw, folders, opt(a, "--web", "auto"))
         except ValueError as e:
-            print("ERROR: %s" % e)
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(e)}))
+            else:
+                print("ERROR: %s" % e)
             sys.exit(1)
-        for s in shares:
-            print("share: " + s)
-        for w in warns:
-            print(w)
-    elif cmd == "user-del":
-        try:
-            for w in del_user(a[1]):
+        if as_json:
+            print(json.dumps({"ok": True, "shares": shares, "warning": " ".join(warns), "web_backend": fb_backend()}))
+        else:
+            for s in shares:
+                print("share: " + s)
+            for w in warns:
                 print(w)
+    elif cmd == "user-del":
+        as_json = "--json" in a
+        try:
+            warns = del_user(a[1])
         except ValueError as e:
-            print("ERROR: %s" % e)
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(e)}))
+            else:
+                print("ERROR: %s" % e)
             sys.exit(1)
+        if as_json:
+            print(json.dumps({"ok": True, "warning": " ".join(warns)}))
+        else:
+            for w in warns:
+                print(w)
     elif cmd == "serve":
         c = cfg()
         with open(PID_FILE, "w") as f:
@@ -10417,7 +10824,11 @@ cmd_admin() {
 
 cmd_users() {
     admin_ready || { echo "The user admin isn't set up yet -- run: smb start"; return 1; }
-    admin_cmd list
+    if [ "${1:-list}" = "json" ]; then
+        admin_cmd users-json
+    else
+        admin_cmd list
+    fi
 }
 
 test_admin_page() {
@@ -10939,11 +11350,12 @@ cmd_start() {
     svc_unhold web
 
     # the user admin page is separate too (it also loads the extra users into Samba's files)
-    if [ "$(web_backend)" = filebrowser ]; then
-        start_admin sync || echo "ERROR: user admin page problem (see above) -- SMB will still start."
-    else
-        start_admin no || echo "ERROR: user admin page problem (see above) -- SMB will still start."
-    fi
+    case "$(web_backend)" in
+        filebrowser|quantum|miniserve)
+            start_admin sync || echo "ERROR: user admin page problem (see above) -- SMB will still start." ;;
+        *)
+            start_admin no || echo "ERROR: user admin page problem (see above) -- SMB will still start." ;;
+    esac
 
     start_smb_daemons || { svc_unhold smb; return 1; }
     svc_unhold smb
@@ -11022,7 +11434,7 @@ cmd_web() {
             svc_clear_stopped web
             svc_hold web
             start_web; rc=$?
-            if [ $rc -eq 0 ] && [ "$(web_backend)" = filebrowser ] && admin_ready; then
+            if [ $rc -eq 0 ] && admin_ready; then
                 admin_init >/dev/null 2>&1
                 admin_cmd web-sync >/dev/null 2>&1
             fi
@@ -11389,7 +11801,7 @@ case "${1:-start}" in
     follow)         cmd_follow "$2" ;;
     conf|config)    cmd_conf ;;
     admin)          cmd_admin "$2" ;;
-    users)          cmd_users ;;
+    users)          cmd_users "$2" ;;
     autostart)      cmd_autostart "$2" "$3" ;;
     boot)           cmd_boot ;;
     install)        cmd_install ;;

@@ -11,6 +11,8 @@ import com.example.data.model.ConsoleFilter
 import com.example.data.model.DeviceTelemetry
 import com.example.data.model.DiffLine
 import com.example.data.model.ExecutionJob
+import com.example.data.model.ExtraUsersSnapshot
+import com.example.data.model.FolderListing
 import com.example.data.model.JobHistoryItem
 import com.example.data.model.LogLine
 import com.example.data.model.LogStream
@@ -24,6 +26,7 @@ import com.example.data.model.ScriptConfig
 import com.example.data.model.ScriptSnapshot
 import com.example.data.model.ScriptValidationResult
 import com.example.data.model.ServerAction
+import com.example.data.model.UserSaveRequest
 import com.example.data.model.VideoSource
 import com.example.data.repo.ScriptRepository
 import com.example.data.root.LibsuRootEngine
@@ -109,6 +112,14 @@ data class MainUiState(
     val isRunningMirrorDiagnostics: Boolean = false,
     val isTogglingAdbTcp: Boolean = false,
     val lastDeployError: String? = null,
+    val extraUsers: ExtraUsersSnapshot = ExtraUsersSnapshot(),
+    val isLoadingExtraUsers: Boolean = false,
+    val isSavingExtraUser: Boolean = false,
+    val extraUserBusyNames: Set<String> = emptySet(),
+    val extraUsersError: String? = null,
+    val isSyncingExtraUsersWeb: Boolean = false,
+    val folderListing: FolderListing = FolderListing(),
+    val isBrowsingFolders: Boolean = false,
 ) {
     val hasUnsavedEditorChanges: Boolean get() = editorScript != savedScript
     val configDiffCount: Int get() = configDraft.diffCount(savedConfig)
@@ -145,6 +156,8 @@ class MainViewModel private constructor(
     private var screenConfigSyncJob: Job? = null
     private val screenSyncSeq = AtomicLong(0L)
     private val captureRefreshSeq = AtomicLong(0L)
+    private val usersRefreshSeq = AtomicLong(0L)
+    private val folderBrowseSeq = AtomicLong(0L)
     private var pendingSysToggleSync = false
     private var userSelectedTarget = false
     private val powerManager: PowerManager? by lazy {
@@ -213,6 +226,201 @@ class MainViewModel private constructor(
         _uiState.update { it.copy(activeTab = tab) }
         if (tab == AppTab.SCREEN && _uiState.value.rootInfo.isGranted) {
             refreshCaptures()
+        } else if (tab == AppTab.USERS && _uiState.value.rootInfo.isGranted) {
+            refreshExtraUsers(silent = true)
+        }
+    }
+
+    // ---- Extra Users Management (SMB + All Port 8080 Web Backends) ----
+
+    fun refreshExtraUsers(silent: Boolean = false) {
+        if (!_uiState.value.rootInfo.isGranted) {
+            if (!silent) showMessage("Grant root access to manage extra users")
+            return
+        }
+        val seq = usersRefreshSeq.incrementAndGet()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingExtraUsers = true, extraUsersError = if (silent) it.extraUsersError else null) }
+            try {
+                rootEngine.listExtraUsers(_uiState.value.termuxPrefix)
+                    .onSuccess { snapshot ->
+                        if (usersRefreshSeq.get() == seq) {
+                            _uiState.update {
+                                it.copy(
+                                    extraUsers = snapshot,
+                                    extraUsersError = null,
+                                )
+                            }
+                            if (!silent) {
+                                showMessage("Loaded ${snapshot.users.size} extra user${if (snapshot.users.size == 1) "" else "s"}")
+                            }
+                        }
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Failed to load extra users."
+                        if (usersRefreshSeq.get() == seq) {
+                            _uiState.update { it.copy(extraUsersError = msg) }
+                            if (!silent) showMessage(msg)
+                        }
+                    }
+            } finally {
+                if (usersRefreshSeq.get() == seq) {
+                    _uiState.update { it.copy(isLoadingExtraUsers = false) }
+                }
+            }
+        }
+    }
+
+    fun saveExtraUser(
+        request: UserSaveRequest,
+        onResult: (error: String?) -> Unit = {},
+    ) {
+        val validation = request.validationError()
+        if (validation != null) {
+            onResult(validation)
+            return
+        }
+        if (!_uiState.value.rootInfo.isGranted) {
+            onResult("Grant root access to save users.")
+            return
+        }
+        if (_uiState.value.isSavingExtraUser) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingExtraUser = true, extraUsersError = null) }
+            try {
+                rootEngine.saveExtraUser(request, _uiState.value.termuxPrefix)
+                    .onSuccess { warning ->
+                        val label = if (request.isNew) "Added ${request.name.trim()}" else "Updated ${request.name.trim()}"
+                        val msg = if (warning.isNotBlank()) "$label — $warning" else "$label (SMB & web synced)"
+                        appendLog(LogStream.SYSTEM, msg)
+                        showMessage(msg)
+                        onResult(null)
+                        refreshExtraUsers(silent = true)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Could not save user."
+                        appendLog(LogStream.STDERR, "User save failed (${request.name.trim()}): $msg")
+                        onResult(msg)
+                    }
+            } finally {
+                _uiState.update { it.copy(isSavingExtraUser = false) }
+            }
+        }
+    }
+
+    fun toggleExtraUser(name: String, disabled: Boolean) {
+        val clean = name.trim()
+        if (clean.isEmpty() || !_uiState.value.rootInfo.isGranted) return
+        if (clean in _uiState.value.extraUserBusyNames) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(extraUserBusyNames = it.extraUserBusyNames + clean) }
+            try {
+                rootEngine.toggleExtraUser(clean, disabled, _uiState.value.termuxPrefix)
+                    .onSuccess { warning ->
+                        val verb = if (disabled) "Disabled" else "Enabled"
+                        val msg = if (warning.isNotBlank()) "$verb $clean — $warning" else "$verb $clean"
+                        appendLog(LogStream.SYSTEM, msg)
+                        showMessage(msg)
+                        refreshExtraUsers(silent = true)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Could not update $clean."
+                        appendLog(LogStream.STDERR, "User toggle failed ($clean): $msg")
+                        showMessage(msg)
+                    }
+            } finally {
+                _uiState.update { it.copy(extraUserBusyNames = it.extraUserBusyNames - clean) }
+            }
+        }
+    }
+
+    fun requestDeleteExtraUser(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                pendingConfirmation = PendingConfirmation(
+                    title = "Remove $clean?",
+                    message = "Removes $clean's Samba account, shares, and web login across port 8080 backends. Your files stay untouched.",
+                    confirmLabel = "Remove",
+                    isDestructive = true,
+                    onConfirm = { deleteExtraUser(clean) },
+                )
+            )
+        }
+    }
+
+    fun deleteExtraUser(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty() || !_uiState.value.rootInfo.isGranted) return
+        if (clean in _uiState.value.extraUserBusyNames) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(extraUserBusyNames = it.extraUserBusyNames + clean) }
+            try {
+                rootEngine.deleteExtraUser(clean, _uiState.value.termuxPrefix)
+                    .onSuccess { warning ->
+                        val msg = if (warning.isNotBlank()) "Removed $clean — $warning" else "Removed $clean"
+                        appendLog(LogStream.SYSTEM, msg)
+                        showMessage(msg)
+                        refreshExtraUsers(silent = true)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Could not remove $clean."
+                        appendLog(LogStream.STDERR, "User delete failed ($clean): $msg")
+                        showMessage(msg)
+                    }
+            } finally {
+                _uiState.update { it.copy(extraUserBusyNames = it.extraUserBusyNames - clean) }
+            }
+        }
+    }
+
+    fun browseFolders(path: String) {
+        if (!_uiState.value.rootInfo.isGranted) return
+        val seq = folderBrowseSeq.incrementAndGet()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBrowsingFolders = true) }
+            try {
+                rootEngine.browseStorageFolders(path, _uiState.value.termuxPrefix)
+                    .onSuccess { listing ->
+                        if (folderBrowseSeq.get() == seq) {
+                            _uiState.update { it.copy(folderListing = listing) }
+                        }
+                    }
+                    .onFailure { err ->
+                        if (folderBrowseSeq.get() == seq) {
+                            _uiState.update {
+                                it.copy(folderListing = FolderListing(path = path, dirs = emptyList(), error = err.message ?: "Could not read folders"))
+                            }
+                        }
+                    }
+            } finally {
+                if (folderBrowseSeq.get() == seq) {
+                    _uiState.update { it.copy(isBrowsingFolders = false) }
+                }
+            }
+        }
+    }
+
+    fun syncExtraUsersWeb() {
+        if (!_uiState.value.rootInfo.isGranted || _uiState.value.isSyncingExtraUsersWeb) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingExtraUsersWeb = true) }
+            try {
+                rootEngine.syncExtraUsersWeb(_uiState.value.termuxPrefix)
+                    .onSuccess { msg ->
+                        appendLog(LogStream.SYSTEM, "Web login sync: $msg")
+                        showMessage(msg)
+                        refreshExtraUsers(silent = true)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Web sync failed."
+                        appendLog(LogStream.STDERR, "Web login sync failed: $msg")
+                        showMessage(msg)
+                    }
+            } finally {
+                _uiState.update { it.copy(isSyncingExtraUsersWeb = false) }
+            }
         }
     }
 

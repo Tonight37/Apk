@@ -5,10 +5,16 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.CaptureItem
 import com.example.data.model.DeviceTelemetry
 import com.example.data.model.EncoderProbeItem
+import com.example.data.model.ExtraUserFolder
+import com.example.data.model.ExtraUserItem
+import com.example.data.model.ExtraUsersSnapshot
+import com.example.data.model.FolderListing
 import com.example.data.model.LogStream
 import com.example.data.model.MaxSize
 import com.example.data.model.MirrorDiagnostics
 import com.example.data.model.RootInfo
+import com.example.data.model.UserSaveRequest
+import com.example.data.model.WebAccessMode
 import com.example.data.model.RootStatus
 import com.example.data.model.RuntimeMode
 import com.example.data.model.ScreenConfig
@@ -1874,6 +1880,99 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("init_pw = saved_pw or pw"))
     }
 
+    @Test
+    fun extraUsersMultiBackendSyncPresentInBundledScript() {
+        val script = File("src/main/assets/smb_script.sh").readText(Charsets.UTF_8)
+        val required = listOf(
+            "QB_WEBPW",
+            "def _save_extra_webpw(",
+            "def _get_extra_webpw(",
+            "def _del_extra_webpw(",
+            "def _effective_root(",
+            "def _qb_find(",
+            "def ms_boot(",
+            "def ms_reload(",
+            "def ms_apply(",
+            "def ms_remove(",
+            "def ms_set_main(",
+            "fb_api.json",
+            "elif cmd == \"users-json\":",
+            "elif cmd == \"user-toggle\":",
+            "elif cmd == \"user-ls\":",
+            "elif cmd == \"web-sync\" and fb_backend() == \"miniserve\":",
+            "elif cmd == \"web-sync\" and fb_backend() == \"quantum\":",
+        )
+        required.forEach { marker ->
+            assertTrue("Expected smb_script.sh to contain '$marker'", script.contains(marker))
+        }
+        assertFalse(
+            "Miniserve red unavailable banner should be replaced with calm info notice",
+            script.contains("Web page logins unavailable"),
+        )
+    }
+
+    @Test
+    fun extraUsersViewModelCrudValidationAndSync() = runTest(testDispatcher) {
+        val fake = FakeRootEngine()
+        val vm = MainViewModel.createForTest(ApplicationProvider.getApplicationContext<Application>(), fake)
+        advanceUntilIdle()
+
+        vm.requestRootAndRefresh()
+        advanceUntilIdle()
+
+        vm.selectTab(com.example.data.model.AppTab.USERS)
+        advanceUntilIdle()
+        assertEquals(1, fake.listUsersCallCount)
+        assertEquals("quantum", vm.uiState.value.extraUsers.webBackend)
+
+        var validationErr: String? = null
+        vm.saveExtraUser(
+            UserSaveRequest(
+                name = "bad user!",
+                password = "12",
+                folders = emptyList(),
+                webMode = WebAccessMode.AUTO,
+                isNew = true,
+            )
+        ) { validationErr = it }
+        advanceUntilIdle()
+        assertNotNull(validationErr)
+        assertTrue(fake.savedUserRequests.isEmpty())
+
+        var createErr: String? = "unset"
+        vm.saveExtraUser(
+            UserSaveRequest(
+                name = "guest",
+                password = "Password9",
+                folders = listOf(ExtraUserFolder("/storage/emulated/0/Download", rw = true)),
+                webMode = WebAccessMode.RW,
+                isNew = true,
+            )
+        ) { createErr = it }
+        advanceUntilIdle()
+        assertNull(createErr)
+        assertTrue(vm.uiState.value.extraUsers.users.any { it.name == "guest" && it.webMode == WebAccessMode.RW })
+
+        vm.toggleExtraUser("guest", disabled = true)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.extraUsers.users.first { it.name == "guest" }.disabled)
+
+        vm.browseFolders("/storage/emulated/0")
+        advanceUntilIdle()
+        assertEquals(listOf("DCIM", "Download"), vm.uiState.value.folderListing.dirs)
+
+        vm.syncExtraUsersWeb()
+        advanceUntilIdle()
+        assertEquals(1, fake.syncWebCallCount)
+
+        vm.requestDeleteExtraUser("guest")
+        val pending = vm.uiState.value.pendingConfirmation
+        assertNotNull(pending)
+        pending!!.onConfirm()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.extraUsers.users.none { it.name == "guest" })
+    }
+
     private data class RecordedCall(
         val command: String,
         val useTermuxEnv: Boolean,
@@ -2074,6 +2173,68 @@ class RootSmbEngineAndViewModelTest {
         override suspend fun syncBootAutostart(enable: Boolean, termuxPrefix: String): Result<Boolean> {
             syncAutostartCalls.add(enable)
             return Result.success(enable)
+        }
+
+        val simulatedUsers = mutableListOf<ExtraUserItem>()
+        val savedUserRequests = mutableListOf<UserSaveRequest>()
+        var simulatedWebBackend = "quantum"
+        var listUsersCallCount = 0
+        var syncWebCallCount = 0
+
+        override suspend fun listExtraUsers(termuxPrefix: String): Result<ExtraUsersSnapshot> {
+            listUsersCallCount++
+            return Result.success(
+                ExtraUsersSnapshot(
+                    mainUser = "admin",
+                    smbPort = 8445,
+                    webPort = 8080,
+                    webBackend = simulatedWebBackend,
+                    internalPath = "/storage/emulated/0",
+                    sdPaths = emptyList(),
+                    users = simulatedUsers.toList(),
+                )
+            )
+        }
+
+        override suspend fun saveExtraUser(request: UserSaveRequest, termuxPrefix: String): Result<String> {
+            request.validationError()?.let { return Result.failure(IllegalArgumentException(it)) }
+            savedUserRequests.add(request)
+            val existingIdx = simulatedUsers.indexOfFirst { it.name.equals(request.name, ignoreCase = true) }
+            val item = ExtraUserItem(
+                name = request.name,
+                folders = request.folders,
+                disabled = if (existingIdx >= 0) simulatedUsers[existingIdx].disabled else false,
+                webMode = request.webMode,
+                webKind = when (request.webMode) {
+                    WebAccessMode.RW -> "rw"
+                    WebAccessMode.RO -> "ro"
+                    WebAccessMode.AUTO -> if (request.folders.any { it.rw }) "rw" else "ro"
+                },
+                webHasLogin = true,
+                hasPassword = true,
+            )
+            if (existingIdx >= 0) simulatedUsers[existingIdx] = item else simulatedUsers.add(item)
+            return Result.success("")
+        }
+
+        override suspend fun toggleExtraUser(name: String, disabled: Boolean, termuxPrefix: String): Result<String> {
+            val idx = simulatedUsers.indexOfFirst { it.name.equals(name, ignoreCase = true) }
+            if (idx < 0) return Result.failure(IllegalArgumentException("User not found"))
+            simulatedUsers[idx] = simulatedUsers[idx].copy(disabled = disabled)
+            return Result.success("")
+        }
+
+        override suspend fun deleteExtraUser(name: String, termuxPrefix: String): Result<String> {
+            simulatedUsers.removeAll { it.name.equals(name, ignoreCase = true) }
+            return Result.success("")
+        }
+
+        override suspend fun browseStorageFolders(path: String, termuxPrefix: String): Result<FolderListing> =
+            Result.success(FolderListing(path = path, dirs = listOf("DCIM", "Download")))
+
+        override suspend fun syncExtraUsersWeb(termuxPrefix: String): Result<String> {
+            syncWebCallCount++
+            return Result.success("-> web page logins synced for ${simulatedUsers.size} extra user(s).")
         }
     }
 }

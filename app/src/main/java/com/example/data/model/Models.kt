@@ -3,6 +3,7 @@ package com.example.data.model
 enum class AppTab(val label: String) {
     CONTROL("Control"),
     SCREEN("Screen"),
+    USERS("Users"),
     CONFIG("Config"),
     EDITOR("Editor"),
     CONSOLE("Console"),

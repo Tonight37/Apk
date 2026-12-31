@@ -3,6 +3,11 @@ package com.example.data.root
 import com.example.data.model.CaptureItem
 import com.example.data.model.DeviceTelemetry
 import com.example.data.model.EncoderProbeItem
+import com.example.data.model.ExtraUserFolder
+import com.example.data.model.ExtraUserItem
+import com.example.data.model.ExtraUserShare
+import com.example.data.model.ExtraUsersSnapshot
+import com.example.data.model.FolderListing
 import com.example.data.model.LogStream
 import com.example.data.model.MirrorDiagnostics
 import com.example.data.model.RootInfo
@@ -11,11 +16,14 @@ import com.example.data.model.RuntimeMode
 import com.example.data.model.ScreenConfig
 import com.example.data.model.ScriptConfig
 import com.example.data.model.ServiceHealth
+import com.example.data.model.UserSaveRequest
+import com.example.data.model.WebAccessMode
 import com.example.data.repo.ScriptRepository
 import com.topjohnwu.superuser.CallbackList
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -66,6 +74,12 @@ interface RootEngine {
         onProgress: (String) -> Unit = {},
     ): Result<String>
     suspend fun syncBootAutostart(enable: Boolean, termuxPrefix: String): Result<Boolean>
+    suspend fun listExtraUsers(termuxPrefix: String): Result<ExtraUsersSnapshot>
+    suspend fun saveExtraUser(request: UserSaveRequest, termuxPrefix: String): Result<String>
+    suspend fun toggleExtraUser(name: String, disabled: Boolean, termuxPrefix: String): Result<String>
+    suspend fun deleteExtraUser(name: String, termuxPrefix: String): Result<String>
+    suspend fun browseStorageFolders(path: String, termuxPrefix: String): Result<FolderListing>
+    suspend fun syncExtraUsersWeb(termuxPrefix: String): Result<String>
 }
 
 /**
@@ -1759,6 +1773,227 @@ SHIM
                 Result.failure(t)
             }
         }
+
+    private suspend fun runAdminPy(
+        termuxPrefix: String,
+        args: List<String>,
+        stdinLine: String? = null,
+        timeoutSec: Int = 45,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val shell = obtainRootShellOrNull(forceRetry = false)
+                ?: return@withContext Result.failure(IllegalStateException("Root access is required to manage extra users."))
+            if (!shell.isRoot) {
+                return@withContext Result.failure(IllegalStateException("Root access is required to manage extra users."))
+            }
+            val safePrefix = shellQuote(termuxPrefix)
+            val safeArgs = args.joinToString(" ") { shellQuote(it) }
+            val standalone = isStandalonePrefix(termuxPrefix)
+            val stdinPipe = if (stdinLine != null) "printf '%s\\n' ${shellQuote(stdinLine)} | " else ""
+            val runBlock = if (standalone) {
+                """
+                if [ ! -x "${'$'}PREFIX/bin/smb-chroot" ]; then
+                  echo "Standalone runtime not set up yet. Install it from Control first." >&2
+                  exit 4
+                fi
+                ${stdinPipe}run_to $timeoutSec "${'$'}PREFIX/bin/smb-chroot" /usr/bin/env HOME="${'$'}ADMIN_DIR" TMPDIR="${'$'}PREFIX/tmp" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 /usr/bin/python3 "${'$'}ADMIN_PY" $safeArgs
+                """.trimIndent()
+            } else {
+                """
+                PYBIN=""
+                for _p in "${'$'}PREFIX/bin/python3" "${'$'}PREFIX/bin/python"; do
+                  if [ -x "${'$'}_p" ]; then PYBIN="${'$'}_p"; break; fi
+                done
+                if [ -z "${'$'}PYBIN" ]; then
+                  echo "python3 is missing. Start the admin console once or install python." >&2
+                  exit 4
+                fi
+                ${stdinPipe}run_to $timeoutSec env HOME="${'$'}ADMIN_DIR" TMPDIR="${'$'}PREFIX/tmp" LD_LIBRARY_PATH="${'$'}PREFIX/lib" PATH="${'$'}PREFIX/bin:/system/bin:/system/xbin:/vendor/bin" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 "${'$'}PYBIN" "${'$'}ADMIN_PY" $safeArgs
+                """.trimIndent()
+            }
+            val cmd = """
+                run_to() { if command -v timeout >/dev/null 2>&1; then timeout "${'$'}@"; else shift; "${'$'}@"; fi; }
+                PREFIX=$safePrefix
+                ADMIN_DIR="${'$'}PREFIX/var/lib/a30s-admin"
+                ADMIN_PY="${'$'}ADMIN_DIR/smbadmin.py"
+                if [ ! -f "${'$'}ADMIN_PY" ] || [ ! -f "${'$'}ADMIN_DIR/admin.json" ]; then
+                  echo "Deploy script v45 and start the Admin Console once before managing users." >&2
+                  exit 3
+                fi
+                $runBlock
+            """.trimIndent()
+            val res = Shell.cmd(cmd).exec()
+            val out = res.out.joinToString("\n").trim()
+            val err = res.err.joinToString("\n").trim()
+            if (res.isSuccess) {
+                Result.success(out)
+            } else {
+                // smbadmin.py --json prints {"ok": false, "error": "..."} to stdout on handled errors.
+                val jsonErr = extractJsonObject(out)?.optString("error")?.takeIf { it.isNotBlank() }
+                val message = jsonErr ?: err.ifBlank { out.ifBlank { "Command failed (exit ${res.code})" } }
+                Result.failure(IllegalStateException(message))
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun listExtraUsers(termuxPrefix: String): Result<ExtraUsersSnapshot> =
+        runAdminPy(termuxPrefix, listOf("users-json"), timeoutSec = 30).mapCatching { out ->
+            val root = extractJsonObject(out)
+                ?: throw IllegalStateException("Unexpected response from server. Redeploy v45 and restart the Admin Console.")
+            val sdArr = root.optJSONArray("sd") ?: JSONArray()
+            val sdPaths = buildList {
+                for (i in 0 until sdArr.length()) {
+                    sdArr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+            val usersArr = root.optJSONArray("users") ?: JSONArray()
+            val users = buildList {
+                for (i in 0 until usersArr.length()) {
+                    val u = usersArr.optJSONObject(i) ?: continue
+                    val foldersArr = u.optJSONArray("folders") ?: JSONArray()
+                    val folders = buildList {
+                        for (j in 0 until foldersArr.length()) {
+                            val f = foldersArr.optJSONObject(j) ?: continue
+                            val path = f.optString("path").trim()
+                            if (path.isNotEmpty()) {
+                                add(ExtraUserFolder(path = path, rw = f.optBoolean("rw", false)))
+                            }
+                        }
+                    }
+                    val sharesArr = u.optJSONArray("shares") ?: JSONArray()
+                    val shares = buildList {
+                        for (j in 0 until sharesArr.length()) {
+                            val s = sharesArr.optJSONObject(j) ?: continue
+                            val sName = s.optString("name").trim()
+                            if (sName.isNotEmpty()) {
+                                add(
+                                    ExtraUserShare(
+                                        name = sName,
+                                        path = s.optString("path"),
+                                        rw = s.optBoolean("rw", false),
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    val webObj = u.optJSONObject("web")
+                    val hasWebLogin = if (webObj == null || !webObj.has("has") || webObj.isNull("has")) {
+                        null
+                    } else {
+                        webObj.optBoolean("has")
+                    }
+                    add(
+                        ExtraUserItem(
+                            name = u.optString("name"),
+                            folders = folders,
+                            disabled = u.optBoolean("disabled", false),
+                            webMode = WebAccessMode.fromApi(webObj?.optString("mode")),
+                            webKind = webObj?.optString("kind").orEmpty().ifBlank { "none" },
+                            webHasLogin = hasWebLogin,
+                            hasPassword = u.optBoolean("has_pw", true),
+                            shares = shares,
+                        )
+                    )
+                }
+            }
+            ExtraUsersSnapshot(
+                mainUser = root.optString("main"),
+                smbPort = root.optInt("smb_port", 445).takeIf { it > 0 } ?: 445,
+                webPort = root.optInt("web_port", 8080).takeIf { it > 0 } ?: 8080,
+                webBackend = root.optString("web_backend"),
+                webOff = root.optBoolean("web_off", false),
+                lockdownReason = root.optString("lockdown"),
+                internalPath = root.optString("internal").ifBlank { "/storage/emulated/0" },
+                sdPaths = sdPaths,
+                users = users,
+            )
+        }
+
+    override suspend fun saveExtraUser(request: UserSaveRequest, termuxPrefix: String): Result<String> {
+        request.validationError()?.let { return Result.failure(IllegalArgumentException(it)) }
+        val args = mutableListOf("user-set", request.name.trim())
+        request.folders.forEach { folder ->
+            val cleanPath = folder.path.trim()
+            if (cleanPath.isNotEmpty()) {
+                args.add("--folder")
+                args.add(if (folder.rw) "$cleanPath:rw" else cleanPath)
+            }
+        }
+        args.add("--web")
+        args.add(request.webMode.apiValue)
+        args.add("--json")
+        return runAdminPy(termuxPrefix, args, stdinLine = request.password, timeoutSec = 60).mapCatching { out ->
+            val obj = extractJsonObject(out)
+            if (obj != null && !obj.optBoolean("ok", true)) {
+                throw IllegalStateException(obj.optString("error").ifBlank { "Could not save user." })
+            }
+            obj?.optString("warning").orEmpty().trim()
+        }
+    }
+
+    override suspend fun toggleExtraUser(name: String, disabled: Boolean, termuxPrefix: String): Result<String> =
+        runAdminPy(
+            termuxPrefix,
+            listOf("user-toggle", name.trim(), if (disabled) "off" else "on", "--json"),
+            timeoutSec = 45,
+        ).mapCatching { out ->
+            val obj = extractJsonObject(out)
+            if (obj != null && !obj.optBoolean("ok", true)) {
+                throw IllegalStateException(obj.optString("error").ifBlank { "Could not update user." })
+            }
+            obj?.optString("warning").orEmpty().trim()
+        }
+
+    override suspend fun deleteExtraUser(name: String, termuxPrefix: String): Result<String> =
+        runAdminPy(
+            termuxPrefix,
+            listOf("user-del", name.trim(), "--json"),
+            timeoutSec = 45,
+        ).mapCatching { out ->
+            val obj = extractJsonObject(out)
+            if (obj != null && !obj.optBoolean("ok", true)) {
+                throw IllegalStateException(obj.optString("error").ifBlank { "Could not remove user." })
+            }
+            obj?.optString("warning").orEmpty().trim()
+        }
+
+    override suspend fun browseStorageFolders(path: String, termuxPrefix: String): Result<FolderListing> {
+        val target = path.trim().ifEmpty { "/storage" }
+        return runAdminPy(termuxPrefix, listOf("user-ls", target), timeoutSec = 25).mapCatching { out ->
+            val obj = extractJsonObject(out)
+                ?: throw IllegalStateException("Could not read folder listing.")
+            val dirsArr = obj.optJSONArray("dirs") ?: JSONArray()
+            val dirs = buildList {
+                for (i in 0 until dirsArr.length()) {
+                    dirsArr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+            FolderListing(
+                path = obj.optString("path").ifBlank { target },
+                dirs = dirs,
+                error = obj.optString("error"),
+            )
+        }
+    }
+
+    override suspend fun syncExtraUsersWeb(termuxPrefix: String): Result<String> =
+        runAdminPy(termuxPrefix, listOf("web-sync"), timeoutSec = 60).map { out ->
+            out.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .lastOrNull()
+                .orEmpty()
+                .ifBlank { "Web logins synced" }
+        }
+
+    private fun extractJsonObject(raw: String): JSONObject? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return runCatching { JSONObject(raw.substring(start, end + 1)) }.getOrNull()
+    }
 
     companion object {
         private val ansiRegex = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]""")
