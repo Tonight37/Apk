@@ -1,6 +1,6 @@
 {
   "name": "RootSMB",
-  "description": "Root-enabled manager to edit, validate, deploy, and execute the A30s Termux SMB file server script using libsu.",
+  "description": "Root-enabled Android app for managing a local SMB/NAS server, web interface, and wireless screen tools.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
