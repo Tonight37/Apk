@@ -207,39 +207,44 @@ object ScreenAgent {
         )
     }
 
-    internal fun encodeFrameHeader(jpegLen: Int, width: Int, height: Int): ByteArray {
+    internal fun encodeFrameHeader(jpegLen: Int, width: Int, height: Int): ByteArray =
+        ByteArray(12).also { writeFrameHeader(it, jpegLen, width, height) }
+
+    internal fun writeFrameHeader(dst: ByteArray, jpegLen: Int, width: Int, height: Int) {
         val w16 = width.coerceIn(1, 65535)
         val h16 = height.coerceIn(1, 65535)
-        return byteArrayOf(
-            0x52, 0x53, 0x4D, 0x31,
-            ((jpegLen ushr 24) and 0xFF).toByte(),
-            ((jpegLen ushr 16) and 0xFF).toByte(),
-            ((jpegLen ushr 8) and 0xFF).toByte(),
-            (jpegLen and 0xFF).toByte(),
-            ((w16 ushr 8) and 0xFF).toByte(),
-            (w16 and 0xFF).toByte(),
-            ((h16 ushr 8) and 0xFF).toByte(),
-            (h16 and 0xFF).toByte(),
-        )
+        dst[0] = 0x52; dst[1] = 0x53; dst[2] = 0x4D; dst[3] = 0x31
+        dst[4] = ((jpegLen ushr 24) and 0xFF).toByte()
+        dst[5] = ((jpegLen ushr 16) and 0xFF).toByte()
+        dst[6] = ((jpegLen ushr 8) and 0xFF).toByte()
+        dst[7] = (jpegLen and 0xFF).toByte()
+        dst[8] = ((w16 ushr 8) and 0xFF).toByte()
+        dst[9] = (w16 and 0xFF).toByte()
+        dst[10] = ((h16 ushr 8) and 0xFF).toByte()
+        dst[11] = (h16 and 0xFF).toByte()
     }
 
-    internal fun encodeH264Header(nalLen: Int, logicalW: Int, logicalH: Int, flags: Int): ByteArray {
+    internal fun encodeH264Header(nalLen: Int, logicalW: Int, logicalH: Int, flags: Int): ByteArray =
+        ByteArray(16).also { writeH264Header(it, nalLen, logicalW, logicalH, flags) }
+
+    internal fun writeH264Header(dst: ByteArray, nalLen: Int, logicalW: Int, logicalH: Int, flags: Int) {
         val w16 = logicalW.coerceIn(1, 65535)
         val h16 = logicalH.coerceIn(1, 65535)
-        return byteArrayOf(
-            0x52, 0x53, 0x48, 0x31,
-            ((nalLen ushr 24) and 0xFF).toByte(),
-            ((nalLen ushr 16) and 0xFF).toByte(),
-            ((nalLen ushr 8) and 0xFF).toByte(),
-            (nalLen and 0xFF).toByte(),
-            ((w16 ushr 8) and 0xFF).toByte(),
-            (w16 and 0xFF).toByte(),
-            ((h16 ushr 8) and 0xFF).toByte(),
-            (h16 and 0xFF).toByte(),
-            (flags and 0xFF).toByte(),
-            0, 0, 0,
-        )
+        dst[0] = 0x52; dst[1] = 0x53; dst[2] = 0x48; dst[3] = 0x31
+        dst[4] = ((nalLen ushr 24) and 0xFF).toByte()
+        dst[5] = ((nalLen ushr 16) and 0xFF).toByte()
+        dst[6] = ((nalLen ushr 8) and 0xFF).toByte()
+        dst[7] = (nalLen and 0xFF).toByte()
+        dst[8] = ((w16 ushr 8) and 0xFF).toByte()
+        dst[9] = (w16 and 0xFF).toByte()
+        dst[10] = ((h16 ushr 8) and 0xFF).toByte()
+        dst[11] = (h16 and 0xFF).toByte()
+        dst[12] = (flags and 0xFF).toByte()
+        dst[13] = 0; dst[14] = 0; dst[15] = 0
     }
+
+    private val OK_BYTES = "OK\n".toByteArray(StandardCharsets.UTF_8)
+    private val READY_BYTES = "READY\n".toByteArray(StandardCharsets.UTF_8)
 
     internal sealed class InputCmd {
         data class Down(val x: Float, val y: Float) : InputCmd()
@@ -1082,8 +1087,12 @@ object ScreenAgent {
 
         // Dedicated JPEG encoder thread
         Thread({
-            runCatching { Thread.currentThread().priority = Thread.MAX_PRIORITY }
+            runCatching {
+                Thread.currentThread().priority = Thread.MAX_PRIORITY
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }
             val baos = ByteArrayOutputStream(98304)
+            val rsmHdr = ByteArray(12)
             var hashRowBuf = IntArray(1080)
             var lastHash = 0L
             var lastEncodedDimKey = 0L
@@ -1147,10 +1156,10 @@ object ScreenAgent {
 
                 if (compressed && !stopped.get()) {
                     try {
-                        val hdr = encodeFrameHeader(baos.size(), lw, lh)
+                        writeFrameHeader(rsmHdr, baos.size(), lw, lh)
                         synchronized(outLock) {
                             if (stopped.get()) return@Thread
-                            rawOut.write(hdr)
+                            rawOut.write(rsmHdr)
                             baos.writeTo(rawOut)
                             rawOut.flush()
                         }
@@ -1626,7 +1635,7 @@ object ScreenAgent {
         }
 
         fun buildFormatsForConfigure(np: NegotiatedParams, minTier: Int = 0): List<Pair<Int, MediaFormat>> {
-            val repeatUs = 150_000L
+            val repeatUs = 100_000L
             fun base(): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, np.w, np.h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, np.bps)
@@ -1778,11 +1787,13 @@ object ScreenAgent {
             }
         }
 
+        val syncFrameReq = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+        val rshHdr = ByteArray(16)
+        var outScratch = ByteArray(0)
+        var needFlush = false
+
         // Request an immediate IDR so browsers start rendering on the very first frame.
-        runCatching {
-            val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-            codec.setParameters(req)
-        }
+        runCatching { codec.setParameters(syncFrameReq) }
 
         val info = MediaCodec.BufferInfo()
         var spsPps: ByteArray? = null
@@ -1795,7 +1806,10 @@ object ScreenAgent {
         var lastKeyMs = streamOriginMs
         var lastSyncCheckNs = System.nanoTime()
         var abortedForFallback = false
-        runCatching { Thread.currentThread().priority = Thread.MAX_PRIORITY }
+        runCatching {
+            Thread.currentThread().priority = Thread.MAX_PRIORITY
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        }
 
         fun emitCodecConfigBytes(cfgBytes: ByteArray) {
             if (cfgBytes.isEmpty()) return
@@ -1843,19 +1857,19 @@ object ScreenAgent {
             return baos.toByteArray().takeIf { it.isNotEmpty() }
         }
 
-        fun processOutputBuffer(outIdx: Int) {
+        fun processOutputBuffer(outIdx: Int, flushImmediately: Boolean) {
             try {
                 val buf = codec.getOutputBuffer(outIdx)
                 if (buf != null && info.size > 0) {
+                    val sz = info.size
                     buf.position(info.offset)
-                    buf.limit(info.offset + info.size)
-                    val payload = ByteArray(info.size)
-                    buf.get(payload)
-
+                    buf.limit(info.offset + sz)
                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                     val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                     val activeMuxer = muxer
                     if (activeMuxer != null) {
+                        val payload = ByteArray(sz)
+                        buf.get(payload)
                         val mp4Bytes = if (isConfig) {
                             spsPps = payload
                             activeMuxer.feedCodecConfig(payload)
@@ -1864,12 +1878,9 @@ object ScreenAgent {
                             if (isKey) {
                                 gotFirstKey = true
                                 lastKeyMs = SystemClock.elapsedRealtime()
-                            } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 2500L) {
+                            } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 1500L) {
                                 lastKeyMs = SystemClock.elapsedRealtime()
-                                runCatching {
-                                    val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                                    codec.setParameters(req)
-                                }
+                                runCatching { codec.setParameters(syncFrameReq) }
                             }
                             activeMuxer.feedFrame(payload, info.presentationTimeUs, isKey)
                         }
@@ -1881,37 +1892,47 @@ object ScreenAgent {
                             synchronized(outLock) {
                                 if (!stopped.get()) {
                                     rawOut.write(mp4Bytes)
-                                    rawOut.flush()
+                                    if (flushImmediately || isConfig || isKey) {
+                                        rawOut.flush()
+                                        needFlush = false
+                                    } else {
+                                        needFlush = true
+                                    }
                                 }
                             }
                         }
                     } else if (isConfig) {
+                        val payload = ByteArray(sz)
+                        buf.get(payload)
                         emitCodecConfigBytes(payload)
                     } else {
-                        val combined = if (spsPps != null && !startsWithSps(payload) && (isKey || containsIdrNal(payload))) {
-                            spsPps!! + payload
-                        } else {
-                            payload
-                        }
-                        val effectiveKey = isKey || containsIdrNal(combined)
+                        if (outScratch.size < sz) outScratch = ByteArray(sz + (sz ushr 1))
+                        buf.get(outScratch, 0, sz)
+                        val prependCfg = spsPps != null && !startsWithSps(outScratch, sz) && (isKey || containsIdrNal(outScratch, sz))
+                        val effectiveKey = isKey || prependCfg || containsIdrNal(outScratch, sz)
                         encodedSamples++
                         if (effectiveKey) {
                             gotFirstKey = true
                             lastKeyMs = SystemClock.elapsedRealtime()
-                        } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 2500L) {
+                        } else if (gotFirstKey && SystemClock.elapsedRealtime() - lastKeyMs >= 1500L) {
                             lastKeyMs = SystemClock.elapsedRealtime()
-                            runCatching {
-                                val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                                codec.setParameters(req)
-                            }
+                            runCatching { codec.setParameters(syncFrameReq) }
                         }
+                        val cfgBytes = if (prependCfg) spsPps else null
+                        val totalLen = (cfgBytes?.size ?: 0) + sz
                         val flagsByte = if (effectiveKey) 2 else 0
-                        val hdr = encodeH264Header(combined.size, curInfo.width, curInfo.height, flagsByte)
+                        writeH264Header(rshHdr, totalLen, curInfo.width, curInfo.height, flagsByte)
                         synchronized(outLock) {
                             if (!stopped.get()) {
-                                rawOut.write(hdr)
-                                rawOut.write(combined)
-                                rawOut.flush()
+                                rawOut.write(rshHdr)
+                                if (cfgBytes != null) rawOut.write(cfgBytes)
+                                rawOut.write(outScratch, 0, sz)
+                                if (flushImmediately || effectiveKey) {
+                                    rawOut.flush()
+                                    needFlush = false
+                                } else {
+                                    needFlush = true
+                                }
                             }
                         }
                     }
@@ -1950,10 +1971,7 @@ object ScreenAgent {
                             encodedSamples = 0L
                             codecStartMs = SystemClock.elapsedRealtime()
                             muxer = if (container == StreamContainer.FMP4) Fmp4Muxer(outW, outH, activeFps) else null
-                            runCatching {
-                                val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                                codec.setParameters(req)
-                            }
+                            runCatching { codec.setParameters(syncFrameReq) }
                             System.err.println(
                                 "AGENT_DIM size=${outW}x${outH} logical=${curInfo.width}x${curInfo.height}"
                             )
@@ -2034,10 +2052,7 @@ object ScreenAgent {
                             gotFirstKey = false
                             codecStartMs = SystemClock.elapsedRealtime()
                             muxer = if (container == StreamContainer.FMP4) Fmp4Muxer(outW, outH, activeFps) else null
-                            runCatching {
-                                val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                                codec.setParameters(req)
-                            }
+                            runCatching { codec.setParameters(syncFrameReq) }
                             System.err.println(
                                 "AGENT_READY codec=h264 enc=$activeCodecName tier=$activeFormatTier bridge=${displayBridge.bridgeName()} " +
                                     "container=${container.name.lowercase()} size=${outW}x${outH} " +
@@ -2100,10 +2115,7 @@ object ScreenAgent {
                         gotFirstKey = false
                         codecStartMs = SystemClock.elapsedRealtime()
                         muxer = if (container == StreamContainer.FMP4) Fmp4Muxer(outW, outH, activeFps) else null
-                        runCatching {
-                            val req = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                            codec.setParameters(req)
-                        }
+                        runCatching { codec.setParameters(syncFrameReq) }
                         System.err.println(
                             "H264_ESCALATE step=$encoderEscalationCount enc=$activeCodecName tier=$activeFormatTier bridge=${displayBridge.bridgeName()} size=${outW}x${outH}"
                         )
@@ -2114,13 +2126,10 @@ object ScreenAgent {
                 // Request a sync frame fast only while waiting for the very first keyframe.
                 if (!gotFirstKey && nowNs - lastSyncCheckNs >= 250_000_000L) {
                     lastSyncCheckNs = nowNs
-                    runCatching {
-                        val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-                        codec.setParameters(b)
-                    }
+                    runCatching { codec.setParameters(syncFrameReq) }
                 }
 
-                var outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                var outIdx = codec.dequeueOutputBuffer(info, 4_000L)
                 var drained = 0
                 while (!stopped.get() && drained < 16) {
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -2132,9 +2141,17 @@ object ScreenAgent {
                         continue
                     }
                     if (outIdx < 0) break
-                    processOutputBuffer(outIdx)
+                    processOutputBuffer(outIdx, flushImmediately = false)
                     drained++
                     outIdx = codec.dequeueOutputBuffer(info, 0L)
+                }
+                if (needFlush && !stopped.get()) {
+                    synchronized(outLock) {
+                        if (needFlush && !stopped.get()) {
+                            rawOut.flush()
+                            needFlush = false
+                        }
+                    }
                 }
             }
         } catch (_: IOException) {
@@ -2155,19 +2172,19 @@ object ScreenAgent {
 
     private fun parsedSourceAllowsDimWatch(bridge: DisplayBridge): Boolean = bridge !is Camera2Bridge
 
-    private fun startsWithSps(data: ByteArray): Boolean {
-        if (data.size < 5) return false
+    private fun startsWithSps(data: ByteArray, length: Int = data.size): Boolean {
+        if (length < 5) return false
         return (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte() && (data[4].toInt() and 0x1F) == 7) ||
             (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte() && (data[3].toInt() and 0x1F) == 7)
     }
 
-    private fun containsIdrNal(data: ByteArray): Boolean {
-        val lim = min(data.size - 4, 256)
+    private fun containsIdrNal(data: ByteArray, length: Int = data.size): Boolean {
+        val lim = min(length - 4, 256)
         var i = 0
         while (i < lim) {
             if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
                 if (data[i + 2] == 1.toByte() && (data[i + 3].toInt() and 0x1F) == 5) return true
-                if (i + 4 < data.size && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() && (data[i + 4].toInt() and 0x1F) == 5) return true
+                if (i + 4 < length && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() && (data[i + 4].toInt() and 0x1F) == 5) return true
             }
             i++
         }
@@ -2244,7 +2261,10 @@ object ScreenAgent {
      *   D <x> <y> | M <x> <y> | U <x> <y> | C <x> <y> | S <x1> <y1> <x2> <y2> <ms> | K <keyCode> | T <b64>
      */
     private fun runInputDaemon(rawOut: BufferedOutputStream) {
-        runCatching { Thread.currentThread().priority = Thread.MAX_PRIORITY }
+        runCatching {
+            Thread.currentThread().priority = Thread.MAX_PRIORITY
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        }
         val imInstance: Any
         val mInject: Method
         try {
@@ -2312,7 +2332,7 @@ object ScreenAgent {
                 InputDevice.SOURCE_TOUCHSCREEN,
                 0,
             )
-            if (mSetDisplayId != null) {
+            if (mSetDisplayId != null && activeDisplayId != Display.DEFAULT_DISPLAY) {
                 runCatching { mSetDisplayId.invoke(ev, activeDisplayId) }
             }
             try {
@@ -2340,8 +2360,8 @@ object ScreenAgent {
             mInject.invoke(imInstance, up, injectAsync)
         }
 
-        val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
-        rawOut.write("READY\n".toByteArray(StandardCharsets.UTF_8))
+        val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8), 8192)
+        rawOut.write(READY_BYTES)
         rawOut.flush()
 
         while (true) {
@@ -2352,12 +2372,12 @@ object ScreenAgent {
             } ?: break
             if (line.isBlank()) continue
 
-            val reply = try {
+            val replyBytes = try {
                 when (val cmd = parseInputCommand(line)) {
-                    is InputCmd.Ping -> "OK\n"
+                    is InputCmd.Ping -> OK_BYTES
                     is InputCmd.SetDisplay -> {
                         activeDisplayId = cmd.displayId.coerceAtLeast(Display.DEFAULT_DISPLAY)
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Down -> {
                         val now = SystemClock.uptimeMillis()
@@ -2367,7 +2387,7 @@ object ScreenAgent {
                         downTime = now
                         touchDown = true
                         sendTouch(MotionEvent.ACTION_DOWN, downTime, now, cmd.x, cmd.y)
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Move -> {
                         val now = SystemClock.uptimeMillis()
@@ -2378,7 +2398,7 @@ object ScreenAgent {
                         } else {
                             sendTouch(MotionEvent.ACTION_MOVE, downTime, now, cmd.x, cmd.y)
                         }
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Up -> {
                         val now = SystemClock.uptimeMillis()
@@ -2390,7 +2410,7 @@ object ScreenAgent {
                             sendTouch(MotionEvent.ACTION_DOWN, downTime, now, cmd.x, cmd.y)
                             sendTouch(MotionEvent.ACTION_UP, downTime, now + 12L, cmd.x, cmd.y)
                         }
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Tap -> {
                         val now = SystemClock.uptimeMillis()
@@ -2399,53 +2419,54 @@ object ScreenAgent {
                             touchDown = false
                         }
                         sendTouch(MotionEvent.ACTION_DOWN, now, now, cmd.x, cmd.y)
-                        Thread.sleep(16L)
+                        Thread.sleep(12L)
                         sendTouch(MotionEvent.ACTION_UP, now, SystemClock.uptimeMillis(), cmd.x, cmd.y)
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Swipe -> {
-                        val now = SystemClock.uptimeMillis()
+                        val startMs = SystemClock.uptimeMillis()
                         if (touchDown) {
-                            sendTouch(MotionEvent.ACTION_CANCEL, downTime, now, cmd.x1, cmd.y1)
+                            sendTouch(MotionEvent.ACTION_CANCEL, downTime, startMs, cmd.x1, cmd.y1)
                             touchDown = false
                         }
                         val ms = cmd.durationMs.coerceIn(40, 1500)
-                        val steps = (ms / 10).coerceIn(5, 60)
-                        val stepDelay = (ms / steps).toLong().coerceAtLeast(4L)
-                        sendTouch(MotionEvent.ACTION_DOWN, now, now, cmd.x1, cmd.y1)
+                        val steps = (ms / 8).coerceIn(5, 80)
+                        val dx = cmd.x2 - cmd.x1
+                        val dy = cmd.y2 - cmd.y1
+                        sendTouch(MotionEvent.ACTION_DOWN, startMs, startMs, cmd.x1, cmd.y1)
                         for (s in 1..steps) {
-                            Thread.sleep(stepDelay)
+                            val targetMs = startMs + (ms.toLong() * s) / steps
+                            val waitMs = targetMs - SystemClock.uptimeMillis()
+                            if (waitMs > 0L) Thread.sleep(waitMs)
                             val frac = s.toFloat() / steps.toFloat()
-                            val cx = cmd.x1 + (cmd.x2 - cmd.x1) * frac
-                            val cy = cmd.y1 + (cmd.y2 - cmd.y1) * frac
-                            sendTouch(MotionEvent.ACTION_MOVE, now, SystemClock.uptimeMillis(), cx, cy)
+                            sendTouch(MotionEvent.ACTION_MOVE, startMs, SystemClock.uptimeMillis(), cmd.x1 + dx * frac, cmd.y1 + dy * frac)
                         }
-                        sendTouch(MotionEvent.ACTION_UP, now, SystemClock.uptimeMillis(), cmd.x2, cmd.y2)
-                        "OK\n"
+                        sendTouch(MotionEvent.ACTION_UP, startMs, SystemClock.uptimeMillis(), cmd.x2, cmd.y2)
+                        OK_BYTES
                     }
                     is InputCmd.Key -> {
                         sendKey(cmd.keyCode)
-                        "OK\n"
+                        OK_BYTES
                     }
                     is InputCmd.Text -> {
                         val events = kcm.getEvents(cmd.value.toCharArray())
                         if (events == null) {
-                            "ERR no_kcm\n"
+                            "ERR no_kcm\n".toByteArray(StandardCharsets.UTF_8)
                         } else {
                             for (ev in events) {
                                 mInject.invoke(imInstance, ev, injectAsync)
                             }
-                            "OK\n"
+                            OK_BYTES
                         }
                     }
-                    null -> "ERR bad_cmd\n"
+                    null -> "ERR bad_cmd\n".toByteArray(StandardCharsets.UTF_8)
                 }
             } catch (t: Throwable) {
                 touchDown = false
-                "ERR ${(t.cause ?: t).message ?: t.javaClass.simpleName}\n"
+                "ERR ${(t.cause ?: t).message ?: t.javaClass.simpleName}\n".toByteArray(StandardCharsets.UTF_8)
             }
             try {
-                rawOut.write(reply.toByteArray(StandardCharsets.UTF_8))
+                rawOut.write(replyBytes)
                 rawOut.flush()
             } catch (_: IOException) {
                 break
@@ -2456,6 +2477,22 @@ object ScreenAgent {
     internal fun parseInputCommand(line: String): InputCmd? {
         val trimmed = line.trim()
         if (trimmed.isEmpty()) return null
+        val len = trimmed.length
+        if (len >= 5 && trimmed[1] == ' ') {
+            val c0 = trimmed[0]
+            if (c0 == 'M' || c0 == 'D' || c0 == 'U') {
+                val sp2 = trimmed.indexOf(' ', 2)
+                if (sp2 > 2 && sp2 < len - 1) {
+                    val x = trimmed.substring(2, sp2).toFloatOrNull()?.coerceIn(0f, 8192f) ?: return null
+                    val y = trimmed.substring(sp2 + 1).toFloatOrNull()?.coerceIn(0f, 8192f) ?: return null
+                    return when (c0) {
+                        'M' -> InputCmd.Move(x, y)
+                        'D' -> InputCmd.Down(x, y)
+                        else -> InputCmd.Up(x, y)
+                    }
+                }
+            }
+        }
         val parts = trimmed.split(' ')
         return when (parts[0]) {
             "P" -> InputCmd.Ping

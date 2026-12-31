@@ -899,10 +899,12 @@ class LibsuRootEngine : RootEngine {
                 echo "MEM_TOTAL=${'$'}{MEM_T:-0}"
                 echo "MEM_AVAIL=${'$'}{MEM_A:-0}"
                 echo "UPTIME_S=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+                [ -w /sys/power/wake_lock ] && echo "WK_KW=1" || echo "WK_KW=0"
                 grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null && echo "WK_KERNEL=1" || echo "WK_KERNEL=0"
+                echo "WK_WANT=$(cat "${'$'}PREFIX/var/lib/a30s-admin/wakelock.want" 2>/dev/null | tr -d '\r\n' || true)"
                 TUID=$(stat -c '%u' "${'$'}PREFIX" 2>/dev/null || echo "")
                 run_to() { if command -v timeout >/dev/null 2>&1; then timeout "${'$'}@"; else shift; "${'$'}@"; fi; }
-                WK_DUMPS=$(run_to 3 /system/bin/dumpsys power 2>/dev/null | grep -i 'WAKE_LOCK' || true)
+                WK_DUMPS=$(run_to 3 /system/bin/dumpsys power 2>/dev/null | awk '/^Wake Locks:/{inwl=1;next} inwl && (/^[A-Za-z]/ || /^[[:space:]]*$/){inwl=0} inwl && /^[[:space:]]+[A-Z_]+_WAKE_LOCK/ && !/DISABLED/{print}' || true)
                 ${if (isStandalonePrefix(termuxPrefix)) {
                     """echo "WK_TERMUX=0""""
                 } else {
@@ -985,6 +987,8 @@ class LibsuRootEngine : RootEngine {
             val wkKernel = kv["WK_KERNEL"] == "1"
             val wkTermux = kv["WK_TERMUX"] == "1"
             val wkApp = kv["WK_APP"] == "1"
+            val wkKw = kv["WK_KW"] != "0"
+            val wkWant = kv["WK_WANT"].orEmpty()
             val wkSources = buildList {
                 if (wkKernel) add("Kernel (a30s_smb)")
                 if (wkTermux) add("Termux")
@@ -1039,6 +1043,9 @@ class LibsuRootEngine : RootEngine {
                 wakeLockHeld = wkKernel || wkTermux || wkApp,
                 wakeLockKernelHeld = wkKernel,
                 wakeLockTermuxHeld = wkTermux,
+                wakeLockAppHeld = wkApp,
+                wakeLockKernelWritable = wkKw,
+                wakeLockWant = wkWant,
                 wakeLockDetail = wkSources.joinToString(" • "),
                 autostartMagisk = kv["AUTO_MAGISK"] == "1",
                 autostartTermuxBoot = kv["AUTO_BOOT"] == "1",
@@ -1065,14 +1072,20 @@ class LibsuRootEngine : RootEngine {
                 val standalone = isStandalonePrefix(termuxPrefix)
                 val act = if (enable) "com.termux.service_wake_lock" else "com.termux.service_wake_unlock"
                 val sysFile = if (enable) "/sys/power/wake_lock" else "/sys/power/wake_unlock"
+                val wantVal = if (enable) 1 else 0
+                val wantTs = System.currentTimeMillis()
                 val cmd = """
                     PREFIX=$safePrefix
+                    mkdir -p "${'$'}PREFIX/var/lib/a30s-admin" 2>/dev/null || true
+                    printf '%s %s\n' '$wantVal' '$wantTs' > "${'$'}PREFIX/var/lib/a30s-admin/wakelock.want" 2>/dev/null || true
+                    KW=0
                     if [ -w $sysFile ]; then
+                      KW=1
                       ${if (enable) {
-                          """printf 'a30s_smb\n' > $sysFile 2>/dev/null || printf 'a30s_smb' > $sysFile 2>/dev/null || true"""
+                          """printf 'a30s_smb' > $sysFile 2>/dev/null || printf 'a30s_smb\n' > $sysFile 2>/dev/null || true"""
                       } else {
                           """for _wl in a30s_smb rootsmb_server; do
-                        printf '%s\n' "${'$'}_wl" > $sysFile 2>/dev/null || printf '%s' "${'$'}_wl" > $sysFile 2>/dev/null || true
+                        printf '%s' "${'$'}_wl" > $sysFile 2>/dev/null || printf '%s\n' "${'$'}_wl" > $sysFile 2>/dev/null || true
                       done"""
                       }}
                     fi
@@ -1084,15 +1097,19 @@ class LibsuRootEngine : RootEngine {
                     fi
                     """ else ""}
                     if grep -qwE 'a30s_smb|rootsmb_server' /sys/power/wake_lock 2>/dev/null; then
-                      echo "kernel=held"
+                      echo "${if (enable) "kernel=held" else "kernel=still_held"}"
                     else
-                      echo "kernel=released"
+                      if [ "${'$'}KW" = "0" ]; then
+                        echo "${if (enable) "kernel=unavailable" else "kernel=released"}"
+                      else
+                        echo "${if (enable) "kernel=failed" else "kernel=released"}"
+                      fi
                     fi
                 """.trimIndent()
                 val res = Shell.cmd(cmd).exec()
                 val out = res.out.joinToString(" ").trim()
                 if (res.isSuccess) {
-                    Result.success(out.ifEmpty { if (enable) "kernel=held" else "kernel=released" })
+                    Result.success(out.ifEmpty { if (enable) "kernel=unavailable" else "kernel=released" })
                 } else {
                     Result.failure(IllegalStateException(res.err.joinToString("\n").ifEmpty { "Wake lock command failed (exit ${res.code})" }))
                 }

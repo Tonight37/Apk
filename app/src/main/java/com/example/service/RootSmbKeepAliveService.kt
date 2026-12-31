@@ -37,6 +37,7 @@ class RootSmbKeepAliveService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        wakeLockSuppressed = loadSuppressed(this)
         ensureChannel()
     }
 
@@ -91,7 +92,7 @@ class RootSmbKeepAliveService : Service() {
             }
 
             ACTION_RELEASE_WAKELOCK -> {
-                wakeLockSuppressed = true
+                setSuppressed(this, true)
                 releaseWakeLock()
                 val summary = intent?.getStringExtra(EXTRA_STATUS_TEXT)?.takeIf { it.isNotBlank() }
                 if (summary != null) {
@@ -101,7 +102,7 @@ class RootSmbKeepAliveService : Service() {
             }
 
             ACTION_ACQUIRE_WAKELOCK -> {
-                wakeLockSuppressed = false
+                setSuppressed(this, false)
                 acquireWakeLock()
                 val summary = intent?.getStringExtra(EXTRA_STATUS_TEXT)?.takeIf { it.isNotBlank() }
                 if (summary != null) {
@@ -114,7 +115,7 @@ class RootSmbKeepAliveService : Service() {
                 val summary = intent?.getStringExtra(EXTRA_STATUS_TEXT)
                     ?.takeIf { it.isNotBlank() }
                     ?: "File & screen server keep-alive active"
-                if (!wakeLockSuppressed) {
+                if (!loadSuppressed(this)) {
                     acquireWakeLock()
                 }
                 startForegroundCompat(summary)
@@ -235,6 +236,7 @@ class RootSmbKeepAliveService : Service() {
         }
     }
 
+    @Synchronized
     @Suppress("DEPRECATION")
     private fun acquireWakeLock() {
         runCatching {
@@ -262,6 +264,7 @@ class RootSmbKeepAliveService : Service() {
         }
     }
 
+    @Synchronized
     private fun releaseWakeLock() {
         runCatching {
             if (wifiLock?.isHeld == true) wifiLock?.release()
@@ -294,12 +297,34 @@ class RootSmbKeepAliveService : Service() {
         private const val CHANNEL_ID = "rootsmb_keepalive"
         private const val NOTIFICATION_ID = 3101
 
+        private const val PREFS_NAME = "rootsmb_keepalive"
+        private const val KEY_SUPPRESSED = "wakelock_suppressed"
+
         @Volatile
         private var activeInstance: RootSmbKeepAliveService? = null
 
         @Volatile
         var wakeLockSuppressed: Boolean = false
             private set
+
+        private fun loadSuppressed(context: Context): Boolean {
+            val saved = runCatching {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_SUPPRESSED, false)
+            }.getOrDefault(false)
+            wakeLockSuppressed = saved
+            return saved
+        }
+
+        private fun setSuppressed(context: Context, suppressed: Boolean) {
+            wakeLockSuppressed = suppressed
+            runCatching {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_SUPPRESSED, suppressed)
+                    .apply()
+            }
+        }
 
         fun isServiceWakeLockHeld(): Boolean = activeInstance?.wakeLock?.isHeld == true
 
@@ -313,7 +338,7 @@ class RootSmbKeepAliveService : Service() {
         }
 
         fun acquireServiceWakeLock(context: Context, statusText: String) {
-            wakeLockSuppressed = false
+            setSuppressed(context, false)
             activeInstance?.acquireWakeLock()
             runCatching {
                 val intent = Intent(context, RootSmbKeepAliveService::class.java)
@@ -324,7 +349,7 @@ class RootSmbKeepAliveService : Service() {
         }
 
         fun releaseServiceWakeLock(context: Context) {
-            wakeLockSuppressed = true
+            setSuppressed(context, true)
             // Release synchronously in-process so dumpsys power immediately reflects the unlocked state.
             activeInstance?.releaseWakeLock()
             runCatching {
@@ -337,7 +362,6 @@ class RootSmbKeepAliveService : Service() {
         }
 
         fun stopKeepAlive(context: Context) {
-            wakeLockSuppressed = false
             activeInstance?.releaseWakeLock()
             runCatching {
                 context.stopService(Intent(context, RootSmbKeepAliveService::class.java))

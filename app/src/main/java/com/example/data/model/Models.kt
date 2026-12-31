@@ -47,8 +47,8 @@ data class RootInfo(
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
-        const val BUNDLED_SCRIPT_VERSION = "v35"
-        const val BUNDLED_SCRIPT_REV = 3500
+        const val BUNDLED_SCRIPT_VERSION = "v40"
+        const val BUNDLED_SCRIPT_REV = 4000
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")
@@ -226,6 +226,9 @@ data class DeviceTelemetry(
     val wakeLockHeld: Boolean = false,
     val wakeLockKernelHeld: Boolean = false,
     val wakeLockTermuxHeld: Boolean = false,
+    val wakeLockAppHeld: Boolean = false,
+    val wakeLockKernelWritable: Boolean = true,
+    val wakeLockWant: String = "",
     val wakeLockDetail: String = "",
     val autostartMagisk: Boolean = false,
     val autostartTermuxBoot: Boolean = false,

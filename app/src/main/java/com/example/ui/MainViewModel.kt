@@ -153,6 +153,7 @@ class MainViewModel private constructor(
         }.getOrNull()
     }
     private var appWakeLock: PowerManager.WakeLock? = null
+    private var lastWakeLockActionMs: Long = 0L
 
     private val dangerousPattern = Regex(
         """\b(rm\s+(-\S*\s+)*-\S*[rR]|rm\s+.*--recursive|mkfs\S*|fdisk|parted|wipefs|blkdiscard|dd\s+[^|;]*\bof=|reboot|shutdown|poweroff|halt|kill\s+-9\s+-1)\b"""
@@ -808,17 +809,76 @@ class MainViewModel private constructor(
         }
     }
 
+    private fun applyLocalAppWakeLock(enable: Boolean, ipHint: String = "LAN"): Boolean {
+        var appHeld = false
+        runCatching {
+            if (enable) {
+                val wl = appWakeLock ?: powerManager?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "RootSMB:ServerWakeLock",
+                )?.also {
+                    it.setReferenceCounted(false)
+                    appWakeLock = it
+                }
+                if (wl != null && !wl.isHeld) {
+                    wl.acquire(12L * 60L * 60L * 1000L)
+                }
+                appHeld = wl?.isHeld == true
+            } else {
+                if (appWakeLock?.isHeld == true) {
+                    appWakeLock?.release()
+                }
+                appHeld = false
+            }
+        }.onFailure { err ->
+            appendLog(LogStream.STDERR, "App wake lock warning: ${err.message ?: err.javaClass.simpleName}")
+        }
+        if (enable) {
+            RootSmbKeepAliveService.acquireServiceWakeLock(
+                getApplication(),
+                "Keep-alive & wake lock active ($ipHint)",
+            )
+        } else {
+            RootSmbKeepAliveService.releaseServiceWakeLock(getApplication())
+        }
+        return appHeld || RootSmbKeepAliveService.isServiceWakeLockHeld()
+    }
+
     private suspend fun refreshTelemetryInternal(showSpinner: Boolean) {
         if (showSpinner) {
             _uiState.update { it.copy(isRefreshingTelemetry = true) }
         }
-        val telemetry = runCatching {
+        var telemetry = runCatching {
             rootEngine.probeTelemetry(_uiState.value.savedConfig, _uiState.value.termuxPrefix)
         }.getOrNull()
+
+        // Honor newer wake-lock changes made from the :8081 admin page or CLI.
+        val wantParts = telemetry?.wakeLockWant?.trim()?.split(Regex("\\s+")).orEmpty()
+        val wantVal = wantParts.getOrNull(0)
+        val wantTs = wantParts.getOrNull(1)?.toLongOrNull() ?: 0L
+        if (telemetry != null && (wantVal == "0" || wantVal == "1") && wantTs > lastWakeLockActionMs) {
+            lastWakeLockActionMs = wantTs
+            val wantOn = wantVal == "1"
+            val currentlyOn = (appWakeLock?.isHeld == true) || RootSmbKeepAliveService.isServiceWakeLockHeld()
+            if (wantOn != currentlyOn) {
+                val ip = telemetry.ipAddress.ifBlank { "LAN" }
+                applyLocalAppWakeLock(wantOn, ip)
+                if (!wantOn && !telemetry.services.any { it.running }) {
+                    RootSmbKeepAliveService.stopKeepAlive(getApplication())
+                }
+                telemetry = telemetry.copy(
+                    wakeLockAppHeld = wantOn && ((appWakeLock?.isHeld == true) || RootSmbKeepAliveService.isServiceWakeLockHeld()),
+                    wakeLockHeld = telemetry.wakeLockKernelHeld || telemetry.wakeLockTermuxHeld || (wantOn && ((appWakeLock?.isHeld == true) || RootSmbKeepAliveService.isServiceWakeLockHeld())),
+                )
+            }
+        }
+
+        val effectiveAppHeld = (appWakeLock?.isHeld == true) || RootSmbKeepAliveService.isServiceWakeLockHeld()
         _uiState.update {
+            val nextTelemetry = telemetry ?: it.telemetry
             it.copy(
-                telemetry = telemetry ?: it.telemetry,
-                appWakeLockHeld = appWakeLock?.isHeld == true,
+                telemetry = nextTelemetry,
+                appWakeLockHeld = effectiveAppHeld,
                 isRefreshingTelemetry = if (showSpinner) false else it.isRefreshingTelemetry,
             )
         }
@@ -833,98 +893,82 @@ class MainViewModel private constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isTogglingWakeLock = true) }
             try {
-                var appHeld = false
-                runCatching {
-                    if (target) {
-                        val wl = appWakeLock ?: powerManager?.newWakeLock(
-                            PowerManager.PARTIAL_WAKE_LOCK,
-                            "RootSMB:ServerWakeLock",
-                        )?.also {
-                            it.setReferenceCounted(false)
-                            appWakeLock = it
-                        }
-                        if (wl != null && !wl.isHeld) {
-                            wl.acquire(12L * 60L * 60L * 1000L)
-                        }
-                        appHeld = wl?.isHeld == true
-                    } else {
-                        if (appWakeLock?.isHeld == true) {
-                            appWakeLock?.release()
-                        }
-                        appHeld = false
-                    }
-                }.onFailure { err ->
-                    appendLog(LogStream.STDERR, "App wake lock warning: ${err.message ?: err.javaClass.simpleName}")
+                lastWakeLockActionMs = System.currentTimeMillis()
+                val ipHint = currentState.telemetry.ipAddress.ifBlank { "LAN" }
+                val appHeld = applyLocalAppWakeLock(target, ipHint)
+                if (!target && !currentState.telemetry.services.any { it.running }) {
+                    RootSmbKeepAliveService.stopKeepAlive(getApplication())
                 }
 
-                var rootOk = false
+                var kernelOk = false
+                var kernelUnavailable = false
+                var rootDiag = ""
                 if (currentState.rootInfo.isGranted) {
                     val wlRes = withTimeoutOrNull(15_000L) {
                         rootEngine.setWakeLock(target, currentState.termuxPrefix)
                     } ?: Result.failure(IllegalStateException("Wake lock command timed out"))
                     wlRes
                         .onSuccess { diag ->
-                            rootOk = true
-                            appendLog(LogStream.SYSTEM, "Wake lock ${if (target) "HELD" else "RELEASED"} (app=$appHeld, $diag)")
+                            rootDiag = diag
+                            kernelUnavailable = diag.contains("kernel=unavailable")
+                            kernelOk = if (target) {
+                                diag.contains("kernel=held")
+                            } else {
+                                diag.contains("kernel=released") && !diag.contains("kernel=still_held")
+                            }
+                            appendLog(LogStream.SYSTEM, "Wake lock ${if (target) "ON" else "OFF"} request (app=$appHeld, $diag)")
                         }
                         .onFailure { err ->
                             appendLog(LogStream.STDERR, "Kernel wake lock warning: ${err.message}")
                         }
-                    if (target) {
-                        val ip = currentState.telemetry.ipAddress.ifBlank { "LAN" }
-                        RootSmbKeepAliveService.acquireServiceWakeLock(
-                            getApplication(),
-                            "Keep-alive & wake lock active ($ip)",
-                        )
-                    } else {
-                        RootSmbKeepAliveService.releaseServiceWakeLock(getApplication())
-                        if (!currentState.telemetry.services.any { it.running }) {
-                            RootSmbKeepAliveService.stopKeepAlive(getApplication())
-                        }
-                    }
-                    delay(120L)
+                    delay(150L)
                     val telemetry = runCatching {
                         withTimeoutOrNull(10_000L) {
                             rootEngine.probeTelemetry(_uiState.value.savedConfig, _uiState.value.termuxPrefix)
                         }
                     }.getOrNull() ?: _uiState.value.telemetry
-                    val effectiveTelemetry = if (!target && !appHeld && !RootSmbKeepAliveService.isServiceWakeLockHeld()) {
+                    val finalAppHeld = (appWakeLock?.isHeld == true) || RootSmbKeepAliveService.isServiceWakeLockHeld()
+                    val effectiveTelemetry = if (!target && !finalAppHeld) {
                         val remainingSources = telemetry.wakeLockDetail
-                            .split("+", ",")
+                            .split("•", "+", ",")
                             .map { it.trim() }
                             .filter { it.isNotEmpty() && !it.equals("App", ignoreCase = true) }
                         telemetry.copy(
+                            wakeLockAppHeld = false,
                             wakeLockHeld = telemetry.wakeLockKernelHeld || telemetry.wakeLockTermuxHeld,
-                            wakeLockDetail = remainingSources.joinToString(" + "),
+                            wakeLockDetail = remainingSources.joinToString(" • "),
                         )
                     } else {
-                        telemetry
+                        telemetry.copy(
+                            wakeLockAppHeld = telemetry.wakeLockAppHeld || finalAppHeld,
+                            wakeLockHeld = telemetry.wakeLockKernelHeld || telemetry.wakeLockTermuxHeld || telemetry.wakeLockAppHeld || finalAppHeld,
+                        )
                     }
                     _uiState.update {
                         it.copy(
-                            appWakeLockHeld = appHeld,
+                            appWakeLockHeld = finalAppHeld,
                             keepAliveActive = target || it.telemetry.services.any { s -> s.running },
                             telemetry = effectiveTelemetry,
                         )
                     }
                 } else {
-                    if (target) {
-                        RootSmbKeepAliveService.acquireServiceWakeLock(
-                            getApplication(),
-                            "App wake lock active",
-                        )
-                    } else {
-                        RootSmbKeepAliveService.releaseServiceWakeLock(getApplication())
-                    }
                     appendLog(LogStream.SYSTEM, "App partial wake lock ${if (appHeld) "HELD" else "RELEASED"} (grant root to also lock kernel)")
                     _uiState.update { it.copy(appWakeLockHeld = appHeld) }
                 }
-                val stillHeldAfterRelease = !target && (_uiState.value.appWakeLockHeld || _uiState.value.telemetry.wakeLockHeld)
+
+                val st = _uiState.value
+                val finalKernelHeld = st.telemetry.wakeLockKernelHeld || (target && kernelOk)
+                val finalApp = st.appWakeLockHeld
+                val stillHeldAfterRelease = !target && (finalApp || st.telemetry.wakeLockHeld)
                 val msg = when {
-                    target && (appHeld || rootOk) -> if (currentState.rootInfo.isGranted && !rootOk) "App wake lock held (kernel denied)" else "Wake lock held"
+                    target && finalApp && finalKernelHeld -> "Wake lock held (App + Kernel)"
+                    target && finalKernelHeld -> "Kernel wake lock held"
+                    target && finalApp && currentState.rootInfo.isGranted && kernelUnavailable -> "App lock held (kernel sysfs unavailable)"
+                    target && finalApp && currentState.rootInfo.isGranted && !kernelOk -> "App lock held (kernel lock denied${if (rootDiag.isNotBlank()) ": $rootDiag" else ""})"
+                    target && finalApp -> "App wake lock held"
                     target -> "Could not acquire wake lock"
-                    !appHeld && !stillHeldAfterRelease -> "Wake lock released"
-                    !appHeld -> "App lock released (kernel lock still held)"
+                    !finalApp && !stillHeldAfterRelease -> "Wake lock released"
+                    !finalApp -> "App lock released (kernel lock still held)"
                     else -> "Could not release app wake lock"
                 }
                 showMessage(msg)

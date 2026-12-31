@@ -194,7 +194,7 @@ fun DashboardScreen(
 
         // Outdated runtime script upgrade banner
         if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
-            item(key = "upgrade_v35_banner") {
+            item(key = "upgrade_v40_banner") {
                 val installedLabel = when {
                     state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
                         "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"
@@ -1106,12 +1106,31 @@ private fun WakeLockCard(
     onToggle: () -> Unit,
 ) {
     val t = state.telemetry
-    val isHeld = state.appWakeLockHeld || t.wakeLockHeld
-    val accent = if (isHeld) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+    val appActive = state.appWakeLockHeld || t.wakeLockAppHeld
+    val kernelActive = t.wakeLockKernelHeld
+    val isHeld = appActive || kernelActive || t.wakeLockTermuxHeld
+    val isAppOnly = isHeld && !kernelActive
+    val accent = when {
+        !isHeld -> MaterialTheme.colorScheme.outline
+        isAppOnly -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val badgeLabel = when {
+        !isHeld -> "RELEASED"
+        kernelActive && appActive -> "HELD"
+        kernelActive -> "KERNEL"
+        else -> "APP ONLY"
+    }
+    val descText = when {
+        kernelActive -> "CPU stays awake with screen off for uninterrupted NAS & Web transfers."
+        isAppOnly && !t.wakeLockKernelWritable -> "App partial lock is active; kernel sysfs lock is unavailable on this ROM."
+        isAppOnly -> "App partial lock is active, but kernel wake lock is off."
+        else -> "Android Doze may pause background transfers when the screen turns off."
+    }
 
     GlowHeroSurface(
-        glowColor = if (isHeld) MaterialTheme.colorScheme.primary else Color.Transparent,
-        borderColor = if (isHeld) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
+        glowColor = if (isHeld) accent else Color.Transparent,
+        borderColor = if (isHeld) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.testTag("wakelock_card"),
     ) {
@@ -1122,7 +1141,7 @@ private fun WakeLockCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = (if (isHeld) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                    color = (if (isHeld) accent else MaterialTheme.colorScheme.surfaceVariant)
                         .copy(alpha = if (isHeld) 0.16f else 1f),
                     modifier = Modifier.size(42.dp),
                 ) {
@@ -1140,28 +1159,34 @@ private fun WakeLockCard(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("CPU Wake Lock", style = MaterialTheme.typography.titleSmall)
                         StatusBadge(
-                            label = if (isHeld) "HELD" else "RELEASED",
+                            label = badgeLabel,
                             active = isHeld,
+                            accentColor = accent,
                         )
                     }
                     Text(
-                        if (isHeld) "CPU stays awake with screen off for uninterrupted NAS & Web transfers."
-                        else "Android Doze may pause background transfers when the screen turns off.",
+                        descText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            if (state.appWakeLockHeld || t.wakeLockKernelHeld || t.wakeLockTermuxHeld) {
+            if (isHeld) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatusBadge("App Partial Lock", active = state.appWakeLockHeld)
-                    StatusBadge("Kernel (a30s_smb)", active = t.wakeLockKernelHeld, accentColor = MaterialTheme.colorScheme.secondary)
+                    StatusBadge("App Partial Lock", active = appActive)
                     StatusBadge(
-                        if (state.isStandaloneMode) "Runtime Lock" else "Termux Lock",
-                        active = t.wakeLockTermuxHeld,
-                        accentColor = MaterialTheme.colorScheme.tertiary,
+                        if (!t.wakeLockKernelWritable && !kernelActive) "Kernel N/A" else "Kernel (a30s_smb)",
+                        active = kernelActive,
+                        accentColor = MaterialTheme.colorScheme.secondary,
                     )
+                    if (t.wakeLockTermuxHeld) {
+                        StatusBadge(
+                            if (state.isStandaloneMode) "Runtime Lock" else "Termux Lock",
+                            active = true,
+                            accentColor = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
                 }
             }
 

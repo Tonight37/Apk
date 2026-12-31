@@ -122,7 +122,7 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("4000000"))
         assertTrue(bundled.contains("8000000"))
         assertTrue(bundled.contains("12000000"))
-        assertTrue(bundled.contains("# smb-rev: 3500"))
+        assertTrue(bundled.contains("# smb-rev: 4000"))
         assertTrue(bundled.contains("_set_adb_tcp"))
         assertTrue(bundled.contains("/api/screen/adb"))
         assertTrue(bundled.contains("hasMoofKeyframe"))
@@ -189,7 +189,7 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("el.getBoundingClientRect()"))
         assertTrue(bundled.contains("emulated|self|enc_emulated|obb"))
         assertTrue(bundled.contains("/mnt/media_rw/*"))
-        assertTrue(bundled.contains("smb v35"))
+        assertTrue(bundled.contains("smb v40"))
         assertTrue(bundled.contains("is_alpine()"))
         assertTrue(bundled.contains("smb-chroot"))
         assertTrue(bundled.contains("BOOT_ROOTSMB"))
@@ -319,7 +319,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 25).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("A30s file server manager (v35)"))
+        assertTrue(upgraded.contains("A30s file server manager (v40)"))
         assertTrue(upgraded.contains("cmd_wakelock()"))
         assertTrue(upgraded.contains("stream_screen"))
         assertTrue(upgraded.contains("STREAM_RUN_LOCK"))
@@ -354,7 +354,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2604).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("/api/screen/ws"))
         assertTrue(upgraded.contains("agent_unsupported"))
         assertTrue(upgraded.contains("_find_apk_in_data_app"))
@@ -386,7 +386,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2605).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("/api/screen/vstream"))
         assertTrue(upgraded.contains("_send_stream_frame"))
         assertTrue(upgraded.contains("--input"))
@@ -418,7 +418,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2607).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("RSM1"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("toggleScreenFull"))
@@ -450,7 +450,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2608).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("RSH1"))
         assertTrue(upgraded.contains("screen_config.json"))
         assertTrue(upgraded.contains("/api/screen/recordings"))
@@ -482,7 +482,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2609).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("/api/screen/mp4"))
         assertTrue(upgraded.contains("stream_screen_mp4"))
         assertTrue(upgraded.contains("MediaSource"))
@@ -514,7 +514,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2610).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("findFtypOffset"))
         assertTrue(upgraded.contains("addScrBytes"))
         assertFalse(upgraded.contains("c.mode='mjpeg';c.codec='mjpeg';"))
@@ -546,7 +546,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2611).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("def save_screen_cfg(raw, apply_sys=True, force_sys=False):"))
         assertTrue(upgraded.contains("if(!rotated&&S.tab==='screen'"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -577,7 +577,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2612).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("def ws_screen_video("))
         assertTrue(upgraded.contains("def ws_screen_ctrl("))
         assertTrue(upgraded.contains("12000000"))
@@ -609,7 +609,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2613).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("SCR_PRESETS"))
         assertTrue(upgraded.contains("def agent_bin():"))
         assertTrue(upgraded.contains("def _run_screenrecord_ffmpeg("))
@@ -907,8 +907,8 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2614).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertEquals(3500, RootInfo.BUNDLED_SCRIPT_REV)
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertEquals(4000, RootInfo.BUNDLED_SCRIPT_REV)
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("_adb_tcp_listening"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("MSE_AGENT_ERR:"))
@@ -941,7 +941,7 @@ class RootSmbEngineAndViewModelTest {
             .edit().putInt("bundled_script_version", 2615).commit()
 
         val upgraded = repo.loadOrSeedActiveScript()
-        assertTrue(upgraded.contains("# smb-rev: 3500"))
+        assertTrue(upgraded.contains("# smb-rev: 4000"))
         assertTrue(upgraded.contains("_set_adb_tcp"))
         assertTrue(upgraded.contains("hasMoofKeyframe"))
         val parsed = ScriptParser.parseConfig(upgraded)
@@ -1056,12 +1056,12 @@ class RootSmbEngineAndViewModelTest {
         awaitState(advance = { advanceUntilIdle() }) { fakeEngine.lastDeployedScriptContent != null && !vm.uiState.value.isDeploying }
 
         val deployed = fakeEngine.lastDeployedScriptContent.orEmpty()
-        assertTrue("Expected bundled rev 3500 to be deployed", deployed.contains("# smb-rev: 3500"))
+        assertTrue("Expected bundled rev 4000 to be deployed", deployed.contains("# smb-rev: 4000"))
         assertTrue("Expected user config to be preserved", deployed.contains("SMB_USER=\"MyCustomNas\""))
         assertTrue("Expected user pass to be preserved", deployed.contains("SMB_PASS=\"Pass_2617\""))
         assertTrue("Expected custom web port to be preserved", deployed.contains("WEB_PORT=9088"))
         assertTrue("Expected custom admin port to be preserved", deployed.contains("ADMIN_PORT=9089"))
-        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 3500"))
+        assertTrue("Expected editorScript updated after bundled update", vm.uiState.value.editorScript.contains("# smb-rev: 4000"))
         assertNull(vm.uiState.value.lastDeployError)
     }
 
@@ -1133,9 +1133,9 @@ class RootSmbEngineAndViewModelTest {
         }
 
         assertFalse("isDeploying must always reset even if post-deploy probe throws", vm.uiState.value.isDeploying)
-        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 3500"))
-        assertEquals("v35", vm.uiState.value.rootInfo.termuxScriptVersion)
-        assertEquals(3500, vm.uiState.value.rootInfo.termuxScriptRev)
+        assertTrue(fakeEngine.lastDeployedScriptContent.orEmpty().contains("# smb-rev: 4000"))
+        assertEquals("v40", vm.uiState.value.rootInfo.termuxScriptVersion)
+        assertEquals(4000, vm.uiState.value.rootInfo.termuxScriptRev)
     }
 
     @Test
@@ -1652,7 +1652,7 @@ class RootSmbEngineAndViewModelTest {
     fun bundledScriptIncludesStreamingResilienceBatteryAndAdminGuards() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val bundled = app.assets.open("smb_script.sh").bufferedReader().use { it.readText() }
-        assertTrue(bundled.contains("# smb-rev: 3500"))
+        assertTrue(bundled.contains("# smb-rev: 4000"))
         assertTrue(bundled.contains("cols[1].upper().endswith(hx) and cols[3] == \"0A\""))
         assertTrue(bundled.contains("timeout=2.0"))
         assertTrue(bundled.contains("min_fails=4 if web_alive else 2"))
@@ -1711,6 +1711,86 @@ class RootSmbEngineAndViewModelTest {
         )
     }
 
+    @Test
+    fun adminLoginCenteringAndActiveWakeLockParsingAreScopedProperly() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val bundled = ctx.assets.open("smb_script.sh").bufferedReader().use { it.readText() }
+        assertTrue(
+            "Desktop sidebar offset must be scoped to body.has-nav so login/pick/edit stay centered",
+            bundled.contains("body.has-nav .wrap{max-width:1180px;margin:0 auto 0 242px") &&
+                bundled.contains("document.body.classList.toggle('has-nav',!S.pick&&!S.edit)"),
+        )
+        assertTrue(
+            "wakelock_state must check both a30s_smb and rootsmb_server and parse active Wake Locks section",
+            bundled.contains("def _active_power_wakelocks():") &&
+                bundled.contains("\"a30s_smb\" in held_tokens or \"rootsmb_server\" in held_tokens") &&
+                bundled.contains("\"_WAKE_LOCK\" in up and \"DISABLED\" not in up"),
+        )
+        assertTrue(
+            "acts.wakelock must sync S.info.wake and warn when kernel wake lock is unavailable",
+            bundled.contains("if(S.info)S.info.wake=r") &&
+                bundled.contains("r.kernel_writable===false"),
+        )
+    }
+
+    @Test
+    fun toggleWakeLockReportsKernelUnavailableAndSyncsRemoteRelease() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fakeEngine = FakeRootEngine().apply {
+            simulateKernelUnavailable = true
+        }
+        val vm = MainViewModel.createForTest(app, fakeEngine)
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.savedScript.isNotEmpty() }
+        vm.requestRootAndRefresh()
+        awaitState(advance = { advanceUntilIdle() }) { vm.uiState.value.rootInfo.isGranted }
+
+        vm.toggleWakeLock(true)
+        awaitState(advance = { advanceUntilIdle() }) { !vm.uiState.value.isTogglingWakeLock && fakeEngine.wakeLockCalls.lastOrNull() == true }
+        assertFalse("Kernel must NOT falsely report held when kernel=unavailable", vm.uiState.value.telemetry.wakeLockKernelHeld)
+        assertTrue("Snackbar message should clearly mention kernel sysfs unavailable", (vm.uiState.value.snackbarMessage ?: "").contains("unavailable", ignoreCase = true))
+
+        // Simulate admin page releasing wake lock via wakelock.want with a newer timestamp.
+        fakeEngine.simulatedWakeLockWant = "0 ${System.currentTimeMillis() + 60_000L}"
+        vm.refreshTelemetry()
+        awaitState(advance = { advanceUntilIdle() }) { !vm.uiState.value.isRefreshingTelemetry }
+        assertFalse("APK appWakeLockHeld must drop to false after remote admin release", vm.uiState.value.appWakeLockHeld)
+        assertTrue("Keep-alive service wake lock must be suppressed after remote release", com.example.service.RootSmbKeepAliveService.wakeLockSuppressed)
+        com.example.service.RootSmbKeepAliveService.stopKeepAlive(app)
+    }
+
+    @Test
+    fun explicitStartStopStreamAndTouchStreamingOptimizationsAreWired() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val bundled = app.assets.open("smb_script.sh").bufferedReader().use { it.readText() }
+        // Explicit start/stop stream: stopped by default, never auto-starts on unlock/config change while stopped
+        assertTrue(bundled.contains("paused:true,fit:true,full:false,hasFrame:false"))
+        assertTrue(bundled.contains("if(!wasUnlocked&&r.unlocked){c.paused=true;c.hasFrame=false}"))
+        assertTrue(bundled.contains("if(restart&&!c.paused)syncStreamSrc(true)"))
+        assertTrue(bundled.contains("Start Stream") && bundled.contains("Stop Stream"))
+        assertTrue(bundled.contains("data-lbl=short"))
+        // Touch & streaming pipeline optimizations
+        assertTrue(bundled.contains("getContext('2d',{alpha:false})"))
+        assertFalse(bundled.contains("desynchronized:true"))
+        assertTrue(bundled.contains("premultiplyAlpha:'none',colorSpaceConversion:'none'"))
+        assertTrue(bundled.contains("let cachedRects=null;"))
+        assertTrue(bundled.contains("translate3d("))
+        assertTrue(bundled.contains("os.write(proc.stdin.fileno(), payload)"))
+        assertTrue(bundled.contains("mediaBuf.subarray(off,mdatOff+sz2)"))
+        assertTrue(bundled.contains("const EMPTY_U8=new Uint8Array(0);"))
+        // Native fast parseInputCommand hot path preserves exact behavior
+        assertEquals(
+            com.example.remote.ScreenAgent.InputCmd.Move(123.5f, 456.25f),
+            com.example.remote.ScreenAgent.parseInputCommand("M 123.5 456.25"),
+        )
+        assertEquals(
+            com.example.remote.ScreenAgent.InputCmd.Down(10f, 20f),
+            com.example.remote.ScreenAgent.parseInputCommand("D 10 20"),
+        )
+        assertEquals(
+            com.example.remote.ScreenAgent.InputCmd.Up(99f, 88f),
+            com.example.remote.ScreenAgent.parseInputCommand("U 99 88"),
+        )
+    }
 
     private data class RecordedCall(
         val command: String,
@@ -1736,6 +1816,8 @@ class RootSmbEngineAndViewModelTest {
         var cancelCallCount: Int = 0
         var blockGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         private var wakeLockSimulatedHeld = false
+        var simulateKernelUnavailable = false
+        var simulatedWakeLockWant = ""
         private var adbTcpSimulatedUp = true
 
         override suspend fun requestRootAndProbe(termuxPrefix: String, forceRetry: Boolean): RootInfo {
@@ -1755,7 +1837,7 @@ class RootSmbEngineAndViewModelTest {
                 ffmpegInstalled = true,
                 termuxScriptInstalled = if (isStandalone) standaloneReadySimulated else true,
                 termuxScriptSizeBytes = 415_000L,
-                termuxScriptVersion = "v35",
+                termuxScriptVersion = "v40",
                 termuxScriptRev = reportedTermuxRev,
             )
         }
@@ -1811,6 +1893,8 @@ class RootSmbEngineAndViewModelTest {
                 activeSmbPort = 8445,
                 wakeLockHeld = wakeLockSimulatedHeld,
                 wakeLockKernelHeld = wakeLockSimulatedHeld,
+                wakeLockKernelWritable = !simulateKernelUnavailable,
+                wakeLockWant = simulatedWakeLockWant,
                 androidModel = "SM-A307FN",
                 androidRelease = "11",
                 androidSdk = 30,
@@ -1819,6 +1903,10 @@ class RootSmbEngineAndViewModelTest {
 
         override suspend fun setWakeLock(enable: Boolean, termuxPrefix: String): Result<String> {
             wakeLockCalls.add(enable)
+            if (simulateKernelUnavailable && enable) {
+                wakeLockSimulatedHeld = false
+                return Result.success("kernel=unavailable")
+            }
             wakeLockSimulatedHeld = enable
             return Result.success(if (enable) "kernel=held" else "kernel=released")
         }
