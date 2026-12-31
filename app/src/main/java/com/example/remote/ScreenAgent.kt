@@ -1643,7 +1643,7 @@ object ScreenAgent {
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatUs)
             }
-            // Prefer VBR + real-time priority first: Exynos 7904 hardware AVC starves under CBR/vendor low-latency keys.
+            // Prefer VBR + real-time priority first: some mobile hardware AVC encoders starve under CBR/vendor low-latency keys.
             val tier0 = base().apply {
                 runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, np.fps) }

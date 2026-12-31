@@ -248,6 +248,22 @@ fun ConfigScreen(
                                 .fillMaxWidth()
                                 .testTag("config_smb_pass"),
                         )
+                        if (draft.smbUser == "admin" && draft.smbPass == "admin123") {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("default_creds_warning"),
+                            ) {
+                                Text(
+                                    text = "Still using the default login (admin / admin123). Change it before sharing on a network.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
                         ConfigField(
                             label = "SERVER_NAME",
                             value = draft.serverName,

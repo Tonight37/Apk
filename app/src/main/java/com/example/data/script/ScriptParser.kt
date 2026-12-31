@@ -11,7 +11,7 @@ object ScriptParser {
 
     private fun regexFor(key: String): Regex {
         return variableRegexCache.getOrPut(key) {
-            Regex("""^($key)=("([^"]*)"|'([^']*)'|([^\s#]+))(.*)$""")
+            Regex("""^($key)=("((?:\\.|[^"\\])*)"|'([^']*)'|([^\s#]+))(.*)$""")
         }
     }
 
@@ -28,7 +28,9 @@ object ScriptParser {
             val key = trimmed.substringBefore("=").trim()
             if (key !in targetKeys) continue
             val match = regexFor(key).matchEntire(trimmed) ?: continue
-            val extracted = match.groupValues[3].ifEmpty {
+            val extracted = if (match.groupValues[3].isNotEmpty()) {
+                unescapeDoubleQuoted(match.groupValues[3])
+            } else {
                 match.groupValues[4].ifEmpty { match.groupValues[5] }
             }
             if (key !in values) {
@@ -36,16 +38,16 @@ object ScriptParser {
             }
         }
         return ScriptConfig(
-            smbUser = values["SMB_USER"] ?: "Tony",
-            smbPass = values["SMB_PASS"] ?: "Tony_2009",
-            serverName = values["SERVER_NAME"] ?: "Tony",
-            shareName = values["SHARE_NAME"] ?: "a30s",
+            smbUser = values["SMB_USER"] ?: "admin",
+            smbPass = values["SMB_PASS"] ?: "admin123",
+            serverName = values["SERVER_NAME"] ?: "RootSMB",
+            shareName = values["SHARE_NAME"] ?: "storage",
             sharePath = values["SHARE_PATH"] ?: "/storage/emulated/0",
             sdcardShare = values["SDCARD_SHARE"] ?: "sdcard",
             fallbackPort = values["FALLBACK_PORT"] ?: "8445",
             minProtocol = values["MIN_PROTOCOL"] ?: "SMB2_10",
             webPort = values["WEB_PORT"] ?: "8080",
-            webTitle = values["WEB_TITLE"] ?: "A30s-NAS",
+            webTitle = values["WEB_TITLE"] ?: "RootSMB",
             webServer = values["WEB_SERVER"] ?: "quantum",
             qbVersion = values["QB_VERSION"] ?: "latest",
             webRoot = values["WEB_ROOT"] ?: "/storage",
@@ -90,6 +92,25 @@ object ScriptParser {
             }
         }
         return lines.joinToString("\n")
+    }
+
+    private fun unescapeDoubleQuoted(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '\\' && i + 1 < raw.length) {
+                val next = raw[i + 1]
+                if (next == '\\' || next == '"' || next == '$' || next == '`') {
+                    sb.append(next)
+                    i += 2
+                    continue
+                }
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
     }
 
     private fun sanitizeAssignmentValue(raw: String, quoted: Boolean): String {

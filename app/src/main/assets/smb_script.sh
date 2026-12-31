@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v40) -- Standalone Alpine + Termux
-# smb-rev: 4000
-# SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (Tony / Tony_2009)
+# A30s file server manager (v45) -- Standalone Alpine + Termux
+# smb-rev: 4500
+# SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
 #   smb stop      [all|smb|web|admin]   stop all services, or only one
@@ -95,17 +95,17 @@
 # itself, and it searches Termux's own package mirrors if needed.
 # ============================================================
 
-SMB_USER="Tony"
-SMB_PASS="Tony_2009"      # SMB and web page use this; keep ' and % out of it
-SERVER_NAME="Tony"        # max 15 characters, no spaces
-SHARE_NAME="a30s"
+SMB_USER="admin"
+SMB_PASS="admin123"       # SMB and web page use this; keep ' and % out of it
+SERVER_NAME="RootSMB"     # max 15 characters, no spaces
+SHARE_NAME="storage"
 SHARE_PATH="/storage/emulated/0"
 SDCARD_SHARE="sdcard"     # name of the SD card share/folder, if a card is inserted
 FALLBACK_PORT=8445        # SMB port used when Android blocks 445
 MIN_PROTOCOL="SMB2_10"    # SMB1 is off either way
 
 WEB_PORT=8080
-WEB_TITLE="A30s-NAS"      # shown at the top of the web page (no spaces)
+WEB_TITLE="RootSMB"       # shown at the top of the web page (no spaces)
 WEB_SERVER="quantum"      # quantum (falls back to File Browser, then miniserve) | auto = File Browser, else miniserve
                           # | filebrowser | miniserve
 QB_VERSION="latest"       # which Quantum release to download: latest, or one to pin, e.g. v2.0.2-stable
@@ -733,7 +733,7 @@ write_config() {
     [ -f "$ADMIN_MAIN_S" ] || echo "# no extra users" > "$ADMIN_MAIN_S"
     rm -f "$USERMAP" "$CONF"     # (a root-owned leftover can't be overwritten, but can be replaced)
 
-    # Termux has no real "Tony" Unix account, so the SMB login is mapped onto root.
+    # Termux has no real Unix account for SMB_USER, so the SMB login is mapped onto root.
     # (The user admin page adds the extra users to this file when it starts.)
     cat > "$USERMAP" <<EOF
 root = $SMB_USER ${SMB_USER,,} ${SMB_USER^^}
@@ -1867,7 +1867,7 @@ def build_links(c, users, active):
     new = LINKS + ".new"
     shutil.rmtree(new, ignore_errors=True)
     main = c["user"]
-    mains = {c.get("share", "a30s"): c.get("share_path") or STORAGE + "/emulated/0"}
+    mains = {c.get("share", "storage"): c.get("share_path") or STORAGE + "/emulated/0"}
     sd = sd_path()
     if sd:
         mains[c.get("sd_share", "sdcard")] = sd
@@ -1926,7 +1926,7 @@ def render():
     everyone = []
     for n in names:
         everyone += [users[n]["acct"], n]
-    for share in dict.fromkeys([c.get("share", "a30s"), c.get("sd_share", "sdcard")]):
+    for share in dict.fromkeys([c.get("share", "storage"), c.get("sd_share", "sdcard")]):
         if not guard:
             rule = "# no extra users\n"
         elif mode == "path":
@@ -5568,6 +5568,16 @@ def screen_input(key, d):
         return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
                 "awake": screen_awake(force=False), "seconds_left": term_left(key)}
 
+    if kind == "key" and parsed[0] == "notif":
+        env = sys_env()
+        r = subprocess.run(_host_cmd(["/system/bin/cmd", "statusbar", "expand-notifications"]),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
+        if r.returncode != 0:
+            subprocess.run(_host_cmd(["/system/bin/input", "keyevent", "83"]),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=4)
+        return {"ok": True, "live_drag": _can_live_drag(), "w": w, "h": h, "rot": rot,
+                "awake": screen_awake(force=True), "seconds_left": term_left(key)}
+
     if line and _send_via_input_agent(line, allow_spawn=True):
         if kind == "key" and parsed[0] == "power":
             SCREEN_STATE["awake_at"] = 0.0
@@ -6151,7 +6161,7 @@ def qb_config(s, sources, defaults, level):
     c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
     if level >= 1:
         c += ["  tokenExpirationHours: 168", "  methods:", "    password:", "      enabled: true", "      signup: false",
-              "frontend:", "  name: %s" % q(s.get("title") or "A30s-NAS")]
+              "frontend:", "  name: %s" % q(s.get("title") or "RootSMB")]
     return "\n".join(c) + "\n"
 
 
@@ -6417,7 +6427,7 @@ def qb_trim_log(limit=8 * 1024 * 1024, keep=2 * 1024 * 1024):
 
 
 WEB_ACTIVE_SECS = 300      # someone counts as "connected" on the web page while they made a request this recently
-# One request per line, e.g.:  2026/11/05 21:44:50 POST    | 200 | 192.168.1.20    | Tony     | 2ms     | "/api/users"
+# One request per line, e.g.:  2026/11/05 21:44:50 POST    | 200 | 192.0.2.10      | admin    | 2ms     | "/api/users"
 WEB_LOG_RE = re.compile(r'^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d) [A-Z]+\s*\| (\d{3}) \| (\S+)\s*\| (.+?)\s*\| \S+\s*\| "([^"]*)"')
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -6497,7 +6507,7 @@ def qb_boot(a, pw):
     web_dir = opt(a, "--web-dir")
     s = {"user": opt(a, "--user"), "port": int(opt(a, "--port", "8080")), "root": opt(a, "--root", STORAGE),
          "share_path": opt(a, "--share-path", STORAGE + "/emulated/0"), "prefix": opt(a, "--prefix"),
-         "web_dir": web_dir, "log": opt(a, "--log"), "title": opt(a, "--title", "A30s-NAS"), "bin": opt(a, "--bin"),
+         "web_dir": web_dir, "log": opt(a, "--log"), "title": opt(a, "--title", "RootSMB"), "bin": opt(a, "--bin"),
          "db": os.path.join(web_dir or DIR, "quantum.sqlite"),
          "key": old.get("key") or secrets.token_urlsafe(32), "api_pass": old.get("api_pass") or secrets.token_urlsafe(24),
          "level": 1, "wait": int(old.get("wait", 90)),      # retried with the nicest config on every smb start
@@ -7220,7 +7230,7 @@ def web_info():
 PAGE = r"""<!doctype html><html lang=en data-theme=dark data-accent=green><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name=color-scheme content="dark light">
-<title>A30s NAS</title>
+<title>RootSMB</title>
 <script>try{var _t=localStorage.getItem('a30s_theme')||'dark',_a=localStorage.getItem('a30s_accent')||'green',_d=_t==='dark'||(_t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.dataset.theme=_d?'dark':'light';document.documentElement.dataset.accent=_a}catch(e){}</script>
 <style>
 :root{--acrgb:16,185,129;--ac:rgb(var(--acrgb));--ac2rgb:14,165,233;--bg:#f1f5f9;--bg-mesh:radial-gradient(60% 45% at 8% -5%,rgba(var(--acrgb),.12),transparent 70%),radial-gradient(50% 42% at 96% 12%,rgba(var(--ac2rgb),.10),transparent 70%),radial-gradient(45% 40% at 50% 105%,rgba(var(--acrgb),.06),transparent 70%);--hdr:rgba(241,245,249,.78);--card:rgba(255,255,255,.90);--card-solid:#ffffff;--tx:#09111e;--mut:#52647a;--ln:rgba(15,23,42,.09);--ln-hi:rgba(15,23,42,.15);--chip:rgba(226,232,240,.68);--ok:#047857;--okbg:#d1fae5;--bad:#e11d48;--badbg:#ffe4e6;--warn:#b45309;--warnbg:#fef3c7;--sh:0 1px 2px rgba(15,23,42,.04),0 10px 28px -8px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.85);--sh-lg:0 20px 50px -16px rgba(15,23,42,.16),inset 0 1px 0 rgba(255,255,255,.9);--nav-bg:rgba(255,255,255,.84);--nav-sh:0 10px 30px -6px rgba(15,23,42,.16),0 1px 0 rgba(255,255,255,.8) inset;color-scheme:light}
@@ -7534,18 +7544,19 @@ async function loadAll(bg){
 /* ---------- pieces ---------- */
 function head(){
  const i=S.info,sm=S.conn&&S.conn.rows?S.conn.rows.length:null,wb=S.conn&&S.conn.web?S.conn.web.length:0,n=(sm===null&&!wb)?null:(sm||0)+wb;
- const ini=E(((i.server||i.main||'A')[0]||'A').toUpperCase());
+ const ini=E(((i.server||i.main||'R')[0]||'R').toUpperCase());
  const wkObj=S.status&&S.status.wakelock?S.status.wakelock:i.wake;
  const wk=wkObj?wkObj.held:null;
  const wkKernel=wkObj?!!wkObj.kernel:false;
  const webHref=i.host&&i.web_port?`http://${E(i.host)}:${E(i.web_port)}`:'';
- return `<div class=hdr><div class=logo>${ini}</div><div class=grow><div class=row style="gap:7px"><h1>${E(i.server||'A30s NAS')}</h1>${i.version?`<span class="chip ac" style="padding:2px 8px;font-size:10.5px">${E(i.version)}</span>`:''}</div>
+ return `<div class=hdr><div class=logo>${ini}</div><div class=grow><div class=row style="gap:7px"><h1>${E(i.server||'RootSMB')}</h1>${i.version?`<span class="chip ac" style="padding:2px 8px;font-size:10.5px">${E(i.version)}</span>`:''}</div>
  <div class=sub style="margin:1px 0 0">${E(i.host)}</div></div>
  <button class=ibtn data-act=refresh title="Refresh">${ic('refresh')}</button>
  <button class=ibtn data-act=signout title="Sign out">${ic('out')}</button></div>
  <div class=pills><span class="chip ${i.smb_port?'ok':'bad'}">${i.smb_port?'SMB :'+i.smb_port:'SMB stopped'}</span>
  ${i.web_up&&webHref?`<a class="chip ac" href="${webHref}" target=_blank rel=noopener>${ic('globe','s')} Open Web :${E(i.web_port)}</a>`:`<span class=chip>Web :${E(i.web_port||'8080')} off</span>`}
  ${wk!=null?`<span class="chip ${wk?(wkKernel?'ok':'warn'):''}">${ic(wk?'zap':'moon','s')} ${wk?(wkKernel?'Wake lock ON':'App lock only'):'Wake lock off'}</span>`:''}
+ ${i.default_creds?`<span class="chip warn">${ic('alert','s')} Default login</span>`:''}
  <span class=chip>${S.users.length} user${S.users.length==1?'':'s'}</span>${n===null?'':`<span class=chip>${n} connected</span>`}</div>`}
 function nav(){
  const T=[['users','Users','users'],['conn','Connected','link'],['status','Status','activity'],['movies','Movies','film'],['log','Log','file'],['screen','Screen','monitor']];
@@ -9079,6 +9090,7 @@ function vAbout(){
  const sw=[['blue','#3b82f6'],['green','#10b981'],['purple','#8b5cf6'],['orange','#f97316'],['pink','#ec4899']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=accent data-v="${c[0]}" title="${c[0]}"></button>`).join('');
  return `<div class=card><div class=row><span class="ring ok" style="background:rgba(var(--acrgb),.13);color:var(--ac)">${ic('key','l')}</span><div class=grow><h2>Main login</h2>
  <div class=sub style="margin:0">One username and password for SMB, the web page and this page.</div></div></div>
+ ${i.default_creds?`<div class="msg bad" style="margin-top:12px">You are still using the default login (admin / admin123). Change it below before sharing on a network.</div>`:''}
  <div style="margin-top:14px"><label>Username</label><input data-acct=u value="${E(a.u)}" autocapitalize=off autocomplete=username spellcheck=false>
  <label>Current password <span class=hint>(needed to save)</span></label><input data-acct=cur type="${T}" value="${E(a.cur)}" autocomplete=current-password>
  <label>New password <span class=hint>(leave empty to keep it)</span></label><input data-acct=nw type="${T}" value="${E(a.nw)}" autocomplete=new-password autocapitalize=off>
@@ -9098,14 +9110,14 @@ function vAbout(){
  <div class=card><div class=sec>Main login details (full access)</div>${kv('Host',h)}${kv('Port',String(p))}${kv('Username',i.main)}
  <div class=sub>Shares: ${E((i.shares||[]).join(', '))}</div></div>
  <div class=card><div class=sec>Connecting</div><ul>
- <li>Windows: Explorer address bar, type &nbsp;\\\\${E(h)}\\${E((i.shares||['a30s'])[0])}&nbsp; ${p===445?'':'(needs port 445 - use an app instead)'}</li>
- <li>Mac / Linux: smb://${E(h+ps)}/${E((i.shares||['a30s'])[0])}</li>
+ <li>Windows: Explorer address bar, type &nbsp;\\\\${E(h)}\\${E((i.shares||['storage'])[0])}&nbsp; ${p===445?'':'(needs port 445 - use an app instead)'}</li>
+ <li>Mac / Linux: smb://${E(h+ps)}/${E((i.shares||['storage'])[0])}</li>
  <li>Android / iPhone: an app such as CX Explorer, Solid Explorer or Files, with the host, port and username above.</li>
  <li>Web page: http://${E(h)}:${E(i.web_port)} (also works for extra users)</li></ul></div>
  <div class=card><div class=sec>How extra users work</div><ul>
  <li>Each extra user only sees the folders you give them, on SMB and on the web page, with the same password.</li>
  <li>SMB read/write is per folder. The web page has one read/write setting per user.</li>
- <li>They can't open the main shares (${E((i.shares||[]).join(', ')||'a30s')}) or each other's folders.</li>
+ <li>They can't open the main shares (${E((i.shares||[]).join(', ')||'storage')}) or each other's folders.</li>
  <li>Disable keeps a user but blocks the login. Delete removes it.</li>
  <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
  <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
@@ -9114,7 +9126,7 @@ function vAbout(){
 
 /* ---------- login ---------- */
 function vLogin(){
- return `<div class="wrap loginbg"><div class=logo>A</div>
+ return `<div class="wrap loginbg"><div class=logo>R</div>
  <div class=card><div style="text-align:center;margin-bottom:18px"><span class="chip ac" style="margin-bottom:10px">Command Center</span><h1 style="font-size:24px;margin-top:4px">Sign in</h1><div class=sub>Control deck for your phone's file server &amp; screen</div></div>
  <label>Username</label><input data-lg=u value="${E(S.lg.u)}" autocapitalize=off autocomplete=username spellcheck=false>
  <label>Password</label><input data-lg=p type=password value="${E(S.lg.p)}" autocomplete=current-password>
@@ -9559,12 +9571,13 @@ def api_info(host):
         sd = sd_paths()
     except OSError:
         sd = []
-    shares = [c.get("share", "a30s")] + ([c.get("sd_share", "sdcard")] if sd else [])
+    shares = [c.get("share", "storage")] + ([c.get("sd_share", "sdcard")] if sd else [])
     return {"main": c["user"], "server": c.get("server_name", ""), "host": host, "smb_port": smb_port(),
             "web_port": c.get("web_port", 8080), "web_up": port_ok(c.get("web_port", 8080)),
             "shares": shares, "internal": _best_internal_dir(), "sd": sd, "version": c.get("version", ""), "rev": c.get("rev", ""),
             "lockdown": lockdown_reason(), "mode": get_mode(), "web": web_info(),
             "wake": wakelock_state(),
+            "default_creds": is_default_creds(c),
             "term": {"enabled": term_enabled()}}
 
 
@@ -9684,6 +9697,21 @@ def note_fail(ip):
         audit("too many wrong passwords from this device: blocked for a minute", "security", "error")
 
 
+_DEF_CREDS_CACHE = (None, False)
+
+
+def is_default_creds(c):
+    global _DEF_CREDS_CACHE
+    key = (str(c.get("user", "")), str(c.get("salt", "")), str(c.get("hash", "")))
+    if _DEF_CREDS_CACHE[0] == key:
+        return _DEF_CREDS_CACHE[1]
+    res = (hmac.compare_digest(key[0].lower(), "admin")
+           and bool(key[1]) and bool(key[2])
+           and hmac.compare_digest(pw_hash("admin123", key[1]), key[2]))
+    _DEF_CREDS_CACHE = (key, res)
+    return res
+
+
 def check_login(user, pw):
     c = cfg()
     return (hmac.compare_digest(str(user).lower(), c["user"].lower())
@@ -9785,7 +9813,7 @@ class H(BaseHTTPRequestHandler):
                 lines = ["%s  [%s]  %-9s %s" % (r["t"], r.get("ip", ""), r.get("cat", ""), r.get("msg", ""))
                          for r in reversed(read_log("all", "", 100000)[0])]
                 return self.send(200, "\n".join(lines) + "\n", "text/plain",
-                                 extra=[("Content-Disposition", 'attachment; filename="a30s-activity-log.txt"')])
+                                 extra=[("Content-Disposition", 'attachment; filename="rootsmb-activity-log.txt"')])
             if u.path == "/api/ls":
                 return self.send(200, json.dumps(api_ls(parse_qs(u.query))))
             if u.path == "/api/screen/info":
@@ -10063,17 +10091,31 @@ def main():
     if cmd == "init":
         pw = sys.stdin.readline().rstrip("\n")
         fb_pass = sys.stdin.readline().rstrip("\n")
+        saved_user = ""
+        saved_pw = ""
+        try:
+            if os.path.isfile(MAIN_USER_FILE):
+                saved_user = open(MAIN_USER_FILE, "r", encoding="utf-8", errors="ignore").readline().strip()
+        except OSError:
+            pass
+        try:
+            if os.path.isfile(MAIN_PASS_FILE):
+                saved_pw = open(MAIN_PASS_FILE, "r", encoding="utf-8", errors="ignore").readline().rstrip("\r\n")
+        except OSError:
+            pass
+        init_user = saved_user or opt(a, "--user")
+        init_pw = saved_pw or pw
         salt = secrets.token_hex(8)
-        c = {"user": opt(a, "--user"), "port": int(opt(a, "--port", "8081")), "conf": opt(a, "--conf"),
+        c = {"user": init_user, "port": int(opt(a, "--port", "8081")), "conf": opt(a, "--conf"),
              "usermap": opt(a, "--usermap"), "prefix": opt(a, "--prefix"),
-             "server_name": opt(a, "--server-name"), "share": opt(a, "--share", "a30s"),
+             "server_name": opt(a, "--server-name"), "share": opt(a, "--share", "storage"),
              "sd_share": opt(a, "--sd-share", "sdcard"), "fallback_port": int(opt(a, "--fallback-port", "8445")),
              "web_port": int(opt(a, "--web-port", "8080")), "version": opt(a, "--version"), "rev": opt(a, "--rev"),
              "share_path": opt(a, "--share-path", STORAGE + "/emulated/0"),
              "web_root": opt(a, "--web-root", STORAGE), "backend_file": opt(a, "--backend-file"),
              "home": opt(a, "--home"), "fb_bin": opt(a, "--fb-bin"), "fb_db": opt(a, "--fb-db"), "web_dir": opt(a, "--web-dir"),
              "web_log": opt(a, "--web-log"),
-             "salt": salt, "hash": pw_hash(pw, salt)}
+             "salt": salt, "hash": pw_hash(init_pw, salt)}
         old = load_json(CFG_FILE, {})
         c["fb_user"] = opt(a, "--fb-user") or old.get("fb_user", "")
         c["fb_pass"] = fb_pass or old.get("fb_pass", "")
@@ -10245,7 +10287,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v40 --rev 4000" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v45 --rev 4500" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -10451,7 +10493,7 @@ iso_checks() {
 
 # The web page (File Browser) side of the same checks, with the two throw-away users:
 # zz_test has READ-ONLY web access to its one folder, zz_test2 has READ & WRITE. Prints PASS/FAIL lines.
-# If anything is wrong the extra users' web logins are switched off (Tony's web login is not touched).
+# If anything is wrong the extra users' web logins are switched off (the main user's web login is not touched).
 web_checks() {
     local base="http://127.0.0.1:$WEB_PORT" t1 t2 out code ok=0 j='Content-Type: application/json'
     [ "$(web_backend)" = quantum ] && { echo "??    the web page is FileBrowser Quantum -- its extra logins are built by the admin page and not probed by this test"; return 0; }
@@ -10501,9 +10543,9 @@ web_checks() {
 }
 
 # Makes two throw-away extra users, each limited to its own hidden folder, and checks that each can open
-# its folder but nothing else, and that Tony still opens everything. It tries the ways of protecting the main
+# its folder but nothing else, and that the main user still opens everything. It tries the ways of protecting the main
 # shares one by one and keeps the first that passes. If none passes, the extra users are SWITCHED OFF
-# (nobody but Tony can log in) instead of leaving a hole open. Cleans up after itself.
+# (nobody but the main user can log in) instead of leaving a hole open. Cleans up after itself.
 test_users() {
     local port=$1 m out chosen="" first="" tdir1 tdir2 sc_bin pybin
     PORT_UNDER_TEST=$port
@@ -10644,7 +10686,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v40, rev 4000)."
+        echo "Installed: the  smb  command is now this version (v45, rev 4500)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -11246,7 +11288,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v40 / rev 4000)"
+    echo " RootSMB Doctor  (v45 / rev 4500)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -11270,7 +11312,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "4000" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "4500" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi
@@ -11352,6 +11394,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v40" ;;
+    version|-v|--version) echo "smb v45" ;;
     *)              usage ;;
 esac

@@ -158,8 +158,8 @@ class ScriptRepository(private val context: Context) {
             if (!bundledInfo.isLikelyTruncated && (
                     bundledChanged ||
                         currentInfo.isLikelyTruncated ||
-                        !currentActive.contains("A30s file server manager (v40)") ||
-                        !currentActive.contains("smb-rev: 4000") ||
+                        !currentActive.contains("A30s file server manager (v45)") ||
+                        !currentActive.contains("smb-rev: 4500") ||
                         !currentActive.contains("allow insecure wide links") ||
                         !currentActive.contains("_set_adb_tcp") ||
                         !currentActive.contains("_adb_tcp_listening") ||
@@ -401,7 +401,7 @@ class ScriptRepository(private val context: Context) {
         private const val KEY_AUTO_START_BOOT = "auto_start_boot"
         private const val KEY_DARK_THEME = "dark_theme"
         private const val KEY_BUNDLED_VERSION = "bundled_script_version"
-        private const val CURRENT_BUNDLED_VERSION = 4000
+        private const val CURRENT_BUNDLED_VERSION = 4500
         private const val MAX_SNAPSHOTS = 25
         private const val MAX_HISTORY = 30
     }

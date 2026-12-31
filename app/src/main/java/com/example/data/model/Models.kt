@@ -47,8 +47,8 @@ data class RootInfo(
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
-        const val BUNDLED_SCRIPT_VERSION = "v40"
-        const val BUNDLED_SCRIPT_REV = 4000
+        const val BUNDLED_SCRIPT_VERSION = "v45"
+        const val BUNDLED_SCRIPT_REV = 4500
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")
@@ -62,16 +62,16 @@ data class RootInfo(
 }
 
 data class ScriptConfig(
-    val smbUser: String = "Tony",
-    val smbPass: String = "Tony_2009",
-    val serverName: String = "Tony",
-    val shareName: String = "a30s",
+    val smbUser: String = "admin",
+    val smbPass: String = "admin123",
+    val serverName: String = "RootSMB",
+    val shareName: String = "storage",
     val sharePath: String = "/storage/emulated/0",
     val sdcardShare: String = "sdcard",
     val fallbackPort: String = "8445",
     val minProtocol: String = "SMB2_10",
     val webPort: String = "8080",
-    val webTitle: String = "A30s-NAS",
+    val webTitle: String = "RootSMB",
     val webServer: String = "quantum",
     val qbVersion: String = "latest",
     val webRoot: String = "/storage",
