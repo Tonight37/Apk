@@ -12,6 +12,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -73,6 +74,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -95,6 +98,7 @@ import com.example.ui.components.PulseStatusDot
 import com.example.ui.components.RootStatusPill
 import com.example.ui.components.SnapshotsSheet
 import com.example.ui.components.TermuxPrefixDialog
+import com.example.ui.components.ambientDeckBackdrop
 import com.example.ui.screens.ConfigScreen
 import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.DashboardScreen
@@ -156,11 +160,15 @@ fun RootSmbAppScreen(
     val adminUp = state.telemetry.services.firstOrNull { it.id == "admin" }?.running == true
     val activeServiceCount = listOf(smbUp, webUp, adminUp).count { it }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .ambientDeckBackdrop(darkTheme = state.darkTheme),
+    ) {
         val useRail = maxWidth >= 600.dp
 
         Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = Color.Transparent,
             snackbarHost = {
                 SnackbarHost(snackbarHostState) { data ->
                     Snackbar(
@@ -181,6 +189,28 @@ fun RootSmbAppScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(
+                                                Brush.linearGradient(
+                                                    colors = listOf(
+                                                        MaterialTheme.colorScheme.primary,
+                                                        MaterialTheme.colorScheme.secondary,
+                                                    ),
+                                                ),
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "R",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                        )
+                                    }
                                     Text(
                                         text = stringResource(R.string.app_name),
                                         style = MaterialTheme.typography.titleLarge,
@@ -251,19 +281,25 @@ fun RootSmbAppScreen(
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                         ),
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                    )
                 }
             },
             bottomBar = {
                 if (!useRail) {
-                    Column {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                        shadowElevation = 10.dp,
+                    ) {
                         NavigationBar(
                             windowInsets = WindowInsets.navigationBars,
-                            containerColor = MaterialTheme.colorScheme.surface,
+                            containerColor = Color.Transparent,
                             tonalElevation = 0.dp,
                         ) {
                             AppTab.entries.forEach { tab ->
@@ -330,7 +366,7 @@ fun RootSmbAppScreen(
             ) {
                 if (useRail) {
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface,
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                         modifier = Modifier.fillMaxHeight(),
                     ) {
                         Spacer(Modifier.weight(1f))
@@ -395,7 +431,10 @@ fun RootSmbAppScreen(
                     ) {
                         AnimatedContent(
                             targetState = state.activeTab,
-                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 28 }) togetherWith
+                                    fadeOut(tween(100))
+                            },
                             label = "tab_transition",
                         ) { tab ->
                             when (tab) {

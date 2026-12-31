@@ -50,6 +50,54 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Draws a subtle dual-corner ambient aurora wash behind the entire app canvas
+ * so screens share a rich, cohesive depth rather than flat solid backgrounds.
+ */
+@Composable
+fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val base = MaterialTheme.colorScheme.background
+    return this
+        .background(base)
+        .drawBehind {
+            val topAlpha = if (darkTheme) 0.14f else 0.08f
+            val sideAlpha = if (darkTheme) 0.10f else 0.06f
+            val r1 = size.maxDimension * 0.62f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(primary.copy(alpha = topAlpha), Color.Transparent),
+                    center = Offset(size.width * 0.12f, -size.height * 0.04f),
+                    radius = r1,
+                ),
+                radius = r1,
+                center = Offset(size.width * 0.12f, -size.height * 0.04f),
+            )
+            val r2 = size.maxDimension * 0.56f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(secondary.copy(alpha = sideAlpha), Color.Transparent),
+                    center = Offset(size.width * 0.96f, size.height * 0.28f),
+                    radius = r2,
+                ),
+                radius = r2,
+                center = Offset(size.width * 0.96f, size.height * 0.28f),
+            )
+            // Subtle bottom-left depth bloom
+            val r3 = size.maxDimension * 0.52f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(primary.copy(alpha = topAlpha * 0.5f), Color.Transparent),
+                    center = Offset(size.width * 0.1f, size.height * 0.98f),
+                    radius = r3,
+                ),
+                radius = r3,
+                center = Offset(size.width * 0.1f, size.height * 0.98f),
+            )
+        }
+}
+
 @Composable
 fun PulseStatusDot(
     color: Color,
@@ -57,29 +105,56 @@ fun PulseStatusDot(
     size: Dp = 8.dp,
     modifier: Modifier = Modifier,
 ) {
-    val pulseAlpha = if (active) {
+    if (active) {
         val transition = rememberInfiniteTransition(label = "pulse_dot")
-        val alpha by transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.25f,
+        val haloScale by transition.animateFloat(
+            initialValue = 1.15f,
+            targetValue = 2.05f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart,
             ),
-            label = "dot_alpha",
+            label = "dot_halo_scale",
         )
-        alpha
+        val haloAlpha by transition.animateFloat(
+            initialValue = 0.5f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "dot_halo_alpha",
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = modifier.size(size),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(size)
+                    .drawBehind {
+                        drawCircle(
+                            color = color.copy(alpha = haloAlpha),
+                            radius = (this.size.minDimension / 2f) * haloScale,
+                        )
+                    },
+            )
+            Box(
+                modifier = Modifier
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+        }
     } else {
-        1f
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .alpha(0.85f)
+                .background(color),
+        )
     }
-
-    Box(
-        modifier = modifier
-            .size(size)
-            .clip(CircleShape)
-            .alpha(pulseAlpha)
-            .background(color),
-    )
 }
 
 @Composable
@@ -92,17 +167,18 @@ fun GlowHeroSurface(
 ) {
     val baseColor = MaterialTheme.colorScheme.surface
     val secondaryGlow = if (glowColor == Color.Transparent) Color.Transparent else glowColor
+    val surfaceTop = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
     Surface(
         shape = shape,
         color = baseColor,
         tonalElevation = 2.dp,
-        shadowElevation = 2.dp,
+        shadowElevation = 6.dp,
         border = BorderStroke(
             width = 1.dp,
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    borderColor.copy(alpha = (borderColor.alpha * 1.15f).coerceAtMost(0.9f)),
-                    borderColor.copy(alpha = (borderColor.alpha * 0.55f).coerceAtLeast(0.15f)),
+                    borderColor.copy(alpha = (borderColor.alpha * 1.3f).coerceAtMost(0.95f)),
+                    borderColor.copy(alpha = (borderColor.alpha * 0.45f).coerceAtLeast(0.14f)),
                 ),
             ),
         ),
@@ -112,50 +188,89 @@ fun GlowHeroSurface(
             modifier = Modifier
                 .fillMaxWidth()
                 .drawBehind {
-                    val primaryRadius = size.maxDimension * 0.78f
+                    // Subtle vertical gradient depth sheen
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(surfaceTop, Color.Transparent),
+                            startY = 0f,
+                            endY = size.height * 0.55f,
+                        ),
+                    )
+                    val primaryRadius = size.maxDimension * 0.85f
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                glowColor.copy(alpha = 0.22f),
-                                glowColor.copy(alpha = 0.06f),
+                                glowColor.copy(alpha = 0.25f),
+                                glowColor.copy(alpha = 0.08f),
                                 Color.Transparent,
                             ),
-                            center = Offset(size.width * 0.12f, size.height * 0.04f),
+                            center = Offset(size.width * 0.1f, -size.height * 0.08f),
                             radius = primaryRadius,
                         ),
                         radius = primaryRadius,
-                        center = Offset(size.width * 0.12f, size.height * 0.04f),
+                        center = Offset(size.width * 0.1f, -size.height * 0.08f),
                     )
                     if (secondaryGlow != Color.Transparent) {
-                        val trailRadius = size.maxDimension * 0.55f
+                        val trailRadius = size.maxDimension * 0.58f
                         drawCircle(
                             brush = Brush.radialGradient(
                                 colors = listOf(
-                                    secondaryGlow.copy(alpha = 0.10f),
+                                    secondaryGlow.copy(alpha = 0.12f),
                                     Color.Transparent,
                                 ),
-                                center = Offset(size.width * 0.94f, size.height * 0.92f),
+                                center = Offset(size.width * 0.96f, size.height * 0.96f),
                                 radius = trailRadius,
                             ),
                             radius = trailRadius,
-                            center = Offset(size.width * 0.94f, size.height * 0.92f),
+                            center = Offset(size.width * 0.96f, size.height * 0.96f),
                         )
                     }
-                    // Subtle machined top-edge highlight sheen
+                    // Machined top-edge specular sheen
                     drawLine(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                Color.White.copy(alpha = 0.10f),
+                                Color.White.copy(alpha = 0.16f),
+                                glowColor.copy(alpha = 0.22f),
                                 Color.Transparent,
                             ),
                         ),
-                        start = Offset(size.width * 0.08f, 1f),
-                        end = Offset(size.width * 0.92f, 1f),
-                        strokeWidth = 1.5f,
+                        start = Offset(size.width * 0.06f, 1f),
+                        end = Offset(size.width * 0.94f, 1f),
+                        strokeWidth = 1.6f,
                     )
                 },
             content = content,
+        )
+    }
+}
+
+@Composable
+fun WindowChromeDots(
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFFF5F57).copy(alpha = 0.85f)),
+        )
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFFEBC2E).copy(alpha = 0.85f)),
+        )
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF28C840).copy(alpha = 0.85f)),
         )
     }
 }
@@ -223,7 +338,7 @@ fun SectionHeaderRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 3.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -233,15 +348,19 @@ fun SectionHeaderRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 3.5.dp, height = 14.dp)
+                    .size(width = 4.dp, height = 15.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(accentColor),
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(accentColor, accentColor.copy(alpha = 0.45f)),
+                        ),
+                    ),
             )
             Text(
                 text = title.uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.9.sp,
+                letterSpacing = 1.05.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -252,8 +371,8 @@ fun SectionHeaderRow(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            accentColor.copy(alpha = 0.25f),
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                            accentColor.copy(alpha = 0.34f),
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                             Color.Transparent,
                         )
                     )
@@ -302,7 +421,8 @@ fun RootStatusPill(
         onClick = onClick,
         shape = RoundedCornerShape(999.dp),
         color = bgColor,
-        border = BorderStroke(1.dp, dotColor.copy(alpha = 0.5f)),
+        border = BorderStroke(1.dp, dotColor.copy(alpha = 0.55f)),
+        shadowElevation = if (status == RootStatus.GRANTED) 2.dp else 0.dp,
         modifier = modifier.minimumInteractiveComponentSize(),
     ) {
         Row(
@@ -315,12 +435,12 @@ fun RootStatusPill(
                 active = status == RootStatus.GRANTED || status == RootStatus.CHECKING,
                 size = 7.dp,
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(7.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.4.sp,
+                letterSpacing = 0.45.sp,
                 color = fgColor,
             )
         }
@@ -334,14 +454,18 @@ fun StatusBadge(
     accentColor: Color = MaterialTheme.colorScheme.primary,
     inactiveColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
 ) {
-    val container = if (active) accentColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+    val container = if (active) {
+        accentColor.copy(alpha = 0.14f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+    }
     val textColor = if (active) accentColor else inactiveColor
     Surface(
-        shape = RoundedCornerShape(7.dp),
+        shape = RoundedCornerShape(8.dp),
         color = container,
         border = BorderStroke(
-            width = 0.75.dp,
-            color = if (active) accentColor.copy(alpha = 0.34f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            width = 0.85.dp,
+            color = if (active) accentColor.copy(alpha = 0.38f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
         ),
     ) {
         Text(
@@ -350,7 +474,7 @@ fun StatusBadge(
             fontWeight = FontWeight.SemiBold,
             color = textColor,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 7.5.dp, vertical = 3.dp),
         )
     }
 }

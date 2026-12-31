@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -97,6 +99,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -120,6 +123,7 @@ import com.example.ui.components.KillJobPillButton
 import com.example.ui.components.PulseStatusDot
 import com.example.ui.components.SectionHeaderRow
 import com.example.ui.components.StatusBadge
+import com.example.ui.components.WindowChromeDots
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.TerminalBorder
@@ -558,6 +562,7 @@ private fun LatestOutputCard(
         shape = MaterialTheme.shapes.medium,
         color = TerminalCanvas,
         border = BorderStroke(1.dp, TerminalBorder),
+        shadowElevation = 4.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -571,6 +576,7 @@ private fun LatestOutputCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
+                    WindowChromeDots()
                     PulseStatusDot(
                         color = if (state.activeJob?.isRunning == true) TerminalSystem else TerminalSuccess,
                         active = state.activeJob?.isRunning == true,
@@ -578,11 +584,11 @@ private fun LatestOutputCard(
                     )
                     Text(
                         text = state.activeJob?.let {
-                            if (it.isRunning) "Output • ${it.title} (running)"
-                            else "Output • ${it.title} (exit ${it.exitCode})"
-                        } ?: "Latest Console Output",
+                            if (it.isRunning) "${it.title} • running"
+                            else "${it.title} • exit ${it.exitCode}"
+                        } ?: "Console Output",
                         style = MaterialTheme.typography.labelLarge,
-                        color = TerminalStdout.copy(alpha = 0.9f),
+                        color = TerminalStdout.copy(alpha = 0.92f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1316,28 +1322,38 @@ private fun ServiceTelemetryCard(
     val controllableIds = remember { setOf("smb", "web", "admin") }
     val jobBusy = state.activeJob?.isRunning == true
 
+    val onlineCount = services.count { it.id in controllableIds && it.running }
     Card(
-        shape = MaterialTheme.shapes.medium,
+        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)),
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                    modifier = Modifier.size(34.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(19.dp))
                     }
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Services & Telemetry", style = MaterialTheme.typography.titleSmall)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text("Services & Telemetry", style = MaterialTheme.typography.titleMedium)
+                        StatusBadge(
+                            label = "$onlineCount/3 UP",
+                            active = onlineCount > 0,
+                            accentColor = if (onlineCount == 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                     if (t.ipAddress.isNotEmpty()) {
                         Text(
                             "LAN $ip",
@@ -1515,27 +1531,42 @@ private fun BentoMetricCard(
     progress: Float?,
     modifier: Modifier = Modifier,
 ) {
+    val barColor = if ((progress ?: 0f) > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    val animatedProgress by animateFloatAsState(
+        targetValue = (progress ?: 0f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 480),
+        label = "metric_bar",
+    )
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.78f)),
         modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(barColor.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(icon, contentDescription = null, modifier = Modifier.size(13.dp), tint = barColor)
+                    }
                     Text(
                         text = title.uppercase(),
                         style = MaterialTheme.typography.labelSmall,
                         fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                     )
@@ -1544,15 +1575,15 @@ private fun BentoMetricCard(
                     Text(
                         text = "${(progress * 100f).roundToInt()}%",
                         style = MaterialTheme.typography.labelSmall,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (progress > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = barColor,
                     )
                 }
             }
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1566,12 +1597,12 @@ private fun BentoMetricCard(
             )
             if (progress != null) {
                 LinearProgressIndicator(
-                    progress = { progress },
+                    progress = { animatedProgress },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(5.dp)
+                        .height(6.dp)
                         .clip(RoundedCornerShape(999.dp)),
-                    color = if (progress > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    color = barColor,
                     trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                 )
             }
@@ -1582,13 +1613,13 @@ private fun BentoMetricCard(
 @Composable
 private fun MetricMini(icon: ImageVector, label: String, modifier: Modifier = Modifier) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
         modifier = modifier,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -1597,7 +1628,7 @@ private fun MetricMini(icon: ImageVector, label: String, modifier: Modifier = Mo
             Text(
                 label,
                 style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1705,32 +1736,42 @@ private fun ActionTile(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
-        shadowElevation = if (enabled) 1.dp else 0.dp,
-        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.40f else 0.14f)),
+        shadowElevation = if (enabled) 3.dp else 0.dp,
+        border = BorderStroke(1.dp, tint.copy(alpha = if (enabled) 0.42f else 0.14f)),
         modifier = modifier
-            .heightIn(min = 64.dp)
+            .heightIn(min = 66.dp)
             .alpha(if (enabled) 1f else 0.52f)
             .testTag("action_${action.id}"),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            modifier = Modifier
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            tint.copy(alpha = if (enabled) 0.08f else 0.02f),
+                            Color.Transparent,
+                        ),
+                    ),
+                )
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
-                shape = RoundedCornerShape(11.dp),
-                color = tint.copy(alpha = 0.15f),
-                border = BorderStroke(0.75.dp, tint.copy(alpha = 0.28f)),
-                modifier = Modifier.size(38.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = tint.copy(alpha = 0.16f),
+                border = BorderStroke(0.9.dp, tint.copy(alpha = 0.34f)),
+                modifier = Modifier.size(40.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
+                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
                 }
             }
             Spacer(Modifier.width(10.dp))
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
                     action.label,
                     style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

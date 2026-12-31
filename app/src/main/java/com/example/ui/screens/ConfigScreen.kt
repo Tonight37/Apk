@@ -110,16 +110,12 @@ fun ConfigScreen(
                 val heroAccent = if (errors.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                 GlowHeroSurface(
                     glowColor = heroAccent,
-                    borderColor = if (errors.isNotEmpty()) {
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                    shape = MaterialTheme.shapes.medium,
+                    borderColor = heroAccent.copy(alpha = if (errors.isNotEmpty()) 0.62f else 0.42f),
+                    shape = MaterialTheme.shapes.large,
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -128,26 +124,27 @@ fun ConfigScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(heroAccent.copy(alpha = 0.16f)),
-                                    contentAlignment = Alignment.Center,
+                                Surface(
+                                    shape = RoundedCornerShape(11.dp),
+                                    color = heroAccent.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, heroAccent.copy(alpha = 0.34f)),
+                                    modifier = Modifier.size(38.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Filled.Tune,
-                                        contentDescription = null,
-                                        tint = heroAccent,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Filled.Tune,
+                                            contentDescription = null,
+                                            tint = heroAccent,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
                                 }
                                 Text(
                                     "Server Variables",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }

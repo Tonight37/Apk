@@ -352,11 +352,20 @@ fun ConsoleScreen(
                         text = if (state.consoleCommandModeIsRawRoot) "root@android:#" else "rootsmb:${if (state.isStandaloneMode) "alpine" else "termux"}",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 10.5.sp,
-                        color = TerminalStdout.copy(alpha = 0.65f),
+                        fontWeight = FontWeight.SemiBold,
+                        color = TerminalStdout.copy(alpha = 0.78f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (filteredLogs.isNotEmpty()) {
+                        StatusBadge(
+                            label = "${filteredLogs.size}L",
+                            active = true,
+                            accentColor = TerminalSystem,
+                        )
+                        Spacer(Modifier.width(2.dp))
+                    }
                     IconButton(
                         onClick = onOpenHistory,
                         modifier = Modifier.testTag("console_history_button"),
@@ -551,9 +560,18 @@ fun ConsoleScreen(
 
         // Command Input Row
         Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+            tonalElevation = 2.dp,
+            shadowElevation = 4.dp,
+            border = BorderStroke(
+                1.dp,
+                if (state.consoleCommandModeIsRawRoot) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                },
+            ),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
