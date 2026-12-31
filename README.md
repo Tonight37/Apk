@@ -154,4 +154,6 @@ Bug reports and focused improvements are welcome. Before submitting a change:
 
 ## License
 
-No license has been added to this repository. All rights are reserved unless a license is added by the project owner.
+Original RootSMB code is licensed under the [MIT License](LICENSE).
+
+Bundled Alpine root filesystems and other third-party components remain subject to their respective licenses. Review and retain the applicable upstream notices when redistributing those components.
