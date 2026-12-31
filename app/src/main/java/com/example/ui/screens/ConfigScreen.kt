@@ -26,7 +26,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Save
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -70,9 +73,15 @@ import com.example.R
 import com.example.data.model.ScriptConfig
 import com.example.ui.MainUiState
 import com.example.ui.components.GlowHeroSurface
+import com.example.ui.components.PasswordStrengthBar
 import com.example.ui.components.PulseStatusDot
 import com.example.ui.components.StatusBadge
+import androidx.compose.ui.platform.LocalContext
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import java.security.SecureRandom
 
 private enum class ConfigCategory(val label: String) {
     ALL("All"),
@@ -91,9 +100,11 @@ fun ConfigScreen(
     onSave: () -> Unit,
     onSaveAndDeploy: () -> Unit,
 ) {
+    val context = LocalContext.current
     val draft = state.configDraft
     val errors = remember(draft) { draft.validationErrors() }
     var showPass by remember { mutableStateOf(false) }
+    var copiedPreview by remember { mutableStateOf(false) }
     var selectedCategory by rememberSaveable { mutableStateOf(ConfigCategory.ALL) }
 
     val identityErrors = listOf("SMB_USER", "SMB_PASS", "SERVER_NAME").count { errors.containsKey(it) }
@@ -165,14 +176,39 @@ fun ConfigScreen(
                         }
 
                         val host = state.telemetry.ipAddress.ifBlank { "device-ip" }
-                        Text(
-                            text = "smb://${draft.smbUser.ifBlank { "user" }}@$host/${draft.shareName.ifBlank { "share" }} • :${draft.webPort}/:${draft.adminPort} (${draft.webServer})",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        val previewUrl = "smb://${draft.smbUser.ifBlank { "user" }}@$host/${draft.shareName.ifBlank { "share" }}"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "$previewUrl • :${draft.webPort}/:${draft.adminPort} (${draft.webServer})",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("SMB URL", previewUrl))
+                                    copiedPreview = true
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("config_copy_preview"),
+                            ) {
+                                Icon(
+                                    Icons.Filled.ContentCopy,
+                                    contentDescription = if (copiedPreview) "Copied SMB URL" else "Copy SMB URL",
+                                    tint = if (copiedPreview) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -232,11 +268,31 @@ fun ConfigScreen(
                             isError = errors.containsKey("SMB_PASS"),
                             visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
-                                IconButton(onClick = { showPass = !showPass }) {
-                                    Icon(
-                                        if (showPass) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                        contentDescription = stringResource(R.string.cd_show_password),
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = {
+                                            val pw = generateStrongSmbPassword(12)
+                                            showPass = true
+                                            onUpdateDraft { c -> c.copy(smbPass = pw) }
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("config_generate_pass"),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Key,
+                                            contentDescription = "Generate strong password",
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { showPass = !showPass },
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(
+                                            if (showPass) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                            contentDescription = stringResource(R.string.cd_show_password),
+                                        )
+                                    }
                                 }
                             },
                             supportingText = {
@@ -250,20 +306,33 @@ fun ConfigScreen(
                         )
                         if (draft.smbUser == "admin" && draft.smbPass == "admin123") {
                             Surface(
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("default_creds_warning"),
                             ) {
-                                Text(
-                                    text = "Still using the default login (admin / admin123). Change it before sharing on a network.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Warning,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = "Still using the default login (admin / admin123). Change it before sharing on a network.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                }
                             }
                         }
+                        PasswordStrengthBar(password = draft.smbPass)
                         ConfigField(
                             label = "SERVER_NAME",
                             value = draft.serverName,
@@ -651,3 +720,14 @@ private fun ConfigField(
             .testTag(testTag),
     )
 }
+
+private fun generateStrongSmbPassword(length: Int): String {
+    val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+    val rng = SecureRandom()
+    return buildString(length) {
+        repeat(length) {
+            append(alphabet[rng.nextInt(alphabet.length)])
+        }
+    }
+}
+

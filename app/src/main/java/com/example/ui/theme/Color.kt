@@ -4,9 +4,9 @@ import androidx.compose.ui.graphics.Color
 
 // Midnight Carbon & Electric Emerald precision command-deck palette
 val ObsidianBg = Color(0xFF05080D)
-val ObsidianSurface = Color(0xFF0C121C)
-val ObsidianSurfaceVariant = Color(0xFF131C2B)
-val ObsidianSurfaceHigh = Color(0xFF1A2639)
+val ObsidianSurface = Color(0xFF0D1420)
+val ObsidianSurfaceVariant = Color(0xFF141E2F)
+val ObsidianSurfaceHigh = Color(0xFF1C2A40)
 val ObsidianOutline = Color(0xFF2B3E58)
 val ObsidianOutlineVariant = Color(0xFF1B2738)
 

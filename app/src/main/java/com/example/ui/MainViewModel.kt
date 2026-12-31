@@ -975,6 +975,7 @@ class MainViewModel private constructor(
                     rootEngine.probeTelemetry(_uiState.value.savedConfig, _uiState.value.termuxPrefix)
                 }.getOrDefault(DeviceTelemetry(lastUpdatedMs = System.currentTimeMillis()))
                 _uiState.update { it.copy(telemetry = telemetry) }
+                refreshExtraUsers(silent = true)
                 if (showToast) showMessage("Root granted (${info.suManager})")
                 true
             } else {
@@ -1659,6 +1660,7 @@ class MainViewModel private constructor(
                     if (_uiState.value.autoStartOnBoot) {
                         rootEngine.syncBootAutostart(true, prefix)
                     }
+                    refreshExtraUsers(silent = true)
                     val toast = when {
                         msg.contains("warning:", ignoreCase = true) -> "Updated (Admin restart warning — see Console)"
                         msg.contains("restarted live Admin daemon") && isBundledUpdate -> "Updated to ${RootInfo.BUNDLED_SCRIPT_VERSION} & restarted Admin"

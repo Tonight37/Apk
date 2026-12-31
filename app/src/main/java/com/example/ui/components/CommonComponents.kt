@@ -59,6 +59,7 @@ fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
     val base = MaterialTheme.colorScheme.background
+    val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (darkTheme) 0.045f else 0.032f)
     return this
         .background(base)
         .drawBehind {
@@ -95,6 +96,24 @@ fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
                 radius = r3,
                 center = Offset(size.width * 0.1f, size.height * 0.98f),
             )
+            // Architectural dot matrix matching the Admin Console backdrop
+            val step = 24.dp.toPx()
+            val dotRadius = 1.dp.toPx()
+            if (step > 0f && size.width > 0f && size.height > 0f) {
+                var y = step * 0.5f
+                while (y < size.height) {
+                    var x = step * 0.5f
+                    while (x < size.width) {
+                        drawCircle(
+                            color = gridColor,
+                            radius = dotRadius,
+                            center = Offset(x, y),
+                        )
+                        x += step
+                    }
+                    y += step
+                }
+            }
         }
 }
 
@@ -496,6 +515,66 @@ fun formatBytes(bytes: Long): String = when {
     bytes >= 1_000_000L -> "%.2f MB".format(bytes / 1_000_000.0)
     bytes >= 1_000L -> "%.1f KB".format(bytes / 1_000.0)
     else -> "$bytes B"
+}
+
+@Composable
+fun PasswordStrengthBar(
+    password: String,
+    modifier: Modifier = Modifier,
+) {
+    if (password.isEmpty()) return
+    var score = 0
+    if (password.length >= 4) score++
+    if (password.length >= 8) score++
+    if (password.length >= 12) score++
+    if (password.any { it.isUpperCase() } && password.any { it.isLowerCase() }) score++
+    if (password.any { it.isDigit() }) score++
+    if (password.any { !it.isLetterOrDigit() }) score++
+
+    val (fraction, label, barColor) = when {
+        score <= 2 -> Triple(0.25f, "Weak password", MaterialTheme.colorScheme.error)
+        score <= 3 -> Triple(0.52f, "Fair password", MaterialTheme.colorScheme.tertiary)
+        score <= 4 -> Triple(0.78f, "Good password", MaterialTheme.colorScheme.secondary)
+        else -> Triple(1.0f, "Strong password", MaterialTheme.colorScheme.primary)
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(barColor),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = barColor,
+            )
+            Text(
+                text = "${password.length} chars",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)

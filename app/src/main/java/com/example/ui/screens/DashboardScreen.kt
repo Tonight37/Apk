@@ -195,7 +195,7 @@ fun DashboardScreen(
 
         // Outdated runtime script upgrade banner
         if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
-            item(key = "upgrade_v45_banner") {
+            item(key = "upgrade_v50_banner") {
                 val installedLabel = when {
                     state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
                         "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"
@@ -335,31 +335,44 @@ fun DashboardScreen(
             )
         }
 
-        // scrcpy Wireless Mirroring Quick-Launch Card
-        item(key = "screen_mirror_card") {
-            GlowHeroSurface(
-                glowColor = MaterialTheme.colorScheme.secondary,
-                borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Surface(
-                    onClick = onGoToScreenMirror,
-                    color = Color.Transparent,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dashboard_screen_mirror_card"),
+        // Studio & Access Quick-Launch Pair
+        item(key = "quick_launch_pair") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeaderRow(
+                    title = "Studio & Access",
+                    badge = if (state.extraUsers.users.isNotEmpty()) "${state.extraUsers.users.size} users" else null,
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                )
+                GlowHeroSurface(
+                    glowColor = MaterialTheme.colorScheme.secondary,
+                    borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                    shape = MaterialTheme.shapes.medium,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Surface(
+                        onClick = onGoToScreenMirror,
+                        color = Color.Transparent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_screen_mirror_card"),
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
-                            modifier = Modifier.size(44.dp),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.24f),
+                                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f),
+                                            ),
+                                        ),
+                                    ),
+                            ) {
                                 Icon(
                                     Icons.Filled.CastConnected,
                                     contentDescription = stringResource(R.string.cd_open_screen_mirror),
@@ -367,60 +380,62 @@ fun DashboardScreen(
                                     modifier = Modifier.size(22.dp),
                                 )
                             }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Wireless Screen Mirroring", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "${state.screenConfig.maxSize.label} • ${state.screenConfig.fps.label} • ${state.screenConfig.bitrate.label} • ${state.screenConfig.codec.label}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Wireless Screen Mirroring", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${state.screenConfig.maxSize.label} • ${state.screenConfig.fps.label} • ${state.screenConfig.bitrate.label} • ${state.screenConfig.codec.label}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            StatusBadge(
+                                label = "Studio",
+                                active = true,
+                                accentColor = MaterialTheme.colorScheme.secondary,
+                            )
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        StatusBadge(
-                            label = "Studio",
-                            active = true,
-                            accentColor = MaterialTheme.colorScheme.secondary,
-                        )
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(20.dp),
-                        )
                     }
                 }
-            }
-        }
-
-        // Extra Users Quick-Launch Card
-        item(key = "extra_users_card") {
-            GlowHeroSurface(
-                glowColor = MaterialTheme.colorScheme.primary,
-                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Surface(
-                    onClick = onGoToUsers,
-                    color = Color.Transparent,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dashboard_users_card"),
+                GlowHeroSurface(
+                    glowColor = MaterialTheme.colorScheme.primary,
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.40f),
+                    shape = MaterialTheme.shapes.medium,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Surface(
+                        onClick = onGoToUsers,
+                        color = Color.Transparent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_users_card"),
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-                            modifier = Modifier.size(44.dp),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                                            ),
+                                        ),
+                                    ),
+                            ) {
                                 Icon(
                                     Icons.Filled.Group,
                                     contentDescription = "Manage extra users",
@@ -428,30 +443,34 @@ fun DashboardScreen(
                                     modifier = Modifier.size(22.dp),
                                 )
                             }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Extra Users & Permissions", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "SMB shares + ${state.extraUsers.backendDisplayName} on port ${state.extraUsers.webPort}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Extra Users & Permissions", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (state.extraUsers.webBackend.isNotBlank()) {
+                                        "SMB shares + ${state.extraUsers.backendDisplayName} on port ${state.extraUsers.webPort}"
+                                    } else {
+                                        "SMB & port ${state.extraUsers.webPort} extra logins"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            StatusBadge(
+                                label = if (state.extraUsers.users.isEmpty()) "Manage" else "${state.extraUsers.users.size}",
+                                active = true,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                            )
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        StatusBadge(
-                            label = if (state.extraUsers.users.isEmpty()) "Manage" else "${state.extraUsers.users.size}",
-                            active = true,
-                            accentColor = MaterialTheme.colorScheme.primary,
-                        )
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
                     }
                 }
             }
@@ -1454,6 +1473,24 @@ private fun ServiceTelemetryCard(
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                 }
+                if (t.ipAddress.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            val summary = buildString {
+                                append("SMB: smb://$ip:$smbPort/${state.savedConfig.shareName}\n")
+                                append("Web: http://$ip:${state.savedConfig.webPort}\n")
+                                append("Admin: http://$ip:${state.savedConfig.adminPort}")
+                            }
+                            onCopy("All URLs", summary)
+                        },
+                        modifier = Modifier.testTag("copy_all_urls_button"),
+                    ) {
+                        Icon(
+                            Icons.Filled.ContentCopy,
+                            contentDescription = "Copy all server URLs",
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onRefresh,
                     modifier = Modifier.testTag("refresh_telemetry_button"),
@@ -1461,6 +1498,16 @@ private fun ServiceTelemetryCard(
                     Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_refresh_status))
                 }
             }
+
+            LinearProgressIndicator(
+                progress = { onlineCount / 3f },
+                color = if (onlineCount == 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+            )
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 services.forEach { svc ->

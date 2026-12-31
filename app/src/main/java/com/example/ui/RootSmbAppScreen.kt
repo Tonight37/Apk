@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -301,11 +303,27 @@ fun RootSmbAppScreen(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
                         shadowElevation = 10.dp,
                     ) {
-                        NavigationBar(
-                            windowInsets = WindowInsets.navigationBars,
-                            containerColor = Color.Transparent,
-                            tonalElevation = 0.dp,
-                        ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.5.dp)
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color.Transparent,
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                                                Color.Transparent,
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            NavigationBar(
+                                windowInsets = WindowInsets.navigationBars,
+                                containerColor = Color.Transparent,
+                                tonalElevation = 0.dp,
+                            ) {
                             AppTab.entries.forEach { tab ->
                                 val selected = state.activeTab == tab
                                 val showDot = (tab == AppTab.CONSOLE && jobRunning) ||
@@ -362,6 +380,7 @@ fun RootSmbAppScreen(
                                 )
                             }
                         }
+                        }
                     }
                 }
             },
@@ -373,7 +392,31 @@ fun RootSmbAppScreen(
             ) {
                 if (useRail) {
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                        header = {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 12.dp, bottom = 6.dp)
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                MaterialTheme.colorScheme.primary,
+                                                MaterialTheme.colorScheme.secondary,
+                                            ),
+                                        ),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "R",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxHeight(),
                     ) {
                         Spacer(Modifier.weight(1f))
@@ -521,7 +564,7 @@ fun RootSmbAppScreen(
                                     onCheckSyntax = { viewModel.runSyntaxCheck() },
                                     onDeploy = { viewModel.deployScriptToTermux() },
                                     onImport = { importLauncher.launch(arrayOf("*/*")) },
-                                    onExport = { exportLauncher.launch("smb_v45.sh") },
+                                    onExport = { exportLauncher.launch("smb_v50.sh") },
                                     onPullTermux = { viewModel.pullScriptFromTermux() },
                                     onOpenSnapshots = { viewModel.openSnapshotsSheet(true) },
                                     onShowDiff = { viewModel.previewEditorDiffAgainstOriginal() },

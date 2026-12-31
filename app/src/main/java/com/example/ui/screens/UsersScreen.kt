@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.PersonOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.GroupAdd
@@ -52,6 +54,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -96,10 +99,18 @@ fun UsersScreen(
     var showEditor by remember { mutableStateOf(false) }
     var editingUser by remember { mutableStateOf<ExtraUserItem?>(null) }
     var editorError by remember { mutableStateOf<String?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
 
     val deviceIp = state.telemetry.ipAddress.takeIf { it.isNotBlank() && it != "127.0.0.1" } ?: "phone-ip"
     val backendName = snapshot.backendDisplayName
     val isMiniserve = snapshot.webBackend.equals("miniserve", ignoreCase = true)
+    val filteredUsers = remember(snapshot.users, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) snapshot.users
+        else snapshot.users.filter { u ->
+            u.name.lowercase().contains(q) || u.folders.any { it.path.lowercase().contains(q) }
+        }
+    }
 
     fun copyText(label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -172,6 +183,27 @@ fun UsersScreen(
                                 active = true,
                                 accentColor = MaterialTheme.colorScheme.primary,
                             )
+                        }
+
+                        if (state.rootInfo.isGranted) {
+                            val totalUsers = snapshot.users.size
+                            val activeUsers = snapshot.users.count { !it.disabled }
+                            val disabledUsers = totalUsers - activeUsers
+                            val webOkUsers = snapshot.users.count { !it.disabled && it.webHasLogin != false && it.webKind != "none" }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                UserKpiTile("Total", "$totalUsers", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                                UserKpiTile("Active", "$activeUsers", MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
+                                UserKpiTile(
+                                    "Disabled",
+                                    "$disabledUsers",
+                                    if (disabledUsers > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Modifier.weight(1f),
+                                )
+                                UserKpiTile("Web OK", "$webOkUsers", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                            }
                         }
 
                         Row(
@@ -372,31 +404,102 @@ fun UsersScreen(
                     }
                 }
             } else if (snapshot.users.isNotEmpty()) {
+                if (snapshot.users.size >= 2) {
+                    item(key = "users_search") {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Filter users or folders") },
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Filled.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { searchQuery = "" },
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "Clear search",
+                                        )
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("users_search_input"),
+                        )
+                    }
+                }
+
                 item(key = "users_section_header") {
                     SectionHeaderRow(
                         title = "Accounts",
-                        badge = "${snapshot.users.size}",
+                        badge = if (searchQuery.isBlank()) "${snapshot.users.size}" else "${filteredUsers.size}/${snapshot.users.size}",
                         accentColor = MaterialTheme.colorScheme.primary,
                     )
                 }
 
-                items(snapshot.users, key = { it.name.lowercase() }) { user ->
-                    ExtraUserCard(
-                        user = user,
-                        busy = user.name in state.extraUserBusyNames,
-                        smbPort = snapshot.smbPort,
-                        webPort = snapshot.webPort,
-                        webBackend = snapshot.webBackend,
-                        deviceIp = deviceIp,
-                        onEdit = {
-                            editingUser = user
-                            editorError = null
-                            showEditor = true
-                        },
-                        onToggle = { onToggleUser(user.name, !user.disabled) },
-                        onDelete = { onDeleteUser(user.name) },
-                        onCopy = ::copyText,
-                    )
+                if (filteredUsers.isEmpty()) {
+                    item(key = "users_search_empty") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            shape = MaterialTheme.shapes.large,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Text(
+                                    text = "No matching users",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Try a different username or folder filter.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(filteredUsers, key = { it.name.lowercase() }) { user ->
+                        ExtraUserCard(
+                            user = user,
+                            busy = user.name in state.extraUserBusyNames,
+                            smbPort = snapshot.smbPort,
+                            webPort = snapshot.webPort,
+                            webBackend = snapshot.webBackend,
+                            deviceIp = deviceIp,
+                            onEdit = {
+                                editingUser = user
+                                editorError = null
+                                showEditor = true
+                            },
+                            onToggle = { onToggleUser(user.name, !user.disabled) },
+                            onDelete = { onDeleteUser(user.name) },
+                            onCopy = ::copyText,
+                        )
+                    }
                 }
             }
         }
@@ -790,6 +893,42 @@ private fun CopyDetailRow(
                     modifier = Modifier.size(18.dp),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun UserKpiTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.24f)),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

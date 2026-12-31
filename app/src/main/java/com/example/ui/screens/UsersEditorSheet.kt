@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
@@ -53,13 +57,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +77,7 @@ import com.example.data.model.ExtraUserItem
 import com.example.data.model.FolderListing
 import com.example.data.model.UserSaveRequest
 import com.example.data.model.WebAccessMode
+import com.example.ui.components.PasswordStrengthBar
 import java.security.SecureRandom
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,9 +98,11 @@ internal fun ExtraUserEditorSheet(
     onDismiss: () -> Unit,
 ) {
     val isNew = editingUser == null
+    val context = LocalContext.current
     var username by remember(editingUser) { mutableStateOf(editingUser?.name.orEmpty()) }
     var password by remember(editingUser) { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(isNew) }
+    var copiedPassword by remember { mutableStateOf(false) }
     var folders by remember(editingUser) { mutableStateOf(editingUser?.folders.orEmpty()) }
     var webMode by remember(editingUser) { mutableStateOf(editingUser?.webMode ?: WebAccessMode.AUTO) }
     var showFolderPicker by remember { mutableStateOf(false) }
@@ -169,14 +176,38 @@ internal fun ExtraUserEditorSheet(
                         .fillMaxWidth()
                         .testTag("users_editor_password"),
                 )
+                PasswordStrengthBar(password = password)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (password.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("User Password", password))
+                                copiedPassword = true
+                            },
+                            enabled = !isSaving,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("users_editor_copy_pw"),
+                        ) {
+                            Icon(
+                                imageVector = if (copiedPassword) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedPassword) "Copied" else "Copy")
+                        }
+                    }
                     TextButton(
                         onClick = {
                             password = generatePassword(12)
                             showPassword = true
+                            copiedPassword = false
                             onClearError()
                         },
                         enabled = !isSaving,
@@ -438,13 +469,8 @@ private fun FolderPickerDialog(
     val currentPath = listing.path.ifBlank { internalPath }
     val normalizedCurrent = currentPath.trimEnd('/')
     val currentSelected = normalizedCurrent in selectedPaths
-    val canGoUp = normalizedCurrent != "/storage" && normalizedCurrent.contains('/') && normalizedCurrent != "/"
-
-    LaunchedEffect(Unit) {
-        if (listing.dirs.isEmpty() && !isLoading) {
-            onNavigate(internalPath.ifBlank { "/storage/emulated/0" })
-        }
-    }
+    val topBoundaries = remember { setOf("/storage", "/mnt", "/data/media", "/") }
+    val canGoUp = normalizedCurrent !in topBoundaries && normalizedCurrent.contains('/')
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -490,7 +516,12 @@ private fun FolderPickerDialog(
                     ) {
                         IconButton(
                             onClick = {
-                                val parent = normalizedCurrent.substringBeforeLast('/').ifEmpty { "/storage" }
+                                val rawParent = normalizedCurrent.substringBeforeLast('/').ifEmpty { "/storage" }
+                                val parent = if (rawParent == "/" || rawParent == "/data") {
+                                    internalPath.ifBlank { "/storage/emulated/0" }
+                                } else {
+                                    rawParent
+                                }
                                 onNavigate(parent)
                             },
                             enabled = canGoUp && !isLoading,
