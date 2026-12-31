@@ -4,7 +4,7 @@
 
 It provides a native control interface for deploying and maintaining the Samba runtime, configuring shares and credentials, monitoring services, reviewing logs, and mirroring or capturing the device screen.
 
-[![Build Android APK](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml)
+[![Build Android APK](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml/badge.svg?branch=main)](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml?query=branch%3Amain)
 [![Latest release](https://img.shields.io/github/v/release/Tonight37/Apk)](https://github.com/Tonight37/Apk/releases/latest)
 
 ## Features
