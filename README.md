@@ -1,42 +1,96 @@
 # RootSMB
 
-**RootSMB** is a Kotlin and Jetpack Compose Android app for managing a root-accessible SMB/NAS server on a rooted device.
+**RootSMB** is a Kotlin and Jetpack Compose Android app for running and managing a Samba/NAS server on a rooted Android device. It combines a native control panel with a standalone Alpine runtime or legacy Termux integration, a browser file interface, a remote admin interface, and wireless screen tools.
 
-It provides a native control interface for deploying and maintaining the Samba runtime, configuring shares and credentials, monitoring services, reviewing logs, and mirroring or capturing the device screen.
-
-[![Build Android APK](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml/badge.svg?branch=main)](https://github.com/Tonight37/Apk/actions/workflows/build-apk.yml?query=branch%3Amain)
-[![Latest release](https://img.shields.io/github/v/release/Tonight37/Apk)](https://github.com/Tonight37/Apk/releases/latest)
+[![Build Android APK](https://github.com/Tonight37/RootSMB/actions/workflows/build-apk.yml/badge.svg?branch=main)](https://github.com/Tonight37/RootSMB/actions/workflows/build-apk.yml)
+[![Latest release](https://img.shields.io/github/v/release/Tonight37/RootSMB)](https://github.com/Tonight37/RootSMB/releases/latest)
 
 ## Features
 
-- **Standalone or Termux runtime** — use a bundled Alpine-based runtime without Termux, or manage an existing Termux installation.
-- **SMB service control** — start, stop, restart, and monitor Samba from the dashboard.
-- **Web and admin interfaces** — manage the local file browser and additional users through the bundled web services.
-- **Visual configuration** — edit SMB credentials, shares, network settings, protocol versions, and service ports.
-- **Script editor** — validate, import, export, deploy, or pull the server script.
-- **Snapshots** — automatically retain restore points before updates and imports.
-- **Live console** — run supported server commands or root commands with output filtering and command history.
-- **Boot autostart** — optionally start SMB, web, admin, and keep-alive services after a reboot.
-- **Wake-lock management** — keep the server responsive by controlling app and kernel wake locks.
-- **Wireless screen tools** — configure ADB-over-TCP, mirror the screen, capture snapshots, and record clips.
-- **Runtime diagnostics** — view root, storage, network, service, and standalone-runtime status.
+### Server and storage
+
+- Start, stop, restart, and monitor Samba, the web file server, and the admin server.
+- Configure SMB server name, login, password, share name, share path, SD-card share, protocol version, and service ports.
+- Connect through SMB or browse and manage files from a browser on the local network.
+- Use one of three web backends:
+  - **FileBrowser Quantum** for the modern web interface
+  - **Classic File Browser**
+  - **miniserve** as a lightweight fallback
+- Create, edit, and remove additional web users and synchronize their access with the server configuration.
+- View SMB connections and web-page activity, including the latest request activity.
+- Run server commands and receive filtered console output with command history.
+- Inspect root, storage, network, process, service, wake-lock, and runtime diagnostics.
+
+### Browser-playable movie conversion
+
+RootSMB can find movies that browsers may not understand and make web-compatible copies without changing the originals.
+
+- Scan an internal-storage, SD-card, or other mounted folder for supported movie formats.
+- Detect container and codec compatibility using `ffprobe`, including video codec, audio codec, pixel format, profile, wrapper, and duration.
+- Create a neighboring `*.web.mp4` copy for direct browser playback.
+- Automatically choose the cheapest effective fix:
+  - **Re-wrap** when the picture and sound are already compatible but the container is not.
+  - **Fix sound** when compatible H.264 video is paired with unsupported audio such as DTS or Dolby formats.
+  - **Full re-encode** when the video codec or pixel format is not broadly browser-compatible.
+- Preserve source files; web copies are added beside the original movie.
+- Show scan progress, conversion progress, status, and errors.
+- Select or convert movies from the bundled admin page's Movies tab.
+- Stop a running conversion job or inspect it through the `smb movies` commands.
+
+Supported source extensions include MKV, MP4, M4V, MOV, AVI, WMV, FLV, TS/M2TS/MTS, MPG/MPEG, VOB, WebM, 3GP, DivX/ASF, and OGV. The intended browser baseline is H.264/YUV420p video with AAC or MP3 audio inside MP4.
+
+```bash
+smb movies setup
+smb movies check /storage/emulated/0/Movies
+smb movies convert /storage/emulated/0/Movies
+smb movies status
+smb movies stop
+```
+
+The standalone runtime installs the required ffmpeg tools when using **Movies Setup** or `smb movies setup`.
+
+### Wireless screen tools
+
+- Enable ADB over TCP and start a wireless screen session.
+- Mirror the screen through a browser or open the included viewer.
+- Capture PNG snapshots and record MP4 clips.
+- Save screenshots and recordings to `Pictures/RootSMB` and `Movies/RootSMB`.
+- Stream with hardware H.264, WebCodecs/MSE fragmented MP4, or GPU JPEG fallback.
+- Choose screen, camera, or isolated virtual-display sources where supported.
+- Configure resolution, frame rate, bitrate, codec, transport, and source.
+- Optionally turn off the physical display, show touch gestures, or keep the device awake.
+- Detect Android API support and available encoder capabilities.
+
+### Runtime and maintenance
+
+- Run with a bundled architecture-specific Alpine root filesystem without requiring Termux.
+- Continue to support legacy Termux installations and preserve configuration when deploying updated scripts.
+- Deploy and update the bundled `smb` script.
+- Install or update the standalone runtime and selected web backend.
+- Save automatic snapshots before updates and imports, with restore support.
+- Edit, validate, import, export, deploy, or pull server scripts.
+- Enable automatic startup for SMB, web, admin, and keep-alive services after reboot.
+- Manage app and kernel wake locks.
+- Update FileBrowser Quantum while retaining the previous backend if an update fails.
+- Provide live log views for SMB, web, admin, and installation activity.
 
 ## Requirements
 
-- An Android device with a compatible root implementation:
+- A compatible rooted Android device:
   - Magisk
   - KernelSU
   - APatch
 - Root granted to RootSMB
 - Android 7.0 or newer (`minSdk 24`)
-- A local network connection for SMB and web access
+- A local network connection for SMB and browser access
+- FFmpeg tools for movie conversion, installed through **Movies Setup** or `smb movies setup`
 
 > [!WARNING]
-> This app performs root-level service and system configuration. Grant root access and enable network services only on devices you control. Use a strong SMB password and keep the device and local network trusted.
+> RootSMB performs root-level service and system configuration. Grant root access and enable network services only on devices you control. Use strong credentials, keep the device and LAN trusted, and do not expose RootSMB to public or untrusted networks.
 
 ## Download
 
-Download the latest APK from the [GitHub Releases page](https://github.com/Tonight37/Apk/releases/latest).
+Download the latest APK from the [GitHub Releases page](https://github.com/Tonight37/RootSMB/releases/latest).
 
 The build workflow produces a debug APK. Android may require enabling installation from the selected browser or file manager.
 
@@ -44,11 +98,10 @@ The build workflow produces a debug APK. Android may require enabling installati
 
 1. Install and open RootSMB.
 2. Grant root access when prompted.
-3. Open **Config** and set the server name, login, password, share, and ports.
-4. Review the SMB protocol and network settings.
-5. Use **Deploy** or **Install Runtime** to prepare the standalone Alpine runtime or Termux environment.
-6. Start the services from the **Control** dashboard.
-7. Connect to the displayed SMB address, web page, or admin page on the local network.
+3. Open **Config** and set the server name, login, password, share, web/admin ports, and protocol settings.
+4. Use **Deploy** or **Install Runtime** to prepare the standalone Alpine runtime or legacy Termux environment.
+5. Start SMB, web, and admin services from **Control**.
+6. Connect to the displayed SMB address, file-browser URL, or admin URL on the local network.
 
 The standalone runtime does not require Termux. Legacy Termux mode remains available for devices already using Termux.
 
@@ -56,13 +109,13 @@ The standalone runtime does not require Termux. Legacy Termux mode remains avail
 
 ### Standalone Alpine
 
-RootSMB can bootstrap a bundled Alpine minirootfs and install the required Samba and supporting components directly under a standalone prefix.
+RootSMB can install a bundled Alpine minirootfs and the required Samba and supporting components under a standalone prefix.
 
 This is the recommended mode for a self-contained setup.
 
 ### Legacy Termux
 
-Legacy mode installs and manages the server script in a Termux prefix. The script and runtime must remain compatible with the installed Termux environment.
+Legacy mode manages the server script from a Termux prefix. The script and runtime must remain compatible with the installed Termux environment.
 
 Use the runtime selector in the app to switch modes. Existing configuration values are preserved when an updated bundled script is deployed.
 
@@ -79,6 +132,9 @@ smb logs
 smb doctor
 smb passwd
 smb autostart on
+smb movies setup
+smb movies check /storage/emulated/0/Movies
+smb movies convert /storage/emulated/0/Movies
 ```
 
 Exact command availability depends on the deployed runtime and script version.
@@ -124,8 +180,8 @@ Run Android instrumentation tests where a compatible emulator or device is conne
 
 ```text
 app/src/main/java/com/example/
-├── data/       Repository, root engine, models, and script parsing
-├── remote/     Screen capture and streaming support
+├── data/       Configuration, repositories, root engine, models, and script parsing
+├── remote/     Screen capture, streaming, and fragmented MP4 muxing
 ├── service/    Boot receiver and foreground keep-alive service
 └── ui/         Jetpack Compose screens, components, and state
 
@@ -134,21 +190,22 @@ app/src/main/assets/
 └── smb_script.sh
 ```
 
-## Security notes
+## Security
 
-- RootSMB exposes network services and may expose device storage through SMB.
+- RootSMB exposes network services and may expose device storage through SMB and the web interface.
 - Change the default credentials before use.
 - Prefer a private or trusted local network.
 - Review service ports and configured share paths before starting the server.
-- Scripts with destructive commands can be blocked by the app's confirmation and validation logic, but root access should always be treated as full device access.
-- The app is intended for personal devices and controlled LAN environments, not for public or untrusted networks.
+- The app blocks or confirms destructive commands in many workflows, but root access should always be treated as full device access.
+- Movie conversion creates copies beside originals and does not intentionally modify or delete source media.
+- RootSMB is intended for personal devices and controlled LAN environments, not public or untrusted networks.
 
 ## Contributing
 
 Bug reports and focused improvements are welcome. Before submitting a change:
 
-1. Preserve existing standalone and legacy-Termux behavior.
-2. Add or update tests for state, parser, or root-engine changes.
+1. Preserve standalone and legacy-Termux behavior.
+2. Add or update tests for state, parser, and root-engine changes.
 3. Run the relevant Gradle checks.
 4. Avoid committing credentials, signing keys, or local SDK configuration.
 
