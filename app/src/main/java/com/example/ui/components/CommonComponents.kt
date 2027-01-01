@@ -36,11 +36,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -59,59 +62,68 @@ fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
     val base = MaterialTheme.colorScheme.background
-    val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (darkTheme) 0.045f else 0.032f)
+    val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (darkTheme) 0.048f else 0.034f)
+    val topAlpha = if (darkTheme) 0.15f else 0.085f
+    val sideAlpha = if (darkTheme) 0.11f else 0.065f
     return this
         .background(base)
-        .drawBehind {
-            val topAlpha = if (darkTheme) 0.14f else 0.08f
-            val sideAlpha = if (darkTheme) 0.10f else 0.06f
-            val r1 = size.maxDimension * 0.62f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(primary.copy(alpha = topAlpha), Color.Transparent),
-                    center = Offset(size.width * 0.12f, -size.height * 0.04f),
-                    radius = r1,
-                ),
+        .drawWithCache {
+            val w = size.width
+            val h = size.height
+            val maxDim = size.maxDimension
+            val c1 = Offset(w * 0.12f, -h * 0.04f)
+            val r1 = maxDim * 0.62f
+            val b1 = Brush.radialGradient(
+                colors = listOf(primary.copy(alpha = topAlpha), Color.Transparent),
+                center = c1,
                 radius = r1,
-                center = Offset(size.width * 0.12f, -size.height * 0.04f),
             )
-            val r2 = size.maxDimension * 0.56f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(secondary.copy(alpha = sideAlpha), Color.Transparent),
-                    center = Offset(size.width * 0.96f, size.height * 0.28f),
-                    radius = r2,
-                ),
+            val c2 = Offset(w * 0.96f, h * 0.28f)
+            val r2 = maxDim * 0.56f
+            val b2 = Brush.radialGradient(
+                colors = listOf(secondary.copy(alpha = sideAlpha), Color.Transparent),
+                center = c2,
                 radius = r2,
-                center = Offset(size.width * 0.96f, size.height * 0.28f),
             )
-            // Subtle bottom-left depth bloom
-            val r3 = size.maxDimension * 0.52f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(primary.copy(alpha = topAlpha * 0.5f), Color.Transparent),
-                    center = Offset(size.width * 0.1f, size.height * 0.98f),
-                    radius = r3,
-                ),
+            val c3 = Offset(w * 0.1f, h * 0.98f)
+            val r3 = maxDim * 0.52f
+            val b3 = Brush.radialGradient(
+                colors = listOf(primary.copy(alpha = topAlpha * 0.5f), Color.Transparent),
+                center = c3,
                 radius = r3,
-                center = Offset(size.width * 0.1f, size.height * 0.98f),
             )
-            // Architectural dot matrix matching the Admin Console backdrop
+            // Compute the architectural dot matrix once per size and render in one GPU drawPoints call.
             val step = 24.dp.toPx()
-            val dotRadius = 1.dp.toPx()
-            if (step > 0f && size.width > 0f && size.height > 0f) {
-                var y = step * 0.5f
-                while (y < size.height) {
-                    var x = step * 0.5f
-                    while (x < size.width) {
-                        drawCircle(
-                            color = gridColor,
-                            radius = dotRadius,
-                            center = Offset(x, y),
-                        )
-                        x += step
+            val dotStroke = 2.dp.toPx()
+            val dots = if (step > 0f && w > 0f && h > 0f) {
+                val cols = ((w - step * 0.5f) / step).toInt().coerceAtLeast(0) + 1
+                val rows = ((h - step * 0.5f) / step).toInt().coerceAtLeast(0) + 1
+                ArrayList<Offset>(cols * rows).apply {
+                    var y = step * 0.5f
+                    while (y < h) {
+                        var x = step * 0.5f
+                        while (x < w) {
+                            add(Offset(x, y))
+                            x += step
+                        }
+                        y += step
                     }
-                    y += step
+                }
+            } else {
+                emptyList()
+            }
+            onDrawBehind {
+                drawCircle(brush = b1, radius = r1, center = c1)
+                drawCircle(brush = b2, radius = r2, center = c2)
+                drawCircle(brush = b3, radius = r3, center = c3)
+                if (dots.isNotEmpty()) {
+                    drawPoints(
+                        points = dots,
+                        pointMode = PointMode.Points,
+                        color = gridColor,
+                        strokeWidth = dotStroke,
+                        cap = StrokeCap.Round,
+                    )
                 }
             }
         }
@@ -151,12 +163,13 @@ fun PulseStatusDot(
             Box(
                 modifier = Modifier
                     .size(size)
-                    .drawBehind {
-                        drawCircle(
-                            color = color.copy(alpha = haloAlpha),
-                            radius = (this.size.minDimension / 2f) * haloScale,
-                        )
-                    },
+                    .graphicsLayer {
+                        scaleX = haloScale
+                        scaleY = haloScale
+                        alpha = haloAlpha
+                    }
+                    .clip(CircleShape)
+                    .background(color),
             )
             Box(
                 modifier = Modifier
@@ -206,58 +219,62 @@ fun GlowHeroSurface(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .drawBehind {
-                    // Subtle vertical gradient depth sheen
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(surfaceTop, Color.Transparent),
-                            startY = 0f,
-                            endY = size.height * 0.55f,
-                        ),
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val maxDim = size.maxDimension
+                    val topSheen = Brush.verticalGradient(
+                        colors = listOf(surfaceTop, Color.Transparent),
+                        startY = 0f,
+                        endY = h * 0.55f,
                     )
-                    val primaryRadius = size.maxDimension * 0.85f
-                    drawCircle(
-                        brush = Brush.radialGradient(
+                    val primaryRadius = maxDim * 0.85f
+                    val primaryCenter = Offset(w * 0.1f, -h * 0.08f)
+                    val primaryBrush = Brush.radialGradient(
+                        colors = listOf(
+                            glowColor.copy(alpha = 0.26f),
+                            glowColor.copy(alpha = 0.08f),
+                            Color.Transparent,
+                        ),
+                        center = primaryCenter,
+                        radius = primaryRadius,
+                    )
+                    val hasTrail = secondaryGlow != Color.Transparent
+                    val trailRadius = maxDim * 0.58f
+                    val trailCenter = Offset(w * 0.96f, h * 0.96f)
+                    val trailBrush = if (hasTrail) {
+                        Brush.radialGradient(
                             colors = listOf(
-                                glowColor.copy(alpha = 0.25f),
-                                glowColor.copy(alpha = 0.08f),
+                                secondaryGlow.copy(alpha = 0.13f),
                                 Color.Transparent,
                             ),
-                            center = Offset(size.width * 0.1f, -size.height * 0.08f),
-                            radius = primaryRadius,
-                        ),
-                        radius = primaryRadius,
-                        center = Offset(size.width * 0.1f, -size.height * 0.08f),
-                    )
-                    if (secondaryGlow != Color.Transparent) {
-                        val trailRadius = size.maxDimension * 0.58f
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    secondaryGlow.copy(alpha = 0.12f),
-                                    Color.Transparent,
-                                ),
-                                center = Offset(size.width * 0.96f, size.height * 0.96f),
-                                radius = trailRadius,
-                            ),
+                            center = trailCenter,
                             radius = trailRadius,
-                            center = Offset(size.width * 0.96f, size.height * 0.96f),
+                        )
+                    } else null
+                    val edgeBrush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.18f),
+                            glowColor.copy(alpha = 0.26f),
+                            Color.Transparent,
+                        ),
+                    )
+                    val edgeStart = Offset(w * 0.06f, 1f)
+                    val edgeEnd = Offset(w * 0.94f, 1f)
+                    onDrawBehind {
+                        drawRect(brush = topSheen)
+                        drawCircle(brush = primaryBrush, radius = primaryRadius, center = primaryCenter)
+                        if (trailBrush != null) {
+                            drawCircle(brush = trailBrush, radius = trailRadius, center = trailCenter)
+                        }
+                        drawLine(
+                            brush = edgeBrush,
+                            start = edgeStart,
+                            end = edgeEnd,
+                            strokeWidth = 1.6f,
                         )
                     }
-                    // Machined top-edge specular sheen
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color.White.copy(alpha = 0.16f),
-                                glowColor.copy(alpha = 0.22f),
-                                Color.Transparent,
-                            ),
-                        ),
-                        start = Offset(size.width * 0.06f, 1f),
-                        end = Offset(size.width * 0.94f, 1f),
-                        strokeWidth = 1.6f,
-                    )
                 },
             content = content,
         )

@@ -189,6 +189,7 @@ fun UsersScreen(
                             val totalUsers = snapshot.users.size
                             val activeUsers = snapshot.users.count { !it.disabled }
                             val disabledUsers = totalUsers - activeUsers
+                            val pendingSyncUsers = snapshot.users.count { !it.disabled && it.webHasLogin == false }
                             val webOkUsers = snapshot.users.count { !it.disabled && it.webHasLogin != false && it.webKind != "none" }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -202,7 +203,12 @@ fun UsersScreen(
                                     if (disabledUsers > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     Modifier.weight(1f),
                                 )
-                                UserKpiTile("Web OK", "$webOkUsers", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                                UserKpiTile(
+                                    if (pendingSyncUsers > 0) "Sync!" else "Web OK",
+                                    if (pendingSyncUsers > 0) "$pendingSyncUsers" else "$webOkUsers",
+                                    if (pendingSyncUsers > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                    Modifier.weight(1f),
+                                )
                             }
                         }
 

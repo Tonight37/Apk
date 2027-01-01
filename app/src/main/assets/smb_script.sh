@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v50) -- Standalone Alpine + Termux
-# smb-rev: 5000
+# A30s file server manager (v55) -- Standalone Alpine + Termux
+# smb-rev: 5500
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -6445,15 +6445,15 @@ def proc_exists(name):
 
 def qb_stop(s):
     kill_name("fbquantum")
-    for _ in range(24):
+    for _ in range(40):
         if not qb_up(s) and not proc_exists("fbquantum"):
             return
-        time.sleep(0.25)
+        time.sleep(0.15)
     kill_name("fbquantum", signal.SIGKILL)
-    for _ in range(12):
+    for _ in range(20):
         if not qb_up(s) and not proc_exists("fbquantum"):
             return
-        time.sleep(0.25)
+        time.sleep(0.15)
     raise FBError("couldn't stop the web page for a moment to change its users")
 
 
@@ -6474,8 +6474,8 @@ def qb_spawn(s, cfgfile, level, truncate):
             f.write("-500")
     except OSError:
         pass
-    for _ in range(int(s.get("wait", 90)) * 4):
-        time.sleep(0.25)
+    for _ in range(int(s.get("wait", 90)) * 5):
+        time.sleep(0.2)
         if p.poll() is not None:
             return False
         if qb_up(s):
@@ -6525,11 +6525,11 @@ def qb_run(s, sources, users, fresh=False):
         if not up:
             raise FBError("FileBrowser Quantum wouldn't start (smb logs web)")
         tok = None
-        for _ in range(20):
+        for _ in range(50):
             tok = qb_login(s, QB_API_USER, s["api_pass"])
             if tok:
                 break
-            time.sleep(0.5)
+            time.sleep(0.2)
         if not tok:
             raise FBError("FileBrowser Quantum is running but its internal login was refused (smb logs web)")
         for i, u in enumerate(users):
@@ -6552,11 +6552,14 @@ def qb_run(s, sources, users, fresh=False):
             notes.append("couldn't read back Quantum's users to confirm their permissions")
         else:
             bad = [b for b in qb_check(have, users) if b[1] != "missing"]
+            fixed = False
             for u in users:
                 kinds = [k for n, k in bad if n == u["name"]]
                 if kinds:
                     qb_fix(s, tok, u, kinds, have=have)
-            bad = [b for b in qb_check(qb_list_users(s, tok) or {}, users) if b[1] != "missing"]
+                    fixed = True
+            if fixed:
+                bad = [b for b in qb_check(qb_list_users(s, tok) or {}, users) if b[1] != "missing"]
             if (users[0]["name"], "admin") in bad:
                 if qb_promote(s, users[0]["name"], cfgfile, level):
                     tok = qb_login(s, QB_API_USER, s["api_pass"]) or tok
@@ -6811,15 +6814,15 @@ def ms_auth_entries(s):
 
 def ms_stop(s):
     kill_name("miniserve")
-    for _ in range(24):
+    for _ in range(40):
         if not ms_up(s) and not proc_exists("miniserve"):
             return
-        time.sleep(0.25)
+        time.sleep(0.15)
     kill_name("miniserve", signal.SIGKILL)
-    for _ in range(12):
+    for _ in range(20):
         if not ms_up(s) and not proc_exists("miniserve"):
             return
-        time.sleep(0.25)
+        time.sleep(0.15)
     raise FBError("couldn't stop miniserve to update its users")
 
 
@@ -6847,13 +6850,13 @@ def ms_run(s, entries):
                 f.write("-500")
         except OSError:
             pass
-        for _ in range(40):
+        for _ in range(66):
             if p.poll() is not None:
                 raise FBError("miniserve exited early (check: smb logs web)")
             if ms_up(s):
                 write_atomic(MS_FP, fp, 0o600)
                 return
-            time.sleep(0.25)
+            time.sleep(0.15)
         p.kill()
         raise FBError("miniserve didn't start on port %s (check: smb logs web)" % s.get("port", 8080))
 
@@ -7592,8 +7595,8 @@ PAGE = r"""<!doctype html><html lang=en data-theme=dark data-accent=green><head>
 <title>RootSMB</title>
 <script>try{var _t=localStorage.getItem('a30s_theme')||'dark',_a=localStorage.getItem('a30s_accent')||'green',_d=_t==='dark'||(_t==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.dataset.theme=_d?'dark':'light';document.documentElement.dataset.accent=_a}catch(e){}</script>
 <style>
-:root{--acrgb:4,120,87;--ac:rgb(var(--acrgb));--ac2rgb:2,132,199;--on-ac:#ffffff;--ac-tx:rgb(var(--acrgb));--bg:#eef3f8;--bg-mesh:radial-gradient(60% 45% at 8% -5%,rgba(var(--acrgb),.12),transparent 70%),radial-gradient(50% 42% at 96% 12%,rgba(var(--ac2rgb),.10),transparent 70%),radial-gradient(45% 40% at 50% 105%,rgba(var(--acrgb),.06),transparent 70%),radial-gradient(rgba(15,23,42,.055) 1px,transparent 1px);--hdr:rgba(238,243,248,.82);--card:rgba(255,255,255,.92);--card-solid:#ffffff;--tx:#09111e;--mut:#4f6279;--ln:rgba(15,23,42,.09);--ln-hi:rgba(15,23,42,.16);--chip:rgba(226,232,240,.72);--ok:#047857;--okbg:#d1fae5;--okrgb:4,120,87;--bad:#e11d48;--badbg:#ffe4e6;--warn:#b45309;--warnbg:#fef3c7;--sh:0 1px 2px rgba(15,23,42,.04),0 10px 28px -10px rgba(15,23,42,.10),inset 0 1px 0 rgba(255,255,255,.9);--sh-lg:0 22px 54px -16px rgba(15,23,42,.18),inset 0 1px 0 rgba(255,255,255,.92);--nav-bg:rgba(255,255,255,.88);--nav-sh:0 12px 32px -6px rgba(15,23,42,.16),0 1px 0 rgba(255,255,255,.85) inset;color-scheme:light}
-:root[data-theme=dark]{--acrgb:16,217,142;--ac2rgb:45,212,247;--on-ac:#021f15;--ac-tx:rgb(var(--acrgb));--bg:#05080d;--bg-mesh:radial-gradient(62% 48% at 10% -6%,rgba(var(--acrgb),.15),transparent 68%),radial-gradient(52% 44% at 96% 18%,rgba(var(--ac2rgb),.12),transparent 68%),radial-gradient(48% 42% at 22% 104%,rgba(var(--acrgb),.08),transparent 68%),radial-gradient(rgba(148,163,184,.085) 1px,transparent 1px);--hdr:rgba(5,8,13,.80);--card:rgba(12,18,28,.88);--card-solid:#0c121c;--tx:#f1f5fa;--mut:#92a7bf;--ln:rgba(148,163,184,.14);--ln-hi:rgba(148,163,184,.25);--chip:rgba(25,37,56,.82);--ok:#34eba5;--okbg:rgba(16,217,142,.15);--okrgb:16,217,142;--bad:#ff6b7f;--badbg:rgba(255,92,114,.15);--warn:#fbbf24;--warnbg:rgba(251,191,36,.15);--sh:0 1px 0 rgba(255,255,255,.05) inset,0 14px 36px -14px rgba(0,0,0,.64);--sh-lg:0 26px 64px -18px rgba(0,0,0,.80),inset 0 1px 0 rgba(255,255,255,.08);--nav-bg:rgba(10,15,24,.90);--nav-sh:0 18px 42px -10px rgba(0,0,0,.74),inset 0 1px 0 rgba(255,255,255,.07);color-scheme:dark}
+:root{--acrgb:4,120,87;--ac:rgb(var(--acrgb));--ac2rgb:2,132,199;--on-ac:#ffffff;--ac-tx:rgb(var(--acrgb));--bg:#edf2f7;--bg-mesh:radial-gradient(60% 45% at 8% -5%,rgba(var(--acrgb),.13),transparent 70%),radial-gradient(50% 42% at 96% 12%,rgba(var(--ac2rgb),.11),transparent 70%),radial-gradient(45% 40% at 50% 105%,rgba(var(--acrgb),.06),transparent 70%),radial-gradient(rgba(15,23,42,.055) 1px,transparent 1px);--hdr:rgba(237,242,247,.88);--card:rgba(255,255,255,.97);--card-solid:#ffffff;--tx:#09111e;--mut:#4c5f76;--ln:rgba(15,23,42,.09);--ln-hi:rgba(15,23,42,.17);--chip:rgba(226,232,240,.78);--ok:#047857;--okbg:#d1fae5;--okrgb:4,120,87;--bad:#e11d48;--badbg:#ffe4e6;--warn:#b45309;--warnbg:#fef3c7;--sh:0 1px 2px rgba(15,23,42,.04),0 10px 26px -12px rgba(15,23,42,.11),inset 0 1px 0 rgba(255,255,255,.95);--sh-lg:0 22px 54px -16px rgba(15,23,42,.20),inset 0 1px 0 rgba(255,255,255,.95);--nav-bg:rgba(255,255,255,.92);--nav-sh:0 12px 32px -6px rgba(15,23,42,.16),0 1px 0 rgba(255,255,255,.9) inset;color-scheme:light}
+:root[data-theme=dark]{--acrgb:16,217,142;--ac2rgb:45,212,247;--on-ac:#021f15;--ac-tx:rgb(var(--acrgb));--bg:#05080d;--bg-mesh:radial-gradient(62% 48% at 10% -6%,rgba(var(--acrgb),.15),transparent 68%),radial-gradient(52% 44% at 96% 18%,rgba(var(--ac2rgb),.12),transparent 68%),radial-gradient(48% 42% at 22% 104%,rgba(var(--acrgb),.08),transparent 68%),radial-gradient(rgba(148,163,184,.085) 1px,transparent 1px);--hdr:rgba(5,8,13,.86);--card:rgba(13,20,32,.96);--card-solid:#0d1420;--tx:#f1f5fa;--mut:#92a7bf;--ln:rgba(148,163,184,.14);--ln-hi:rgba(148,163,184,.26);--chip:rgba(24,36,54,.86);--ok:#34eba5;--okbg:rgba(16,217,142,.15);--okrgb:16,217,142;--bad:#ff6b7f;--badbg:rgba(255,92,114,.15);--warn:#fbbf24;--warnbg:rgba(251,191,36,.15);--sh:0 1px 0 rgba(255,255,255,.05) inset,0 12px 32px -14px rgba(0,0,0,.64);--sh-lg:0 26px 64px -18px rgba(0,0,0,.80),inset 0 1px 0 rgba(255,255,255,.08);--nav-bg:rgba(10,15,24,.92);--nav-sh:0 18px 42px -10px rgba(0,0,0,.76),inset 0 1px 0 rgba(255,255,255,.07);color-scheme:dark}
 :root[data-accent=blue]{--acrgb:37,99,235;--ac2rgb:14,165,233;--on-ac:#ffffff;--ac-tx:rgb(var(--acrgb))}
 :root[data-theme=dark][data-accent=blue]{--acrgb:59,130,246;--ac2rgb:45,212,247;--on-ac:#04152d;--ac-tx:#60a5fa}
 :root[data-accent=green]{--acrgb:4,120,87;--ac2rgb:2,132,199;--on-ac:#ffffff;--ac-tx:rgb(var(--acrgb))}
@@ -7606,7 +7609,8 @@ PAGE = r"""<!doctype html><html lang=en data-theme=dark data-accent=green><head>
 :root[data-theme=dark][data-accent=pink]{--acrgb:236,72,153;--ac2rgb:168,85,247;--on-ac:#2c061b;--ac-tx:#f472b6}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
-body{margin:0;min-height:100vh;background-color:var(--bg);background-image:var(--bg-mesh);background-size:auto,auto,auto,24px 24px;background-attachment:fixed;color:var(--tx);font:15.5px/1.48 "Plus Jakarta Sans","Inter","SF Pro Text","Segoe UI Variable",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;overflow-x:hidden}
+body{margin:0;min-height:100vh;background-color:var(--bg);color:var(--tx);font:15.5px/1.48 "Plus Jakarta Sans","Inter","SF Pro Text","Segoe UI Variable",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background-image:var(--bg-mesh);background-size:auto,auto,auto,24px 24px;transform:translateZ(0);contain:strict}
 :focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--ln-hi);border-radius:999px}::-webkit-scrollbar-thumb:hover{background:rgba(var(--acrgb),.48)}
 .wrap{max-width:780px;margin:0 auto;padding:0 14px calc(112px + env(safe-area-inset-bottom))}
@@ -7629,15 +7633,15 @@ a.chip:hover{border-color:rgba(var(--acrgb),.55);transform:translateY(-1px)}
 .chip.ac{background:rgba(var(--acrgb),.14);color:var(--ac-tx);border-color:rgba(var(--acrgb),.34)}
 .chip.info{background:rgba(var(--ac2rgb),.14);color:rgb(var(--ac2rgb));border-color:rgba(var(--ac2rgb),.32)}
 .sacts{display:flex;align-items:center;gap:6px;flex:none;flex-wrap:wrap}
-.card{position:relative;background:var(--card);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);border:1px solid var(--ln);border-radius:20px;padding:18px;margin:0 0 13px;box-shadow:var(--sh);contain:layout style;transition:border-color .2s ease,transform .16s ease}
-.card::before{content:"";position:absolute;left:18px;right:18px;top:0;height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.14),rgba(var(--acrgb),.22),transparent);pointer-events:none;border-radius:999px}
+.card{position:relative;background:var(--card);border:1px solid var(--ln);border-radius:20px;padding:18px;margin:0 0 13px;box-shadow:var(--sh);contain:layout style;transition:border-color .18s ease,transform .15s ease}
+.card::before{content:"";position:absolute;left:18px;right:18px;top:0;height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.18),rgba(var(--acrgb),.26),transparent);pointer-events:none;border-radius:999px}
 :root[data-theme=light] .card::before{background:linear-gradient(90deg,transparent,rgba(255,255,255,.95),transparent)}
-.card:hover{border-color:var(--ln-hi)}
-#app.anim .card{animation:rise .26s cubic-bezier(.22,1,.36,1) both}
-#app.anim .card:nth-child(2){animation-delay:.03s}#app.anim .card:nth-child(3){animation-delay:.06s}#app.anim .card:nth-child(4){animation-delay:.09s}#app.anim .card:nth-child(5){animation-delay:.12s}
-.card.off{opacity:.62}
-@keyframes rise{from{opacity:0;transform:translateY(8px) scale(.992)}to{opacity:1;transform:none}}
-@keyframes pulseGlow{0%,100%{box-shadow:0 0 0 4px rgba(var(--okrgb),.22)}50%{box-shadow:0 0 0 8px rgba(var(--okrgb),0)}}
+.card:hover{border-color:rgba(var(--acrgb),.28)}
+#app.anim .card{animation:rise .22s cubic-bezier(.22,1,.36,1) both}
+#app.anim .card:nth-child(2){animation-delay:.02s}#app.anim .card:nth-child(3){animation-delay:.04s}#app.anim .card:nth-child(4){animation-delay:.06s}#app.anim .card:nth-child(5){animation-delay:.08s}
+.card.off{opacity:.64}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes dotPing{0%{transform:scale(.62);opacity:.68}100%{transform:scale(1.62);opacity:0}}
 .row{display:flex;align-items:center;gap:12px}
 .av{width:44px;height:44px;border-radius:15px;display:grid;place-items:center;color:#fff;font-weight:800;font-size:17px;flex:none;box-shadow:0 6px 16px -6px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.32);text-shadow:0 1px 2px rgba(0,0,0,.22)}
 .frow{display:flex;align-items:center;gap:11px;padding:11px 6px;margin:0 -6px;border-top:1px solid var(--ln);border-radius:10px;transition:background-color .14s ease}
@@ -7694,7 +7698,7 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:13.5px}li{margin:
 .nav button:active{transform:scale(.94)}
 .nav button.on{color:var(--ac-tx);background:rgba(var(--acrgb),.15);box-shadow:inset 0 0 0 1px rgba(var(--acrgb),.30)}
 .nav.six button{font-size:10px}.nav.seven button,.nav.eight button{font-size:9.5px;min-width:52px;padding:7px 3px}.nav.seven button span,.nav.eight button span{white-space:nowrap}
-.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--mut)}.dot.ok{background:var(--ok);animation:pulseGlow 2.2s ease-in-out infinite}.dot.bad{background:var(--bad);box-shadow:0 0 0 4px var(--badbg)}.dot.warn{background:#f59e0b;box-shadow:0 0 0 4px var(--warnbg)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--mut)}.dot.ok{position:relative;background:var(--ok)}.dot.ok::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:2px solid var(--ok);opacity:0;pointer-events:none;animation:dotPing 2.2s ease-out infinite;will-change:transform,opacity}.dot.bad{background:var(--bad);box-shadow:0 0 0 4px var(--badbg)}.dot.warn{background:#f59e0b;box-shadow:0 0 0 4px var(--warnbg)}
 .hero{display:flex;align-items:center;gap:14px}.ring{width:50px;height:50px;border-radius:16px;display:grid;place-items:center;flex:none;border:1px solid transparent}
 .ring.ok{background:var(--okbg);color:var(--ok);border-color:rgba(var(--okrgb),.32)}.ring.bad{background:var(--badbg);color:var(--bad);border-color:rgba(255,92,114,.34)}.ring.warn{background:var(--warnbg);color:var(--warn);border-color:rgba(251,191,36,.34)}
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -7778,8 +7782,9 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:13.5px}li{margin:
  .nav .brand{display:flex;align-items:center;gap:11px;padding:4px 6px 14px;border-bottom:1px solid var(--ln)}
  .nav .brand .logo{width:36px;height:36px;border-radius:12px;font-size:16px}
  .nav .brand .bt{min-width:0;flex:1}
- .nav .brand .bt b{display:block;font-size:14.5px;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- .nav .brand .bt span{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--mut);margin-top:1px}
+ .nav .brand .bt b{display:flex;align-items:center;gap:6px;font-size:14.5px;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .nav .brand .bt .vtag{font-size:9.5px;font-weight:800;padding:1.5px 6px;border-radius:999px;background:rgba(var(--acrgb),.15);color:var(--ac-tx);border:1px solid rgba(var(--acrgb),.3)}
+ .nav .brand .bt span{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--mut);margin-top:2px}
  .nav .in{flex-direction:column;max-width:none;margin:0;gap:4px;overflow-y:auto;overflow-x:visible;width:100%;flex:1}
  .nav button,.nav.six button,.nav.seven button,.nav.eight button{flex:none;flex-direction:row;justify-content:flex-start;gap:12px;width:100%;padding:11px 13px;border-radius:13px;font-size:14px;min-width:0}
  .nav button.on{box-shadow:inset 3px 0 0 var(--ac),inset 0 0 0 1px rgba(var(--acrgb),.28)}
@@ -7843,7 +7848,7 @@ const CATS=[['all','All','file'],['signin','Sign-ins','in'],['security','Securit
 const CATIC=Object.fromEntries(CATS.map(c=>[c[0],c[2]]));
 let S={tab:'users',_anim:true,users:[],userQ:'',info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:'',busy:false},
  login:false,loginBusy:false,lg:{u:'',p:'',r:false,show:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,wdBusy:false,wsyncBusy:false,acctBusy:false,yesBusy:false,kickBusy:{},userBusy:{},
- _lastConn:'',_lastStatus:'',_lastMv:'',
+ _lastAll:'',_lastConn:'',_lastStatus:'',_lastMv:'',
  acct:{u:'',cur:'',nw:'',rep:'',show:false},log:{cat:'all',q:'',entries:[],total:0,limit:60,summary:null,loaded:false,qt:null}};
 
 S.term={loaded:false,enabled:false,unlocked:false,until:0,wake:null,buttons:[],jobs:[],job:null,root:false,cmd:'',pw:'',epw:'',busy:false,poll:null,tick:null};
@@ -7865,12 +7870,20 @@ function applyTheme(){const t=theme(),d=t==='dark'||(t==='auto'&&window.matchMed
  document.documentElement.dataset.theme=d?'dark':'light';document.documentElement.dataset.accent=accent()}
 async function api(p,b,ms){
  const ac=typeof AbortController!=='undefined'?new AbortController():null;
- const t=ac?setTimeout(()=>ac.abort(),ms||(p.indexOf('/api/screen/')===0?6000:14000)):null;
+ const isLong=/^\/api\/(save|delete|toggle|web-sync|web-signout|service|account|password|movies-|wakelock|term-run)/.test(p);
+ const wait=ms||(p.indexOf('/api/screen/')===0?8000:isLong?90000:22000);
+ let timedOut=false;
+ const t=ac?setTimeout(()=>{timedOut=true;try{ac.abort()}catch(e){}},wait):null;
  let r;
  try{
   const opts=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{};
   if(ac)opts.signal=ac.signal;
   r=await fetch(p,opts);
+ }catch(err){
+  if(timedOut||(err&&err.name==='AbortError')){
+   throw new Error('Request took too long — wait a few seconds and tap Refresh to check if it finished.');
+  }
+  throw err;
  }finally{if(t)clearTimeout(t)}
  let j={};try{j=await r.json()}catch(e){}
  if(r.status===401&&p!=='/api/login'){goLogin('Session expired — please sign in again.');throw new Error('signin')}
@@ -7941,7 +7954,7 @@ async function loadLog(listOnly){
  if(listOnly&&$('#loglist')){$('#loglist').innerHTML=logList()}else render()}
 async function loadAll(bg){
  if(bg&&document.hidden)return;
- try{await Promise.all([loadInfo(),loadUsers()]);if(bg&&(S.confirm||document.hidden||S.tab==='about')){if(S.tab==='about'&&!S.edit&&!S.pick&&!S.confirm)schedulePoll();return}render();if(!bg){loadConn();loadStatus()}}
+ try{await Promise.all([loadInfo(),loadUsers()]);const sig=JSON.stringify([S.info,S.users]);if(bg&&(S.confirm||document.hidden||S.tab==='about'||sig===S._lastAll)){if(!S.edit&&!S.pick&&!S.confirm)schedulePoll();return}S._lastAll=sig;render();if(!bg){loadConn();loadStatus()}}
  catch(e){if(!bg)toast(e.message,true);if(!S.confirm&&!document.hidden)render()}}
 
 /* ---------- pieces ---------- */
@@ -7967,7 +7980,7 @@ function nav(){
  if(i.term&&i.term.enabled)T.push(['term','Terminal','terminal']);
  T.push(['about','About','info']);
  const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
- const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}</b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
+ const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v55')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
  return `<div class="nav ${cls}"><div class=in>`+brand+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
 const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
 
@@ -7992,7 +8005,7 @@ function vUsers(){
  const bar=`<div class=row style="gap:8px;margin-top:4px"><button class="btn big" style="flex:1" data-act=new>${ic('plus')} Add user</button><button class="btn g" style="padding:14px 16px;border-radius:15px" data-act=websync ${S.wsyncBusy?'disabled':''}>${ic('refresh','s')} ${S.wsyncBusy?'Syncing...':'Sync web'}</button></div>`;
  return lock+wban+kpis+main+search+`<div id=userlist>${usersListHtml()}</div>`+bar}
 function userCard(u){
- const n=E(u.name),busy=!!S.userBusy[u.name];
+ const n=E(u.name),busyState=S.userBusy[u.name],busy=!!busyState,deleting=busyState==='del';
  const fl=u.folders.map(f=>`<div class=frow><span class=fi>${ic('folder','s')}</span><div class=grow><div class=fname>${E(pretty(f.path))}</div></div>
  <span class="chip ${f.rw?'ok':''}">${f.rw?'Read &amp; write':'Read only'}</span></div>`).join('')||
  `<div class=frow><span class=fi>${ic('folder','s')}</span><div class="sub grow" style="margin:0">No folders yet - tap Edit to add some.</div></div>`;
@@ -8004,8 +8017,8 @@ function userCard(u){
  <div style="margin-top:10px">${fl}</div>
  <div class=btns><button class="btn sm" data-act=edit data-n="${n}" ${busy?'disabled':''}>${ic('edit','s')} Edit</button>
  <button class="btn sm g" data-act=info data-n="${n}">${ic('link','s')} ${open?'Hide':'How to connect'}</button>
- <button class="btn sm g" data-act=toggle data-n="${n}" ${busy?'disabled':''}>${ic('power','s')} ${busy?'Working...':(u.disabled?'Enable':'Disable')}</button>
- <button class="btn sm danger" data-act=ask data-n="${n}" ${busy?'disabled':''}>${ic('trash','s')} Delete</button></div>${open?connectInfo(u):''}</div>`}
+ <button class="btn sm g" data-act=toggle data-n="${n}" ${busy?'disabled':''}>${ic('power','s')} ${busy&&!deleting?'Working...':(u.disabled?'Enable':'Disable')}</button>
+ <button class="btn sm danger" data-act=ask data-n="${n}" ${busy?'disabled':''}>${ic('trash','s')} ${deleting?'Deleting...':'Delete'}</button></div>${open?connectInfo(u):''}</div>`}
 function connectInfo(u){
  const h=S.info.host,p=S.info.smb_port||445,ps=p===445?'':':'+p;
  if(!u.shares||!u.shares.length)return '<div class=ci><div class=note>Give this user a folder first.</div></div>';
@@ -8069,12 +8082,13 @@ function vConn(){
  <button class="mini bad" data-act=wask data-n="${E(r.name)}">Sign out</button></div></div>`).join('');
  const smbN=c.rows?c.rows.length:0,webN=c.web?c.web.length:null,winM=Math.round((c.web_window||300)/60);
  const kpis=`<div class=kpis style="grid-template-columns:repeat(3,1fr)"><div class="kpi ${smbN?'ok':''}"><div class=kn>${c.rows?smbN:'?'}</div><div class=kl>SMB clients</div></div><div class="kpi ${webN?'ac':''}"><div class=kn>${webN==null?'—':webN}</div><div class=kl>Web visitors</div></div><div class=kpi><div class=kn>${winM}m</div><div class=kl>Window</div></div></div>`;
+ const actbar=`<div class=btns style="margin-top:10px"><button class="btn g sm" data-act=connref>${ic('refresh','s')} Refresh</button></div>`;
  const note='<div class=note>Updates every few seconds. '+(c.web==null?'Web page visitors are listed when FileBrowser Quantum is active (miniserve and classic File Browser do not expose live visitor logs).':'Web page visitors are listed while they are active (a request in the last '+winM+' minutes): the web page has no live connections to count and can only sign everybody out at once.')+'</div>';
- if(c.error)return kpis+`<div class=card><span class="chip bad">Couldn't read the SMB connections</span><div class=sub style="margin-top:8px">${E(c.error)}</div></div>`+web+note;
+ if(c.error)return kpis+`<div class=card><span class="chip bad">Couldn't read the SMB connections</span><div class=sub style="margin-top:8px">${E(c.error)}</div></div>`+web+actbar+note;
  const smb=c.rows.map(r=>`<div class=card><div class=row>${avatar(r.name||'?')}
  <div class=grow><b>${E(r.name)}</b><div class=sub>${E(r.machine)} &middot; ${E(r.protocol||'SMB')}</div></div>
  <button class="mini bad" data-act=kick data-pid="${r.pid}">Disconnect</button></div></div>`).join('');
- return kpis+(smb+web||`<div class=empty><div class=big>${ic('link','l')}</div><b>Nobody is connected</b><div class=sub>Devices using SMB or the web page right now show up here.</div></div>`)+note}
+ return kpis+(smb+web||`<div class=empty><div class=big>${ic('link','l')}</div><b>Nobody is connected</b><div class=sub>Devices using SMB or the web page right now show up here.</div></div>`)+actbar+note}
 
 /* ---------- status ---------- */
 function vStatus(){
@@ -9772,18 +9786,19 @@ const acts={
   if(!e.isNew&&e.pw&&String(e.pw).length<4){e.err='New password must be at least 4 characters (or leave empty to keep it).';render();return}
   e.err='';e.saving=true;render();
   try{const r=await api('/api/save',{name,password:e.pw,folders:e.folders,web:e.web});
-   S.edit=null;await loadUsers();render();toast(r.warning||'Saved',!!r.warning)}
-  catch(x){e.saving=false;e.err=x.message;render();toast(x.message,true)}},
+   S.edit=null;S._lastAll='';await loadUsers();render();toast(r.warning||'Saved',!!r.warning)}
+  catch(x){e.saving=false;e.err=x.message;if(/took too long/i.test(x.message))setTimeout(()=>loadUsers().then(()=>{if(S.tab==='users'&&!S.edit&&!S.pick)render()}).catch(()=>{}),1500);render();toast(x.message,true)}},
  info:d=>{S.open=S.open===d.n?null:d.n;render()},
- toggle:async d=>{if(S.userBusy[d.n])return;const u=S.users.find(x=>x.name===d.n);if(!u)return;S.userBusy[d.n]=true;render();
-  try{const r=await api('/api/toggle',{name:d.n,disabled:!u.disabled});await loadUsers();toast(r.warning||(u.disabled?'Enabled':'Disabled'),!!r.warning)}
-  catch(x){toast(x.message,true)}finally{delete S.userBusy[d.n];render()}},
+ connref:()=>{loadConn(false)},
+ toggle:async d=>{if(S.userBusy[d.n])return;const u=S.users.find(x=>x.name===d.n);if(!u)return;S.userBusy[d.n]='tog';render();
+  try{const r=await api('/api/toggle',{name:d.n,disabled:!u.disabled});S._lastAll='';await loadUsers();toast(r.warning||(u.disabled?'Enabled':'Disabled'),!!r.warning)}
+  catch(x){if(/took too long/i.test(x.message))setTimeout(()=>loadUsers().then(()=>{if(S.tab==='users'&&!S.edit&&!S.pick)render()}).catch(()=>{}),1500);toast(x.message,true)}finally{delete S.userBusy[d.n];render()}},
  ask:d=>{S.confirm={title:'Delete '+d.n+'?',text:'Their login and access are removed and any open connection is dropped. Files are not touched.',label:'Delete',danger:true,fn:'del',arg:d.n};render()},
  logclear:()=>{S.confirm={title:'Clear the log?',text:'All recorded sign-ins, changes and restarts are erased. This cannot be undone.',label:'Clear log',danger:true,fn:'logwipe'};render()},
  noask:()=>{S.confirm=null;render()},
  yes:async()=>{const c=S.confirm;if(!c||S.yesBusy)return;S.yesBusy=true;S.confirm=null;
   try{
-   if(c.fn==='del'){try{const r=await api('/api/delete',{name:c.arg});await loadUsers();render();toast(r.warning||'Deleted',!!r.warning)}catch(x){render();toast(x.message,true)}}
+   if(c.fn==='del'){S.userBusy[c.arg]='del';render();try{const r=await api('/api/delete',{name:c.arg});S._lastAll='';await loadUsers();toast(r.warning||'Deleted',!!r.warning)}catch(x){if(/took too long/i.test(x.message))setTimeout(()=>loadUsers().then(()=>{if(S.tab==='users'&&!S.edit&&!S.pick)render()}).catch(()=>{}),1500);toast(x.message,true)}finally{delete S.userBusy[c.arg];render()}}
    else if(c.fn==='termconfirm'){c.arg.confirm=true;termGo(c.arg)}
    else if(c.fn==='logwipe'){try{await api('/api/log-clear',{});S.log.loaded=false;await loadLog();toast('Log cleared')}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='svcstop'){S.svcBusy[c.arg.id]=true;render();try{await api('/api/service',{id:c.arg.id,act:'stop'});toast((c.arg.id==='smb'?'SMB server':'Web page')+' stopped');S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy[c.arg.id];render()}}
@@ -10825,7 +10840,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v50 --rev 5000" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v55 --rev 5500" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -11228,7 +11243,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v50, rev 5000)."
+        echo "Installed: the  smb  command is now this version (v55, rev 5500)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -11831,7 +11846,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v50 / rev 5000)"
+    echo " RootSMB Doctor  (v55 / rev 5500)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -11855,7 +11870,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "5000" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "5500" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi
@@ -11937,6 +11952,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v50" ;;
+    version|-v|--version) echo "smb v55" ;;
     *)              usage ;;
 esac

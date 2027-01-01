@@ -195,7 +195,7 @@ fun DashboardScreen(
 
         // Outdated runtime script upgrade banner
         if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
-            item(key = "upgrade_v50_banner") {
+            item(key = "upgrade_v55_banner") {
                 val installedLabel = when {
                     state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
                         "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"
@@ -1513,21 +1513,21 @@ private fun ServiceTelemetryCard(
                 services.forEach { svc ->
                     val controllable = svc.id in controllableIds
                     Surface(
-                        shape = MaterialTheme.shapes.small,
+                        shape = RoundedCornerShape(14.dp),
                         color = if (svc.running) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
                         } else {
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.46f)
                         },
                         border = BorderStroke(
                             1.dp,
-                            if (svc.running) MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
-                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            if (svc.running) MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.58f),
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
-                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PulseStatusDot(

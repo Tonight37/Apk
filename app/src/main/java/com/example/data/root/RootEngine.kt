@@ -1817,7 +1817,7 @@ SHIM
                 ADMIN_DIR="${'$'}PREFIX/var/lib/a30s-admin"
                 ADMIN_PY="${'$'}ADMIN_DIR/smbadmin.py"
                 if [ ! -f "${'$'}ADMIN_PY" ] || [ ! -f "${'$'}ADMIN_DIR/admin.json" ]; then
-                  echo "Deploy script v50 and start the Admin Console once before managing users." >&2
+                  echo "Deploy script v55 and start the Admin Console once before managing users." >&2
                   exit 3
                 fi
                 $runBlock
@@ -1841,7 +1841,7 @@ SHIM
     override suspend fun listExtraUsers(termuxPrefix: String): Result<ExtraUsersSnapshot> =
         runAdminPy(termuxPrefix, listOf("users-json"), timeoutSec = 30).mapCatching { out ->
             val root = extractJsonObject(out)
-                ?: throw IllegalStateException("Unexpected response from server. Redeploy v50 and restart the Admin Console.")
+                ?: throw IllegalStateException("Unexpected response from server. Redeploy v55 and restart the Admin Console.")
             val sdArr = root.optJSONArray("sd") ?: JSONArray()
             val sdPaths = buildList {
                 for (i in 0 until sdArr.length()) {
@@ -1924,7 +1924,7 @@ SHIM
         args.add("--web")
         args.add(request.webMode.apiValue)
         args.add("--json")
-        return runAdminPy(termuxPrefix, args, stdinLine = request.password, timeoutSec = 60).mapCatching { out ->
+        return runAdminPy(termuxPrefix, args, stdinLine = request.password, timeoutSec = 90).mapCatching { out ->
             val obj = extractJsonObject(out)
             if (obj != null && !obj.optBoolean("ok", true)) {
                 throw IllegalStateException(obj.optString("error").ifBlank { "Could not save user." })
@@ -1937,7 +1937,7 @@ SHIM
         runAdminPy(
             termuxPrefix,
             listOf("user-toggle", name.trim(), if (disabled) "off" else "on", "--json"),
-            timeoutSec = 45,
+            timeoutSec = 90,
         ).mapCatching { out ->
             val obj = extractJsonObject(out)
             if (obj != null && !obj.optBoolean("ok", true)) {
@@ -1950,7 +1950,7 @@ SHIM
         runAdminPy(
             termuxPrefix,
             listOf("user-del", name.trim(), "--json"),
-            timeoutSec = 45,
+            timeoutSec = 90,
         ).mapCatching { out ->
             val obj = extractJsonObject(out)
             if (obj != null && !obj.optBoolean("ok", true)) {
@@ -1979,7 +1979,7 @@ SHIM
     }
 
     override suspend fun syncExtraUsersWeb(termuxPrefix: String): Result<String> =
-        runAdminPy(termuxPrefix, listOf("web-sync"), timeoutSec = 60).map { out ->
+        runAdminPy(termuxPrefix, listOf("web-sync"), timeoutSec = 90).map { out ->
             out.lineSequence()
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
