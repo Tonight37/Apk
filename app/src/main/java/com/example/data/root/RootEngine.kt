@@ -1820,11 +1820,12 @@ SHIM
             }
             val cmd = """
                 run_to() { if command -v timeout >/dev/null 2>&1; then timeout "${'$'}@"; else shift; "${'$'}@"; fi; }
+                ulimit -f unlimited 2>/dev/null || true
                 PREFIX=$safePrefix
                 ADMIN_DIR="${'$'}PREFIX/var/lib/a30s-admin"
                 ADMIN_PY="${'$'}ADMIN_DIR/smbadmin.py"
                 if [ ! -f "${'$'}ADMIN_PY" ] || [ ! -f "${'$'}ADMIN_DIR/admin.json" ]; then
-                  echo "Deploy script v61 and start the Admin Console once before managing users." >&2
+                  echo "Deploy script v62 and start the Admin Console once before managing users." >&2
                   exit 3
                 fi
                 $runBlock
@@ -1848,7 +1849,7 @@ SHIM
     override suspend fun listExtraUsers(termuxPrefix: String): Result<ExtraUsersSnapshot> =
         runAdminPy(termuxPrefix, listOf("users-json"), timeoutSec = 30).mapCatching { out ->
             val root = extractJsonObject(out)
-                ?: throw IllegalStateException("Unexpected response from server. Redeploy v61 and restart the Admin Console.")
+                ?: throw IllegalStateException("Unexpected response from server. Redeploy v62 and restart the Admin Console.")
             val sdArr = root.optJSONArray("sd") ?: JSONArray()
             val sdPaths = buildList {
                 for (i in 0 until sdArr.length()) {
@@ -1986,12 +1987,11 @@ SHIM
     }
 
     override suspend fun syncExtraUsersWeb(termuxPrefix: String): Result<String> =
-        runAdminPy(termuxPrefix, listOf("web-sync"), timeoutSec = 90).map { out ->
+        runAdminPy(termuxPrefix, listOf("web", "on"), timeoutSec = 90).map { out ->
             out.lineSequence()
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
-                .lastOrNull()
-                .orEmpty()
+                .joinToString(" ")
                 .ifBlank { "Web logins synced" }
         }
 

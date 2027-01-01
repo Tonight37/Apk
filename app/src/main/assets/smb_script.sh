@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v61) -- Standalone Alpine + Termux
-# smb-rev: 6100
-# smb-patch: 1
+# A30s file server manager (v62) -- Standalone Alpine + Termux
+# smb-rev: 6200
+# smb-patch: 0
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -883,7 +883,7 @@ set_login() {
 start_smbd() {
     local smbd_bin
     smbd_bin=$(tool_bin smbd)
-    as_root "$LDP $(shq "$smbd_bin") -D --configfile=$(shq "$CONF") $1"
+    as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $(shq "$smbd_bin") -D --configfile=$(shq "$CONF") $1"
 }
 
 # ---------- finding a working source ----------
@@ -1187,6 +1187,8 @@ effective_web_root() {
 start_filebrowser() {
     local out out2 root
     install_filebrowser || return 1
+    mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null || true
+    as_root "chmod 755 $(shq "$WEB_DIR") 2>/dev/null || true; chmod 1777 $(shq "$PREFIX/tmp") 2>/dev/null || true; [ -d /tmp ] && chmod 1777 /tmp 2>/dev/null || true" >/dev/null 2>&1 || true
     root=$(effective_web_root)
     echo "$root" > "$WEB_DIR/effective_root" 2>/dev/null || true
 
@@ -1198,16 +1200,19 @@ start_filebrowser() {
         log "ERROR: File Browser rejected its settings:"; echo "$out" | sed 's/^/     /'; return 1; }
     # optional extras (newer versions refuse passwords under 12 characters;
     # older ones don't know this setting and just ignore it)
-    fb config set --minimum-password-length 4 >/dev/null 2>&1
-    fb config set --branding.name "$WEB_TITLE" >/dev/null 2>&1
+    fb config set --minimum-password-length 4 >/dev/null 2>&1 || true
+    fb config set --branding.name "$WEB_TITLE" >/dev/null 2>&1 || true
 
-    # same login as SMB: create it, or reset its password if it exists
-    out=$(fb users add "$SMB_USER" "$SMB_PASS" --perm.admin 2>&1)
+    # same login as SMB: create it, or reset its password (and ensure admin + root scope) if it exists
+    out=$(fb users add "$SMB_USER" "$SMB_PASS" --perm.admin --scope / 2>&1)
     if [ $? -eq 0 ]; then
-        fb users update "$SMB_USER" --viewMode mosaic >/dev/null 2>&1
+        fb users update "$SMB_USER" --viewMode mosaic >/dev/null 2>&1 || true
         log "-> Web login created for $SMB_USER."
     else
-        out2=$(fb users update "$SMB_USER" --password "$SMB_PASS" 2>&1)
+        out2=$(fb users update "$SMB_USER" --password "$SMB_PASS" --perm.admin --scope / 2>&1)
+        if [ $? -ne 0 ]; then
+            out2=$(fb users update "$SMB_USER" --password "$SMB_PASS" 2>&1)
+        fi
         if [ $? -ne 0 ]; then
             log "ERROR: File Browser wouldn't accept the login. It said:"
             echo "$out"  | sed 's/^/     /'
@@ -1224,8 +1229,9 @@ start_filebrowser() {
     # (random password, new on every start, only ever stored for the admin page)
     FB_API_USER="a30s-api"
     FB_API_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)
-    out=$(fb users add "$FB_API_USER" "$FB_API_PASS" --perm.admin 2>&1)
+    out=$(fb users add "$FB_API_USER" "$FB_API_PASS" --perm.admin --scope / 2>&1)
     if [ $? -ne 0 ]; then
+        out=$(fb users update "$FB_API_USER" --password "$FB_API_PASS" --perm.admin --scope / 2>&1) || \
         out=$(fb users update "$FB_API_USER" --password "$FB_API_PASS" 2>&1) || {
             log "-> (couldn't set up the web page's helper account, using CLI sync fallback: $out)"
             FB_API_PASS=""
@@ -1233,16 +1239,18 @@ start_filebrowser() {
     fi
     if [ -n "$FB_API_PASS" ]; then
         mk "$ADMIN_DIR" 2>/dev/null || true
-        as_root "printf '{\"user\":\"%s\",\"pass\":\"%s\"}\n' '$FB_API_USER' '$FB_API_PASS' > $(shq "$ADMIN_DIR/fb_api.json") && chmod 600 $(shq "$ADMIN_DIR/fb_api.json")" >/dev/null 2>&1 || true
+        as_root "printf '{\"user\":\"%s\",\"pass\":\"%s\"}\n' $(shq "$FB_API_USER") $(shq "$FB_API_PASS") > $(shq "$ADMIN_DIR/fb_api.json") && chmod 600 $(shq "$ADMIN_DIR/fb_api.json")" >/dev/null 2>&1 || true
+    else
+        as_root "rm -f $(shq "$ADMIN_DIR/fb_api.json")" >/dev/null 2>&1 || true
     fi
 
     log "-> Starting File Browser..."
-    as_root "$LDP $WEB_ENV $NOHUP $PREFIX/bin/filebrowser --database $FB_DB > $WEB_LOG 2>&1 < /dev/null &"
+    as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $WEB_ENV $NOHUP $PREFIX/bin/filebrowser --database $FB_DB > $WEB_LOG 2>&1 < /dev/null &"
     wait_web
 }
 
 start_miniserve() {
-    local root mbin pybin out rc
+    local root mbin pybin out rc ms_extra=""
     mbin=$(tool_bin miniserve 2>/dev/null || true)
     if [ ! -x "$mbin" ] || is_host_shim "$mbin"; then
         log "-> Installing miniserve..."
@@ -1250,23 +1258,28 @@ start_miniserve() {
         mbin=$(tool_bin miniserve 2>/dev/null || true)
         [ -x "$mbin" ] || { log "ERROR: miniserve didn't install."; return 1; }
     fi
+    mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null || true
+    as_root "chmod 755 $(shq "$WEB_DIR") 2>/dev/null || true; chmod 1777 $(shq "$PREFIX/tmp") 2>/dev/null || true; [ -d /tmp ] && chmod 1777 /tmp 2>/dev/null || true" >/dev/null 2>&1 || true
     root=$(effective_web_root)
     echo "$root" > "$WEB_DIR/effective_root" 2>/dev/null || true
     pybin=$(tool_bin python3 2>/dev/null || true)
     if [ -n "$pybin" ] && [ -x "$pybin" ] && ! is_host_shim "$pybin"; then
-        mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp" 2>/dev/null || true
         write_admin_app
         log "-> Starting miniserve with all saved users (root: $root)..."
-        out=$(as_root "printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") ms-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$root") --title $(shq "$WEB_TITLE") --bin $(shq "$mbin") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG")" 2>&1)
+        out=$(as_root "ulimit -f unlimited 2>/dev/null || true; printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") ms-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$root") --title $(shq "$WEB_TITLE") --bin $(shq "$mbin") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG")" 2>&1)
         rc=$?
         [ -n "$out" ] && echo "$out" | sed 's/^/   /'
         if [ $rc -eq 0 ]; then
             return 0
         fi
-        log "-> Multi-user miniserve start failed, falling back to direct start..."
+        log "-> Multi-user miniserve start failed, falling back to direct start (extra users won't be loaded until repaired)..."
     fi
+    local help_txt
+    help_txt=$("$mbin" --help 2>&1 || true)
+    printf '%s' "$help_txt" | grep -q -- '--mkdir' && ms_extra="$ms_extra --mkdir"
+    printf '%s' "$help_txt" | grep -q -- '--overwrite-files' && ms_extra="$ms_extra --overwrite-files"
     log "-> Starting miniserve (root: $root)..."
-    as_root "$LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth $(shq "$SMB_USER:$SMB_PASS") --title $(shq "$WEB_TITLE") --upload-files --dirs-first -- $(shq "$root") > $WEB_LOG 2>&1 < /dev/null &"
+    as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $WEB_ENV $NOHUP $mbin --interfaces 0.0.0.0 --port $WEB_PORT --auth $(shq "$SMB_USER:$SMB_PASS") --title $(shq "$WEB_TITLE") --dirs-first$ms_extra --upload-files -- $(shq "$root") > $WEB_LOG 2>&1 < /dev/null &"
     wait_web
 }
 
@@ -1330,11 +1343,12 @@ start_quantum() {
     ensure_python || return 1
     install_quantum || return 1
     mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp"
+    as_root "chmod 755 $(shq "$WEB_DIR") 2>/dev/null || true; chmod 1777 $(shq "$PREFIX/tmp") 2>/dev/null || true; [ -d /tmp ] && chmod 1777 /tmp 2>/dev/null || true" >/dev/null 2>&1 || true
     rm -f "$WEB_DIR/effective_root" 2>/dev/null || true
     write_admin_app
     pybin=$(tool_bin python3)
     log "-> Starting FileBrowser Quantum (the first start can take up to a minute on this phone)..."
-    out=$(as_root "printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") qb-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$WEB_ROOT") --share-path $(shq "$SHARE_PATH") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG") --title $(shq "$WEB_TITLE") --bin $(shq "$QB_BIN")" 2>&1)
+    out=$(as_root "ulimit -f unlimited 2>/dev/null || true; printf '%s\n' $(shq "$SMB_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") qb-start --user $(shq "$SMB_USER") --port $WEB_PORT --root $(shq "$WEB_ROOT") --share-path $(shq "$SHARE_PATH") --prefix $(shq "$PREFIX") --web-dir $(shq "$WEB_DIR") --log $(shq "$WEB_LOG") --title $(shq "$WEB_TITLE") --bin $(shq "$QB_BIN")" 2>&1)
     rc=$?
     [ -n "$out" ] && echo "$out" | sed 's/^/   /'
     if [ $rc -ne 0 ]; then
@@ -2675,6 +2689,7 @@ def fb_set_main(name, new_name=None, pw=None):
                                {"what": "user", "which": ["password"], "data": {"id": ex["id"], "password": pw}})
             if st != 200:
                 raise FBError("HTTP %d %s" % (st, body.strip()[:120]))
+        FBTOK[0] = ""
     except FBError as first:
         args = ["users", "update", name]
         if new_name and new_name != name:
@@ -5757,7 +5772,7 @@ def fb_call(method, path, body=None, retry=True):
     if not FBTOK[0]:
         fb_login()
     st, data = _fb_raw(method, path, body, FBTOK[0])
-    if st == 401 and retry:
+    if st in (401, 403) and retry:
         FBTOK[0] = ""
         return fb_call(method, path, body, False)
     return st, data
@@ -5827,7 +5842,13 @@ def web_target(name, u, notes):
         target = usable[0]["path"]
     else:
         target = os.path.join(base, name if usable else "_empty")
-        os.makedirs(target, exist_ok=True)
+        os.makedirs(base, mode=0o755, exist_ok=True)
+        os.makedirs(target, mode=0o755, exist_ok=True)
+        try:
+            os.chmod(base, 0o755)
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
         for n in os.listdir(target):
             p = os.path.join(target, n)
             if os.path.islink(p):
@@ -5872,6 +5893,10 @@ def fb_apply_rest(name, u, password=None):
                 "viewMode": "mosaic", "hideDotfiles": True, "singleClick": False, "commands": [], "rules": [],
                 "perm": perm, "sorting": {"by": "name", "asc": True}}
         st, body = fb_call("POST", "/api/users", {"what": "user", "which": [], "data": data})
+        if st in (400, 422):
+            st, body = fb_call("POST", "/api/users", {"what": "user", "which": ["all"], "data": data})
+        if st in (400, 422):
+            st, body = fb_call("POST", "/api/users", data)
         if st not in (200, 201):
             raise FBError("the web page wouldn't create the login for %s: %s" % (name, body.strip()[:150] or "HTTP %d" % st))
         ex = fb_find(fb_list(), name)
@@ -5885,7 +5910,12 @@ def fb_apply_rest(name, u, password=None):
     st, body = fb_call("PUT", "/api/users/%s" % ex["id"],
                        {"what": "user", "which": ["scope", "perm"], "data": {"id": ex["id"], "scope": scope, "perm": perm}})
     if st != 200:
-        raise FBError("the web page wouldn't set the folder/permissions of %s: %s" % (name, body.strip()[:150] or "HTTP %d" % st))
+        st1, body1 = fb_call("PUT", "/api/users/%s" % ex["id"],
+                             {"what": "user", "which": ["scope"], "data": {"id": ex["id"], "scope": scope}})
+        st2, body2 = fb_call("PUT", "/api/users/%s" % ex["id"],
+                             {"what": "user", "which": ["perm"], "data": {"id": ex["id"], "perm": perm}})
+        if st1 != 200 or st2 != 200:
+            raise FBError("the web page wouldn't set the folder/permissions of %s: %s" % (name, (body or body1 or body2).strip()[:150] or "HTTP %d" % st))
     now = fb_find(fb_list(), name) or {}
     now_perm = now.get("perm") or {}
     got = {k: bool(now_perm.get(k)) for k in PERM_KEYS if k in now_perm}
@@ -5925,10 +5955,18 @@ def fb_env():
     if os.path.exists("/etc/alpine-release"):
         e.pop("LD_LIBRARY_PATH", None)
         e.pop("LD_PRELOAD", None)
-        e.update(HOME=c.get("web_dir") or DIR, TMPDIR="/tmp")
+        tmp = "/tmp"
     else:
-        e.update(LD_LIBRARY_PATH=os.path.join(c["prefix"], "lib"), HOME=c.get("web_dir") or DIR,
-                 TMPDIR=os.path.join(c["prefix"], "tmp"))
+        tmp = os.path.join(c["prefix"], "tmp")
+        e["LD_LIBRARY_PATH"] = os.path.join(c["prefix"], "lib")
+    wdir = c.get("web_dir") or DIR
+    for d, mode in ((wdir, 0o755), (tmp, 0o1777)):
+        try:
+            os.makedirs(d, mode=mode, exist_ok=True)
+            os.chmod(d, mode)
+        except OSError:
+            pass
+    e.update(HOME=wdir, TMPDIR=tmp)
     return e
 
 
@@ -5956,7 +5994,7 @@ def fb_start():
     c = cfg()
     with open(c.get("web_log") or os.devnull, "ab") as lg:
         p = subprocess.Popen([c["fb_bin"], "--database", c["fb_db"]], stdin=subprocess.DEVNULL, stdout=lg,
-                             stderr=subprocess.STDOUT, start_new_session=True, env=fb_env(), preexec_fn=_unlimit_fsize)
+                             stderr=subprocess.STDOUT, start_new_session=True, env=fb_env())
     threading.Thread(target=p.wait, daemon=True).start()
     try:
         with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -5991,18 +6029,19 @@ def fb_apply_cli(name, u, password=None):
             out = ""
             for lock in (True, False):          # --lockPassword isn't known to very old versions
                 fl = fb_flags(scope, perm, lock)
+                out2 = ""
                 if password:
                     ok, out = fb_cli("users", "add", name, password, *fl)
                     if not ok:
                         ok, out2 = fb_cli("users", "update", name, "--password", password, *fl)
-                        out = out if "unknown flag" in out else out2
+                        out = out2 if "unknown flag" in out2 else (out if "unknown flag" in out else out2)
                 else:
                     ok, out = fb_cli("users", "update", name, *fl)
                     if not ok and "unknown flag" not in out:
                         return notes + ["%s has no web login yet -- set a password to create it." % name]
                 if ok:
                     return notes
-                if "unknown flag" not in out:
+                if "unknown flag" not in (out + "\n" + out2):
                     break
             raise FBError("File Browser's command line refused: %s" % out.strip()[:200])
         finally:
@@ -6061,8 +6100,12 @@ def fb_remove(name):
 def web_diag():
     """Prints exactly what the web page answers (used by the self-test when something is wrong)."""
     c = cfg()
+    api_user, api_pass = c.get("fb_user", ""), c.get("fb_pass", "")
+    api_rec = load_json(os.path.join(DIR, "fb_api.json"), None)
+    if isinstance(api_rec, dict) and api_rec.get("user") and api_rec.get("pass"):
+        api_user, api_pass = str(api_rec["user"]), str(api_rec["pass"])
     print("web page program: %r   File Browser binary: %s" % (fb_backend(), "found" if c.get("fb_bin") and os.path.exists(c["fb_bin"]) else "MISSING"))
-    print("helper account: %s, its password is stored: %s" % (c.get("fb_user") or "(none)", "yes" if c.get("fb_pass") else "NO"))
+    print("helper account: %s, its password is stored: %s" % (api_user or "(none)", "yes" if api_pass else "NO"))
     try:
         fb_login()
         print("helper login: ok")
@@ -6177,16 +6220,23 @@ def qb_login(s, user, pw):
 
 def qb_env(s):
     e = dict(os.environ)
+    wdir = s.get("web_dir") or DIR
     if os.path.exists("/etc/alpine-release"):
         e.pop("LD_LIBRARY_PATH", None)
         e.pop("LD_PRELOAD", None)
-        e.update(HOME=s.get("web_dir") or DIR, TMPDIR="/tmp",
-                 PATH="/usr/local/bin:/usr/bin:/bin:" + os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
-                 TZ="UTC", GOGC=e.get("GOGC") or "50")
+        tmp = "/tmp"
+        path = "/usr/local/bin:/usr/bin:/bin:" + os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", "")
     else:
-        e.update(LD_LIBRARY_PATH=os.path.join(s["prefix"], "lib"), HOME=s.get("web_dir") or DIR,
-                 TMPDIR=os.path.join(s["prefix"], "tmp"), PATH=os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", ""),
-                 TZ="UTC", GOGC=e.get("GOGC") or "50")      # UTC timestamps + tighter Go GC for phone RAM
+        tmp = os.path.join(s["prefix"], "tmp")
+        e["LD_LIBRARY_PATH"] = os.path.join(s["prefix"], "lib")
+        path = os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", "")
+    for d, mode in ((wdir, 0o755), (tmp, 0o1777)):
+        try:
+            os.makedirs(d, mode=mode, exist_ok=True)
+            os.chmod(d, mode)
+        except OSError:
+            pass
+    e.update(HOME=wdir, TMPDIR=tmp, PATH=path, TZ="UTC", GOGC=e.get("GOGC") or "50")      # UTC timestamps + tighter Go GC for phone RAM
     return e
 
 
@@ -6280,7 +6330,8 @@ def qb_plan(notes):
             if name.lower() in (main.lower(), QB_API_USER):
                 notes.append("%s: that name can't be used on the web page" % name)
                 continue
-            if name not in pws:
+            upw = _get_extra_webpw(name)
+            if not upw:
                 notes.append("%s has no web login yet -- set a password to create it." % name)
                 continue
             sd_list = []
@@ -6299,7 +6350,7 @@ def qb_plan(notes):
                 else:
                     scopes.append((src(p), kind))
             if scopes:
-                users.append({"name": name, "password": pws[name], "admin": False, "scopes": scopes})
+                users.append({"name": name, "password": upw, "admin": False, "scopes": scopes})
     return sources, users
 
 
@@ -6353,10 +6404,9 @@ def qb_user_perms(u):
 def qb_user_body(u, defaults):
     scopes = []
     for n, k in u["scopes"]:
-        sc = {"name": n, "scope": "/"}
-        if defaults.get(n) != k:        # otherwise leave it out: Quantum then applies the folder's default (see qb_defaults)
-            sc["permissions"] = dict(qb_scope_perms(k), configured=True)   # "configured" marks permissions as set on purpose
-        scopes.append(sc)
+        # Always send explicit per-scope permissions (with configured=True) so admin & rw users
+        # keep upload/create/modify/delete rights even when another user shares the source read-only.
+        scopes.append({"name": n, "scope": "/", "permissions": dict(qb_scope_perms(k), configured=True)})
     return {"which": [], "data": {"username": u["name"], "password": u["password"], "loginMethod": "password",
                                   "permissions": qb_user_perms(u), "scopes": scopes}}
 
@@ -6524,7 +6574,7 @@ def qb_spawn(s, cfgfile, level, truncate):
         lg.write(("\n== %s: starting FileBrowser Quantum (config level %d) ==\n" % (time.strftime("%H:%M:%S"), level)).encode())
         lg.flush()
         p = subprocess.Popen([s["bin"], "-c", cfgfile], cwd=wdir, stdin=subprocess.DEVNULL,
-                             stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=qb_env(s), preexec_fn=_unlimit_fsize)
+                             stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=qb_env(s))
     threading.Thread(target=p.wait, daemon=True).start()
     try:                                       # root may lower the odds that Android kills it when memory runs low
         with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -6546,7 +6596,7 @@ def qb_promote(s, name, cfgfile, level):
     qb_stop(s)
     try:
         r = subprocess.run([s["bin"], "user", "promote", name, "-c", cfgfile], cwd=s.get("web_dir") or DIR,
-                           env=qb_env(s), capture_output=True, text=True, timeout=60, preexec_fn=_unlimit_fsize)
+                           env=qb_env(s), capture_output=True, text=True, timeout=60)
         ok = r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
@@ -6804,13 +6854,21 @@ def ms_settings():
 
 def ms_env(s):
     e = dict(os.environ)
+    wdir = s.get("web_dir") or DIR
     if os.path.exists("/etc/alpine-release"):
         e.pop("LD_LIBRARY_PATH", None)
         e.pop("LD_PRELOAD", None)
-        e.update(HOME=s.get("web_dir") or DIR, TMPDIR="/tmp")
+        tmp = "/tmp"
     else:
-        e.update(LD_LIBRARY_PATH=os.path.join(s.get("prefix") or "", "lib"), HOME=s.get("web_dir") or DIR,
-                 TMPDIR=os.path.join(s.get("prefix") or "", "tmp"))
+        tmp = os.path.join(s.get("prefix") or "", "tmp")
+        e["LD_LIBRARY_PATH"] = os.path.join(s.get("prefix") or "", "lib")
+    for d, mode in ((wdir, 0o755), (tmp, 0o1777)):
+        try:
+            os.makedirs(d, mode=mode, exist_ok=True)
+            os.chmod(d, mode)
+        except OSError:
+            pass
+    e.update(HOME=wdir, TMPDIR=tmp)
     return e
 
 
@@ -6822,15 +6880,32 @@ def ms_up(s):
         return False
 
 
-def ms_supports_auth_file(s):
+def ms_detect_caps(s):
     try:
         r = subprocess.run([s["bin"], "--help"], capture_output=True, text=True, timeout=6, env=ms_env(s))
-        return "--auth-file" in (r.stdout or "") + (r.stderr or "")
+        txt = (r.stdout or "") + "\n" + (r.stderr or "")
     except (OSError, subprocess.SubprocessError):
-        return False
+        txt = ""
+    return {
+        "use_auth_file": "--auth-file" in txt,
+        "use_sha256": "sha256" in txt.lower(),
+        "use_mkdir": "--mkdir" in txt,
+        "use_overwrite": "--overwrite-files" in txt,
+    }
 
 
-def ms_auth_entries(s):
+def ms_supports_auth_file(s):
+    return ms_detect_caps(s)["use_auth_file"]
+
+
+def ms_format_auth(user, pw, use_sha256=True):
+    """Format a miniserve auth entry. SHA-256 avoids breaking passwords that contain ':'."""
+    if use_sha256:
+        return "%s:sha256:%s" % (user, hashlib.sha256(pw.encode("utf-8")).hexdigest())
+    return "%s:%s" % (user, pw)
+
+
+def ms_auth_entries(s, notes=None):
     main_u = s.get("user") or ""
     main_p = ""
     try:
@@ -6864,8 +6939,11 @@ def ms_auth_entries(s):
             if name.lower() in (main_u.lower(), QB_API_USER):
                 continue
             pw = _get_extra_webpw(name)
-            if pw and "\n" not in pw and "\r" not in pw:
-                entries.append((name, pw))
+            if not pw or "\n" in pw or "\r" in pw:
+                if notes is not None:
+                    notes.append("%s has no web login yet -- set a password to create it." % name)
+                continue
+            entries.append((name, pw))
     return entries
 
 
@@ -6883,17 +6961,33 @@ def ms_stop(s):
     raise FBError("couldn't stop miniserve to update its users")
 
 
-def ms_run(s, entries):
-    fp = hashlib.sha256(json.dumps([s.get("root"), s.get("port"), s.get("title"), entries], sort_keys=True).encode()).hexdigest()
+def ms_build_cmd(s, entries):
+    use_sha256 = bool(s.get("use_sha256", False))
     cmd = [s["bin"], "--interfaces", "0.0.0.0", "--port", str(int(s.get("port", 8080))),
-           "--title", str(s.get("title") or "RootSMB"), "--upload-files", "--dirs-first"]
+           "--title", str(s.get("title") or "RootSMB"), "--dirs-first"]
+    if s.get("use_mkdir"):
+        cmd.append("--mkdir")
+    if s.get("use_overwrite"):
+        cmd.append("--overwrite-files")
     if s.get("use_auth_file"):
-        write_atomic(MS_AUTH_FILE, "".join("%s:%s\n" % (u, p) for u, p in entries), 0o600)
+        write_atomic(MS_AUTH_FILE, "".join(ms_format_auth(u, p, use_sha256) + "\n" for u, p in entries), 0o600)
         cmd += ["--auth-file", MS_AUTH_FILE]
     else:
         for u, p in entries:
-            cmd += ["--auth", "%s:%s" % (u, p)]
-    cmd += ["--", str(s.get("root") or STORAGE)]
+            cmd += ["--auth", ms_format_auth(u, p, use_sha256)]
+    # Keep --upload-files immediately before "--" so optional upload-dir parsing never consumes another flag.
+    cmd += ["--upload-files", "--", str(s.get("root") or STORAGE)]
+    return cmd
+
+
+def ms_fingerprint(s, entries):
+    caps = [bool(s.get(k)) for k in ("use_auth_file", "use_sha256", "use_mkdir", "use_overwrite")]
+    return hashlib.sha256(json.dumps([s.get("root"), s.get("port"), s.get("title"), caps, entries], sort_keys=True).encode()).hexdigest()
+
+
+def ms_run(s, entries):
+    fp = ms_fingerprint(s, entries)
+    cmd = ms_build_cmd(s, entries)
     _unlimit_fsize()
     with MSLOCK:
         ms_stop(s)
@@ -6901,7 +6995,7 @@ def ms_run(s, entries):
             lg.write(("\n== %s: starting miniserve (%d login(s)) ==\n" % (time.strftime("%H:%M:%S"), len(entries))).encode())
             lg.flush()
             p = subprocess.Popen(cmd, cwd=s.get("web_dir") or DIR, stdin=subprocess.DEVNULL,
-                                 stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=ms_env(s), preexec_fn=_unlimit_fsize)
+                                 stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=ms_env(s))
         threading.Thread(target=p.wait, daemon=True).start()
         try:
             with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -6924,16 +7018,29 @@ def ms_reload(notes, force=False):
         notes.append("Web page is stopped -- changes will apply when you start it.")
         return
     s = ms_settings()
+    if "use_mkdir" not in s or "use_sha256" not in s:
+        s.update(ms_detect_caps(s))
+        write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
     with MSLOCK:
-        entries = ms_auth_entries(s)
-        fp = hashlib.sha256(json.dumps([s.get("root"), s.get("port"), s.get("title"), entries], sort_keys=True).encode()).hexdigest()
+        entries = ms_auth_entries(s, notes)
+        fp = ms_fingerprint(s, entries)
         try:
             same = open(MS_FP).read().strip() == fp
         except OSError:
             same = False
         if same and not force and ms_up(s):
             return
-        ms_run(s, entries)
+        try:
+            ms_run(s, entries)
+        except FBError:
+            if s.get("use_sha256") or s.get("use_mkdir") or s.get("use_overwrite"):
+                s["use_sha256"] = False
+                s["use_mkdir"] = False
+                s["use_overwrite"] = False
+                write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
+                ms_run(s, entries)
+            else:
+                raise
 
 
 def ms_boot(a, pw):
@@ -6950,13 +7057,25 @@ def ms_boot(a, pw):
     }
     if not s["user"] or not s["bin"] or not pw:
         raise FBError("ms-start needs --user, --bin and the password on stdin")
-    s["use_auth_file"] = ms_supports_auth_file(s)
+    s.update(ms_detect_caps(s))
+    notes = []
     with MSLOCK:
         write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
         write_atomic(QB_PASS_FILE, pw + "\n", 0o600)
-        entries = ms_auth_entries(s)
-        ms_run(s, entries)
-    return ["-> miniserve is up on port %d (%d login(s))." % (s["port"], len(entries))]
+        entries = ms_auth_entries(s, notes)
+        try:
+            ms_run(s, entries)
+        except FBError:
+            # Compatibility fallback if an older miniserve rejects sha256/--mkdir/--overwrite-files.
+            if s.get("use_sha256") or s.get("use_mkdir") or s.get("use_overwrite"):
+                s["use_sha256"] = False
+                s["use_mkdir"] = False
+                s["use_overwrite"] = False
+                write_atomic(MS_FILE, json.dumps(s, indent=1), 0o600)
+                ms_run(s, entries)
+            else:
+                raise
+    return notes + ["-> miniserve is up on port %d (%d login(s))." % (s["port"], len(entries))]
 
 
 def ms_apply(name, u, password=None):
@@ -6996,7 +7115,7 @@ def ms_set_main(name, new_name=None, pw=None):
             raise
 
 
-# ================================================================ movies that browsers can't play (new in v22, HLS & max-quality in v61): smb movies check|convert|status|stop
+# ================================================================ movies that browsers can't play (new in v22, HLS & max-quality in v61, upload/auth fixes in v62): smb movies check|convert|status|stop
 # A browser plays a movie with its own built-in player, so a file only works if that browser knows how it is packed.
 # Every browser knows MP4 + H.264 picture + AAC (or MP3) sound. Anything else (MKV/AVI wrappers, H.265/HEVC, Dolby or DTS
 # sound, 10-bit, or HLS .m3u8 segmented video directories) plays in VLC or downloaders but not directly as a single file everywhere.
@@ -8023,7 +8142,7 @@ def mv_worker():
             p = subprocess.Popen(
                 cmd,
                 stdin=(subprocess.PIPE if pipe_hls else subprocess.DEVNULL),
-                stdout=subprocess.PIPE, stderr=ef, env=mv_env(prefix), preexec_fn=_unlimit_fsize,
+                stdout=subprocess.PIPE, stderr=ef, env=mv_env(prefix),
             )
             holder[0] = p
             feeder = None
@@ -8809,7 +8928,7 @@ function nav(){
  if(i.term&&i.term.enabled)T.push(['term','Terminal','terminal']);
  T.push(['about','About','info']);
  const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
- const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v61')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
+ const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v62')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
  return `<div class="nav ${cls}"><div class=in>`+brand+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
 const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
 
@@ -8824,7 +8943,7 @@ function vUsers(){
  const lock=S.info.lockdown?`<div class=card><span class="chip bad">${ic('alert','s')} Extra users are switched off</span>
  <div class=sub style="margin-top:8px">${E(S.info.lockdown)}. Nobody but ${E(S.info.main)} can log in until it is fixed. Run <b>smb start</b> to check again.</div></div>`:'';
  const wi=S.info.web||{};
- const wban=wi.off?`<div class=card><span class="chip bad">${ic('alert','s')} Extra web logins are switched off</span><div class=sub style="margin-top:8px">The safety check found a problem, so only ${E(S.info.main)} can use the web page. Run <b>smb start</b> to check again.</div></div>`:
+ const wban=wi.off?`<div class=card><div class=row style="justify-content:space-between;gap:8px;flex-wrap:wrap"><span class="chip bad">${ic('alert','s')} Extra web logins are switched off</span><button class="btn sm" data-act=webenable ${S.wsyncBusy?'disabled':''}>${ic('refresh','s')} ${S.wsyncBusy?'Enabling...':'Re-enable &amp; sync'}</button></div><div class=sub style="margin-top:8px">The safety check previously paused extra web logins, so only ${E(S.info.main)} can use the web page. Tap <b>Re-enable &amp; sync</b> or run <b>smb start</b>.</div></div>`:
   (wi.backend==='miniserve'?`<div class=card><span class="chip ac">${ic('globe','s')} Miniserve active on :${E(S.info.web_port||8080)}</span><div class=sub style="margin-top:8px">Extra users are synced to miniserve's login list automatically. Note: miniserve serves one root folder with no per-user folder isolation.</div></div>`:'');
  const tot=S.users.length,act=S.users.filter(u=>!u.disabled).length,dis=tot-act,wok=S.users.filter(u=>!u.disabled&&u.web&&u.web.has!==false&&u.web.kind!=='none').length;
  const kpis=`<div class=kpis><div class="kpi ac"><div class=kn>${tot}</div><div class=kl>Total</div></div><div class="kpi ok"><div class=kn>${act}</div><div class=kl>Active</div></div><div class="kpi ${dis?'warn':''}"><div class=kn>${dis}</div><div class=kl>Disabled</div></div><div class="kpi"><div class=kn>${wok}</div><div class=kl>Web OK</div></div></div>`;
@@ -10358,7 +10477,7 @@ function customCardHtml(inModal){
  const seg=(k,cur,opts)=>`<div class=seg style="display:flex;margin-top:6px">${opts.map(o=>`<button class="${cur===o[0]?'on':''}" data-act=pref data-k="${k}" data-v="${o[0]}">${o[1]}</button>`).join('')}</div>`;
  const sw=[['green','linear-gradient(135deg,#10d98e,#2dd4f7)','Emerald'],['blue','linear-gradient(135deg,#3b82f6,#38bdf8)','Sapphire'],['purple','linear-gradient(135deg,#a855f7,#ec4899)','Amethyst'],['orange','linear-gradient(135deg,#f97316,#fbbf24)','Amber'],['pink','linear-gradient(135deg,#ec4899,#a855f7)','Rose'],['red','linear-gradient(135deg,#ef4444,#f97316)','Crimson']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=pref data-k=a30s_accent data-v="${c[0]}" title="${c[2]}" aria-label="${c[2]}">${accent()===c[0]?ic('check','s'):''}</button>`).join('');
  const headRow=`<div class=row style="margin-bottom:4px"><span class="ring ok" style="width:40px;height:40px;background:rgba(var(--acrgb),.14);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)">${ic('palette')}</span><div class=grow><h2 style="margin:0">Customization Studio</h2><div class=sub style="margin:0">Live preview &middot; saved in this browser</div></div>${inModal?`<button class=ibtn data-act=closecustom aria-label="Close">${ic('x')}</button>`:''}</div>`;
- const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v61')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
+ const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v62')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
  return `<div class=card>${headRow}${prev}
  <div class=sec>Theme mode</div>${seg('a30s_theme',theme(),[['auto','Auto'],['light','Light'],['dark','Dark'],['amoled','AMOLED']])}
  <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div>
@@ -10409,7 +10528,7 @@ function vAbout(){
  <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
  <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
  <div class=btns><button class="btn g sm" data-act=signout>${ic('out','s')} Sign out</button><button class="btn danger sm" data-act=signoutall>Sign out on every device</button></div></div>
- <div class=sub style="text-align:center">smb ${E(i.version||'v61')} &middot; every change is in the Log tab</div>`}
+ <div class=sub style="text-align:center">smb ${E(i.version||'v62')} &middot; every change is in the Log tab</div>`}
 
 /* ---------- login ---------- */
 function vLogin(){
@@ -10690,6 +10809,7 @@ const acts={
   catch(x){toast(x.message,true)}finally{delete S.svcBusy[id];render()}},
  restartall:()=>{if(S.svcBusy.smb||S.svcBusy.web)return;S.confirm={title:'Restart SMB and Web?',text:'Active transfers and web sessions will pause briefly while both servers restart.',label:'Restart both',danger:false,fn:'restartall'};render()},
  websync:async()=>{if(S.wsyncBusy)return;S.wsyncBusy=true;render();try{const r=await api('/api/web-sync',{});S._lastAll='';toast(r.warning||('Synced '+r.count+' user'+(r.count===1?'':'s')+' to '+r.backend),!!r.warning);await loadAll(false)}catch(x){toast(x.message,true)}finally{S.wsyncBusy=false;render()}},
+ webenable:async()=>{if(S.wsyncBusy)return;S.wsyncBusy=true;render();try{const r=await api('/api/web-sync',{enable:true});S._lastAll='';toast(r.warning||('Re-enabled & synced '+r.count+' user'+(r.count===1?'':'s')+' to '+r.backend),!!r.warning);await loadAll(false)}catch(x){toast(x.message,true)}finally{S.wsyncBusy=false;render()}},
  wakelock:async()=>{if(S.wkBusy)return;S.wkBusy=true;const next=!(S.status&&S.status.wakelock&&S.status.wakelock.held);render();
   try{const r=await api('/api/wakelock',{on:next});if(S.status)S.status.wakelock=r;if(S.info)S.info.wake=r;
    if(next&&!r.held)toast(r.kernel_writable===false?'Kernel wake lock unavailable on this ROM':'Could not acquire wake lock',true);
@@ -11401,12 +11521,19 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(web_signout()))
             if self.path == "/api/web-sync":
                 be = fb_backend()
+                if d.get("enable"):
+                    try:
+                        os.remove(WEBOFF_FILE)
+                    except OSError:
+                        pass
                 notes = []
+                if os.path.exists(WEBOFF_FILE):
+                    notes.append("Extra web logins are currently switched off -- tap Re-enable & sync or run: smb web on.")
                 users = load_db()
                 if be == "quantum":
-                    qb_reload(notes, force=False)
+                    qb_reload(notes, force=bool(d.get("enable")))
                 elif be == "miniserve":
-                    ms_reload(notes, force=False)
+                    ms_reload(notes, force=bool(d.get("enable")))
                 elif be == "filebrowser":
                     for name in sorted(users, key=str.lower):
                         notes.extend(web_warn(fb_apply, name, users[name], None))
@@ -11542,10 +11669,28 @@ def main():
                 os.remove(WEBOFF_FILE)
             except OSError:
                 pass
-            users = load_db()
-            for name in sorted(users, key=str.lower):
-                for w in web_warn(fb_apply, name, users[name], None):
+            be = fb_backend()
+            if be == "quantum":
+                notes = []
+                try:
+                    qb_reload(notes)
+                except FBError as e:
+                    notes.append("Web page: %s" % e)
+                for w in notes:
                     print(w)
+            elif be == "miniserve":
+                notes = []
+                try:
+                    ms_reload(notes)
+                except FBError as e:
+                    notes.append("Web page: %s" % e)
+                for w in notes:
+                    print(w)
+            else:
+                users = load_db()
+                for name in sorted(users, key=str.lower):
+                    for w in web_warn(fb_apply, name, users[name], None):
+                        print(w)
             print("-> extra web logins are on")
     elif cmd == "mode":
         try:
@@ -11714,7 +11859,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v61 --rev 6100" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v62 --rev 6200" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -11789,11 +11934,11 @@ start_admin() {
     local setsid_bin=""
     setsid_bin=$(command -v setsid 2>/dev/null || true)
     if [ -n "$setsid_bin" ] && [ -x "$setsid_bin" ]; then
-        as_root "$LDP $ADMIN_ENV $(shq "$setsid_bin") sh -c 'trap \"\" HUP; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+        as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $ADMIN_ENV $(shq "$setsid_bin") sh -c 'trap \"\" HUP; ulimit -f unlimited 2>/dev/null || true; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
     elif [ -n "$launcher" ]; then
-        as_root "$LDP $ADMIN_ENV $launcher sh -c 'while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+        as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $ADMIN_ENV $launcher sh -c 'ulimit -f unlimited 2>/dev/null || true; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
     else
-        as_root "$LDP $ADMIN_ENV sh -c 'trap \"\" HUP; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
+        as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $ADMIN_ENV sh -c 'trap \"\" HUP; ulimit -f unlimited 2>/dev/null || true; while [ ! -e $qdir/stop ]; do $qpybin $qpy serve >> $qlog 2>&1; sleep 3; done' a30s-adminloop > /dev/null 2>&1 < /dev/null &"
     fi
     wait_admin || return 1
     log "-> User admin page is up on port $ADMIN_PORT (login: $SMB_USER)."
@@ -11926,19 +12071,41 @@ iso_checks() {
 # zz_test has READ-ONLY web access to its one folder, zz_test2 has READ & WRITE. Prints PASS/FAIL lines.
 # If anything is wrong the extra users' web logins are switched off (the main user's web login is not touched).
 web_checks() {
-    local base="http://127.0.0.1:$WEB_PORT" t1 t2 out code ok=0 j='Content-Type: application/json'
-    [ "$(web_backend)" = quantum ] && { echo "??    the web page is FileBrowser Quantum -- its extra logins are built by the admin page and not probed by this test"; return 0; }
-    [ "$(web_backend)" = filebrowser ] || { echo "??    the web page isn't File Browser or Quantum -- extra users have no web login"; return 0; }
+    local base="http://127.0.0.1:$WEB_PORT" t1 t2 out code ok=0 sec_bad=0 j='Content-Type: application/json' be
+    be=$(web_backend)
+    [ "$be" = quantum ] && { echo "??    the web page is FileBrowser Quantum -- its extra logins are built by the admin page and not probed by this test"; return 0; }
     port_listening "$WEB_PORT" && curl_works || { echo "??    the web page isn't answering -- skipped the web login check"; return 0; }
-    t1=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test\",\"password\":\"$TP1\"}" "$base/api/login")
-    t2=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test2\",\"password\":\"$TP2\"}" "$base/api/login")
+    if [ "$be" = miniserve ]; then
+        echo "??    miniserve shares one root folder across logins; checking extra user Basic Auth..."
+        admin_cmd web-sync >/dev/null 2>&1 || true
+        sleep 1
+        code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -u "zz_test:$TP1" "$base/")
+        if [ "$code" = 200 ]; then
+            echo "PASS  web page (miniserve): extra user logs in with its own password"
+            return 0
+        fi
+        echo "FAIL  web page (miniserve): extra user login returned HTTP $code"
+        return 1
+    fi
+    [ "$be" = filebrowser ] || { echo "??    the web page isn't File Browser, Quantum, or miniserve -- extra users have no web login"; return 0; }
+    t1=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test\",\"password\":\"$TP1\"}" "$base/api/login" | tr -d '"\r\n ')
+    t2=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test2\",\"password\":\"$TP2\"}" "$base/api/login" | tr -d '"\r\n ')
     case "$t1$t2" in
         eyJ*eyJ*) ;;
-        *) echo "FAIL  web page: an extra user can't log in (the same password as SMB)"
-           printf '%s\n%s\n' "$W1" "$W2" | grep '^Web page:' | sed 's/^/        /'
-           echo "      what the web page answers:"
-           admin_cmd web-diag 2>&1 | sed 's/^/        /'
-           admin_cmd web off >/dev/null 2>&1; return 1 ;;
+        *)
+           # Re-run web-sync once and retry login in case File Browser reloaded slowly.
+           admin_cmd web-sync >/dev/null 2>&1 || true
+           sleep 1
+           t1=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test\",\"password\":\"$TP1\"}" "$base/api/login" | tr -d '"\r\n ')
+           t2=$(curl -s -m 8 -X POST -H "$j" -d "{\"username\":\"zz_test2\",\"password\":\"$TP2\"}" "$base/api/login" | tr -d '"\r\n ')
+           case "$t1$t2" in
+               eyJ*eyJ*) ;;
+               *) echo "FAIL  web page: an extra user can't log in (the same password as SMB)"
+                  printf '%s\n%s\n' "$W1" "$W2" | grep '^Web page:' | sed 's/^/        /'
+                  echo "      what the web page answers:"
+                  admin_cmd web-diag 2>&1 | sed 's/^/        /'
+                  return 1 ;;
+           esac ;;
     esac
     echo "PASS  web page: extra users log in with their own password"
     out=$(curl -s -m 8 -H "X-Auth: $t1" "$base/api/resources/")
@@ -11946,18 +12113,19 @@ web_checks() {
         echo "PASS  web page: an extra user sees only the folder it was given"
     else
         ok=1; echo "FAIL  web page: an extra user's view is wrong (it should show only its own folder)"
+        echo "$out" | grep -q '"Android"' && sec_bad=1
     fi
     out=$(curl -s -m 8 -H "X-Auth: $t1" --path-as-is "$base/api/resources/../")
-    if echo "$out" | grep -q '"Android"'; then ok=1; echo "FAIL  web page: an extra user can climb out of its folder"; fi
+    if echo "$out" | grep -q '"Android"'; then ok=1; sec_bad=1; echo "FAIL  web page: an extra user can climb out of its folder"; fi
     code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -X POST -H "X-Auth: $t1" -d x "$base/api/resources/zz_probe.txt")
     if [ "$code" = 403 ]; then
         echo "PASS  web page: read-only is enforced"
     else
-        ok=1; echo "FAIL  web page: a read-only extra user could write (HTTP $code)"
+        ok=1; sec_bad=1; echo "FAIL  web page: a read-only extra user could write (HTTP $code)"
         as_root "rm -f '$SHARE_PATH/.a30s-smbtest1/zz_probe.txt'" >/dev/null 2>&1
     fi
     code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -X POST -H "X-Auth: $t2" -d x "$base/api/resources/zz_probe.txt")
-    if [ "$code" = 200 ] || [ "$code" = 201 ]; then
+    if [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 204 ]; then
         echo "PASS  web page: read & write is enforced too"
         curl -s -m 8 -o /dev/null -X DELETE -H "X-Auth: $t2" "$base/api/resources/zz_probe.txt"
     else
@@ -11966,8 +12134,12 @@ web_checks() {
     if [ $ok -ne 0 ]; then
         echo "      what the web page answers:"
         admin_cmd web-diag 2>&1 | sed 's/^/        /'
-        admin_cmd web off >/dev/null 2>&1
-        echo "      -> the extra users' web logins are SWITCHED OFF (SMB is not affected). Send this output so it can be fixed."
+        if [ $sec_bad -ne 0 ]; then
+            admin_cmd web off >/dev/null 2>&1
+            echo "      -> the extra users' web logins are SWITCHED OFF for safety (SMB is not affected). Send this output so it can be fixed."
+        else
+            echo "      -> extra web logins were kept ON (no isolation hole found). Run: smb logs web"
+        fi
         return 1
     fi
     return 0
@@ -12117,7 +12289,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v61, rev 6100)."
+        echo "Installed: the  smb  command is now this version (v62, rev 6200)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -12246,7 +12418,7 @@ start_smb_daemons() {
     ACTIVE_SMB_PORT=""
     echo "== Starting nmbd (LAN name broadcast, best-effort) =="
     nmbd_bin=$(tool_bin nmbd)
-    as_root "$LDP $(shq "$nmbd_bin") -D --configfile=$(shq "$CONF")" >/dev/null 2>&1
+    as_root "ulimit -f unlimited 2>/dev/null || true; $LDP $(shq "$nmbd_bin") -D --configfile=$(shq "$CONF")" >/dev/null 2>&1
 
     echo "== Starting smbd =="
     start_smbd ""
@@ -12455,8 +12627,10 @@ cmd_web() {
             svc_hold web
             start_web; rc=$?
             if [ $rc -eq 0 ] && admin_ready; then
-                admin_init >/dev/null 2>&1
-                admin_cmd web-sync >/dev/null 2>&1
+                local wout
+                wout=$(admin_init 2>&1) || [ -z "$wout" ] || echo "$wout" | sed 's/^/   /'
+                wout=$(admin_cmd web-sync 2>&1)
+                [ -n "$wout" ] && echo "$wout" | sed 's/^/   /'
             fi
             svc_unhold web
             if [ $rc -eq 0 ]; then
@@ -12720,7 +12894,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v61 / rev 6100)"
+    echo " RootSMB Doctor  (v62 / rev 6200)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -12744,7 +12918,8 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6100" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6200" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  extra web      : $(as_root "test -f $(shq "$ADMIN_DIR/weboff")" 2>/dev/null && echo "PAUSED (run: smb web on)" || echo "ON")"
     else
         echo "  admin.json rev : missing"
     fi
@@ -12826,6 +13001,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v61" ;;
+    version|-v|--version) echo "smb v62" ;;
     *)              usage ;;
 esac

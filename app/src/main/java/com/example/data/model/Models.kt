@@ -52,9 +52,9 @@ data class RootInfo(
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
-        const val BUNDLED_SCRIPT_VERSION = "v61"
-        const val BUNDLED_SCRIPT_REV = 6100
-        const val BUNDLED_SCRIPT_PATCH = 1
+        const val BUNDLED_SCRIPT_VERSION = "v62"
+        const val BUNDLED_SCRIPT_REV = 6200
+        const val BUNDLED_SCRIPT_PATCH = 0
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val patchRegex = Regex("""(?m)^#\s*smb-patch:\s*(\d+)""")
