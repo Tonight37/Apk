@@ -22,8 +22,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
-            LaunchedEffect(state.darkTheme) {
-                if (state.darkTheme) {
+            LaunchedEffect(state.appearance.isDark, state.appearance.themeMode) {
+                if (state.appearance.isDark) {
                     enableEdgeToEdge(
                         statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
                         navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -35,7 +35,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            RootSmbTheme(darkTheme = state.darkTheme) {
+            RootSmbTheme(darkTheme = state.darkTheme, appearance = state.appearance) {
                 RootSmbAppScreen(state = state, viewModel = viewModel)
             }
         }

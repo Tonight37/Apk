@@ -49,6 +49,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.RootStatus
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.BackdropStyle
+import com.example.ui.theme.CardStyle
+import com.example.ui.theme.LocalAppAppearance
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -59,12 +63,33 @@ import java.util.Locale
  */
 @Composable
 fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
+    val appearance = LocalAppAppearance.current
+    val effectiveDark = appearance.isDark || darkTheme
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
     val base = MaterialTheme.colorScheme.background
-    val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (darkTheme) 0.048f else 0.034f)
-    val topAlpha = if (darkTheme) 0.15f else 0.085f
-    val sideAlpha = if (darkTheme) 0.11f else 0.065f
+    if (appearance.backdropStyle == BackdropStyle.FLAT) {
+        return this.background(base)
+    }
+    val showGrid = appearance.backdropStyle == BackdropStyle.AURORA_GRID
+    val isAmoled = appearance.themeMode == AppThemeMode.AMOLED
+    val gridColor = MaterialTheme.colorScheme.onSurface.copy(
+        alpha = when {
+            !effectiveDark -> 0.034f
+            isAmoled -> 0.036f
+            else -> 0.048f
+        },
+    )
+    val topAlpha = when {
+        !effectiveDark -> 0.085f
+        isAmoled -> 0.11f
+        else -> 0.15f
+    }
+    val sideAlpha = when {
+        !effectiveDark -> 0.065f
+        isAmoled -> 0.08f
+        else -> 0.11f
+    }
     return this
         .background(base)
         .drawWithCache {
@@ -92,10 +117,8 @@ fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
                 center = c3,
                 radius = r3,
             )
-            // Compute the architectural dot matrix once per size and render in one GPU drawPoints call.
-            val step = 24.dp.toPx()
-            val dotStroke = 2.dp.toPx()
-            val dots = if (step > 0f && w > 0f && h > 0f) {
+            val dots = if (showGrid && w > 0f && h > 0f) {
+                val step = 24.dp.toPx()
                 val cols = ((w - step * 0.5f) / step).toInt().coerceAtLeast(0) + 1
                 val rows = ((h - step * 0.5f) / step).toInt().coerceAtLeast(0) + 1
                 ArrayList<Offset>(cols * rows).apply {
@@ -112,6 +135,7 @@ fun Modifier.ambientDeckBackdrop(darkTheme: Boolean): Modifier {
             } else {
                 emptyList()
             }
+            val dotStroke = 2.dp.toPx()
             onDrawBehind {
                 drawCircle(brush = b1, radius = r1, center = c1)
                 drawCircle(brush = b2, radius = r2, center = c2)
@@ -136,7 +160,8 @@ fun PulseStatusDot(
     size: Dp = 8.dp,
     modifier: Modifier = Modifier,
 ) {
-    if (active) {
+    val animate = active && !LocalAppAppearance.current.reducedMotion
+    if (animate) {
         val transition = rememberInfiniteTransition(label = "pulse_dot")
         val haloScale by transition.animateFloat(
             initialValue = 1.15f,
@@ -197,25 +222,31 @@ fun GlowHeroSurface(
     shape: Shape = MaterialTheme.shapes.large,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val appearance = LocalAppAppearance.current
+    val isFlat = appearance.cardStyle == CardStyle.OUTLINED
     val baseColor = MaterialTheme.colorScheme.surface
-    val secondaryGlow = if (glowColor == Color.Transparent) Color.Transparent else glowColor
-    val surfaceTop = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+    val secondaryGlow = if (glowColor == Color.Transparent || isFlat) Color.Transparent else glowColor
+    val surfaceTop = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (isFlat) 0f else 0.28f)
     Surface(
         shape = shape,
         color = baseColor,
-        tonalElevation = 2.dp,
-        shadowElevation = 6.dp,
+        tonalElevation = if (isFlat) 0.dp else 2.dp,
+        shadowElevation = if (isFlat) 0.dp else 6.dp,
         border = BorderStroke(
-            width = 1.dp,
+            width = if (isFlat) 1.2.dp else 1.dp,
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    borderColor.copy(alpha = (borderColor.alpha * 1.3f).coerceAtMost(0.95f)),
-                    borderColor.copy(alpha = (borderColor.alpha * 0.45f).coerceAtLeast(0.14f)),
+                    borderColor.copy(alpha = (borderColor.alpha * if (isFlat) 1.15f else 1.3f).coerceAtMost(0.95f)),
+                    borderColor.copy(alpha = (borderColor.alpha * if (isFlat) 0.65f else 0.45f).coerceAtLeast(0.18f)),
                 ),
             ),
         ),
         modifier = modifier.fillMaxWidth(),
     ) {
+        if (isFlat) {
+            Box(modifier = Modifier.fillMaxWidth(), content = content)
+            return@Surface
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()

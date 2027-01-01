@@ -7,6 +7,13 @@ import com.example.data.model.JobHistoryItem
 import com.example.data.model.RuntimeMode
 import com.example.data.model.ScriptSnapshot
 import com.example.data.script.ScriptParser
+import com.example.ui.theme.AccentPalette
+import com.example.ui.theme.AppAppearance
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.BackdropStyle
+import com.example.ui.theme.CardStyle
+import com.example.ui.theme.CornerStyle
+import com.example.ui.theme.LayoutDensity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -71,7 +78,50 @@ class ScriptRepository(private val context: Context) {
     var darkTheme: Boolean
         get() = prefs.getBoolean(KEY_DARK_THEME, true)
         set(value) {
-            prefs.edit().putBoolean(KEY_DARK_THEME, value).apply()
+            val currentMode = AppThemeMode.fromId(prefs.getString(KEY_THEME_MODE, null))
+            val nextMode = if (!value) {
+                AppThemeMode.LIGHT
+            } else if (currentMode == AppThemeMode.AMOLED) {
+                AppThemeMode.AMOLED
+            } else {
+                AppThemeMode.DARK
+            }
+            prefs.edit()
+                .putBoolean(KEY_DARK_THEME, value)
+                .putString(KEY_THEME_MODE, nextMode.id)
+                .apply()
+        }
+
+    var appearance: AppAppearance
+        get() {
+            val legacyDark = prefs.getBoolean(KEY_DARK_THEME, true)
+            val savedMode = prefs.getString(KEY_THEME_MODE, null)
+            val themeMode = if (savedMode != null) {
+                AppThemeMode.fromId(savedMode)
+            } else {
+                if (legacyDark) AppThemeMode.DARK else AppThemeMode.LIGHT
+            }
+            return AppAppearance(
+                themeMode = themeMode,
+                accent = AccentPalette.fromId(prefs.getString(KEY_ACCENT, null)),
+                backdropStyle = BackdropStyle.fromId(prefs.getString(KEY_BACKDROP_STYLE, null)),
+                cornerStyle = CornerStyle.fromId(prefs.getString(KEY_CORNER_STYLE, null)),
+                cardStyle = CardStyle.fromId(prefs.getString(KEY_CARD_STYLE, null)),
+                density = LayoutDensity.fromId(prefs.getString(KEY_DENSITY, null)),
+                reducedMotion = prefs.getBoolean(KEY_REDUCED_MOTION, false),
+            )
+        }
+        set(value) {
+            prefs.edit()
+                .putBoolean(KEY_DARK_THEME, value.isDark)
+                .putString(KEY_THEME_MODE, value.themeMode.id)
+                .putString(KEY_ACCENT, value.accent.id)
+                .putString(KEY_BACKDROP_STYLE, value.backdropStyle.id)
+                .putString(KEY_CORNER_STYLE, value.cornerStyle.id)
+                .putString(KEY_CARD_STYLE, value.cardStyle.id)
+                .putString(KEY_DENSITY, value.density.id)
+                .putBoolean(KEY_REDUCED_MOTION, value.reducedMotion)
+                .apply()
         }
 
     fun getActiveScriptFile(): File = activeScriptFile
@@ -158,8 +208,8 @@ class ScriptRepository(private val context: Context) {
             if (!bundledInfo.isLikelyTruncated && (
                     bundledChanged ||
                         currentInfo.isLikelyTruncated ||
-                        !currentActive.contains("A30s file server manager (v55)") ||
-                        !currentActive.contains("smb-rev: 5500") ||
+                        !currentActive.contains("A30s file server manager (v60)") ||
+                        !currentActive.contains("smb-rev: 6000") ||
                         !currentActive.contains("allow insecure wide links") ||
                         !currentActive.contains("_set_adb_tcp") ||
                         !currentActive.contains("_adb_tcp_listening") ||
@@ -400,8 +450,15 @@ class ScriptRepository(private val context: Context) {
         private const val KEY_PREFIX_EXPLICIT = "termux_prefix_explicit"
         private const val KEY_AUTO_START_BOOT = "auto_start_boot"
         private const val KEY_DARK_THEME = "dark_theme"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_ACCENT = "accent_palette"
+        private const val KEY_BACKDROP_STYLE = "backdrop_style"
+        private const val KEY_CORNER_STYLE = "corner_style"
+        private const val KEY_CARD_STYLE = "card_style"
+        private const val KEY_DENSITY = "layout_density"
+        private const val KEY_REDUCED_MOTION = "reduced_motion"
         private const val KEY_BUNDLED_VERSION = "bundled_script_version"
-        private const val CURRENT_BUNDLED_VERSION = 5500
+        private const val CURRENT_BUNDLED_VERSION = 6000
         private const val MAX_SNAPSHOTS = 25
         private const val MAX_HISTORY = 30
     }

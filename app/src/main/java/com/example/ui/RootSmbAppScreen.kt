@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
@@ -94,6 +95,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.data.model.AppTab
 import com.example.data.model.RootInfo
+import com.example.ui.components.AppearanceSheet
 import com.example.ui.components.ConfirmationDialog
 import com.example.ui.components.CrashReportDialog
 import com.example.ui.components.DeployErrorDialog
@@ -277,6 +279,16 @@ fun RootSmbAppScreen(
                             }
                         },
                         actions = {
+                            IconButton(
+                                onClick = { viewModel.openAppearanceSheet(true) },
+                                modifier = Modifier.testTag("customize_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Palette,
+                                    contentDescription = "Customize appearance",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                             IconButton(
                                 onClick = { viewModel.toggleTheme() },
                                 modifier = Modifier.testTag("theme_toggle_button"),
@@ -483,8 +495,12 @@ fun RootSmbAppScreen(
                         AnimatedContent(
                             targetState = state.activeTab,
                             transitionSpec = {
-                                (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 28 }) togetherWith
-                                    fadeOut(tween(100))
+                                if (state.appearance.reducedMotion) {
+                                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                } else {
+                                    (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 28 }) togetherWith
+                                        fadeOut(tween(100))
+                                }
                             },
                             label = "tab_transition",
                         ) { tab ->
@@ -565,7 +581,7 @@ fun RootSmbAppScreen(
                                     onCheckSyntax = { viewModel.runSyntaxCheck() },
                                     onDeploy = { viewModel.deployScriptToTermux() },
                                     onImport = { importLauncher.launch(arrayOf("*/*")) },
-                                    onExport = { exportLauncher.launch("smb_v55.sh") },
+                                    onExport = { exportLauncher.launch("smb_v60.sh") },
                                     onPullTermux = { viewModel.pullScriptFromTermux() },
                                     onOpenSnapshots = { viewModel.openSnapshotsSheet(true) },
                                     onShowDiff = { viewModel.previewEditorDiffAgainstOriginal() },
@@ -589,6 +605,15 @@ fun RootSmbAppScreen(
                 }
             }
         }
+    }
+
+    if (state.showAppearanceSheet) {
+        AppearanceSheet(
+            appearance = state.appearance,
+            onUpdate = { transform -> viewModel.updateAppearance(transform) },
+            onReset = { viewModel.resetAppearance() },
+            onDismiss = { viewModel.openAppearanceSheet(false) },
+        )
     }
 
     if (state.showSnapshotsSheet) {

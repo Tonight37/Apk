@@ -126,6 +126,7 @@ import com.example.ui.components.StatusBadge
 import com.example.ui.components.WindowChromeDots
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalAppAppearance
 import com.example.ui.theme.TerminalBorder
 import com.example.ui.theme.TerminalCanvas
 import com.example.ui.theme.TerminalStderr
@@ -174,10 +175,11 @@ fun DashboardScreen(
         state.consoleLogs.takeLast(5)
     }
 
+    val compact = LocalAppAppearance.current.isCompact
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 10.dp else 14.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
     ) {
         // Hero Root & Deployment Command Deck
         item(key = "hero_card") {
@@ -195,7 +197,7 @@ fun DashboardScreen(
 
         // Outdated runtime script upgrade banner
         if (state.rootInfo.isGranted && state.rootInfo.isTermuxOutdated && !state.validation.isLikelyTruncated) {
-            item(key = "upgrade_v55_banner") {
+            item(key = "upgrade_v60_banner") {
                 val installedLabel = when {
                     state.rootInfo.termuxScriptVersion.isNotBlank() && state.rootInfo.termuxScriptRev > 0 ->
                         "${state.rootInfo.termuxScriptVersion} (rev ${state.rootInfo.termuxScriptRev})"

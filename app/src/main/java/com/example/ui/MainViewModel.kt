@@ -33,6 +33,8 @@ import com.example.data.root.LibsuRootEngine
 import com.example.data.root.RootEngine
 import com.example.data.script.ScriptParser
 import com.example.service.RootSmbKeepAliveService
+import com.example.ui.theme.AppAppearance
+import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,6 +63,8 @@ data class PendingConfirmation(
 data class MainUiState(
     val activeTab: AppTab = AppTab.CONTROL,
     val darkTheme: Boolean = true,
+    val appearance: AppAppearance = AppAppearance(),
+    val showAppearanceSheet: Boolean = false,
     val termuxPrefix: String = ScriptRepository.DEFAULT_STANDALONE_PREFIX,
     val rootInfo: RootInfo = RootInfo(),
     val telemetry: DeviceTelemetry = DeviceTelemetry(),
@@ -139,7 +143,8 @@ class MainViewModel private constructor(
 
     private val _uiState = MutableStateFlow(
         MainUiState(
-            darkTheme = repo.darkTheme,
+            darkTheme = repo.appearance.isDark,
+            appearance = repo.appearance,
             termuxPrefix = repo.termuxPrefix,
             autoStartOnBoot = repo.autoStartOnBoot,
             screenConfig = repo.loadScreenConfig(),
@@ -678,9 +683,28 @@ class MainViewModel private constructor(
     }
 
     fun toggleTheme() {
-        val next = !_uiState.value.darkTheme
-        repo.darkTheme = next
-        _uiState.update { it.copy(darkTheme = next) }
+        val current = _uiState.value.appearance
+        val nextMode = if (current.isDark) AppThemeMode.LIGHT else AppThemeMode.DARK
+        val next = current.copy(themeMode = nextMode)
+        repo.appearance = next
+        _uiState.update { it.copy(darkTheme = next.isDark, appearance = next) }
+    }
+
+    fun openAppearanceSheet(show: Boolean) {
+        _uiState.update { it.copy(showAppearanceSheet = show) }
+    }
+
+    fun updateAppearance(transform: (AppAppearance) -> AppAppearance) {
+        val next = transform(_uiState.value.appearance)
+        repo.appearance = next
+        _uiState.update { it.copy(darkTheme = next.isDark, appearance = next) }
+    }
+
+    fun resetAppearance() {
+        val defaults = AppAppearance()
+        repo.appearance = defaults
+        _uiState.update { it.copy(darkTheme = defaults.isDark, appearance = defaults) }
+        showMessage("Appearance reset to defaults")
     }
 
     fun toggleAutoOpenConsole() {

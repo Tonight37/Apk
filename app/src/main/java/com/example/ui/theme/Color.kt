@@ -69,3 +69,12 @@ val TerminalWarn = Color(0xFFF5C54E)
 val TerminalPrompt = Color(0xFF34EBA5)
 val TerminalComment = Color(0xFF6B7F98)
 val TerminalKeyword = Color(0xFFC084FC)
+
+// True AMOLED black precision surfaces
+val AmoledBg = Color(0xFF000000)
+val AmoledSurface = Color(0xFF070A0F)
+val AmoledSurfaceVariant = Color(0xFF101620)
+val AmoledSurfaceHigh = Color(0xFF182230)
+val AmoledOutline = Color(0xFF2A394D)
+val AmoledOutlineVariant = Color(0xFF1A2432)
+

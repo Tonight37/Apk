@@ -80,6 +80,8 @@ import com.example.ui.MainUiState
 import com.example.ui.components.GlowHeroSurface
 import com.example.ui.components.SectionHeaderRow
 import com.example.ui.components.StatusBadge
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalAppAppearance
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -118,13 +120,19 @@ fun UsersScreen(
         onNotify("Copied $label")
     }
 
+    val compact = LocalAppAppearance.current.isCompact
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("users_list"),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(
+                start = if (compact) 12.dp else 16.dp,
+                end = if (compact) 12.dp else 16.dp,
+                top = if (compact) 8.dp else 12.dp,
+                bottom = 28.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
         ) {
             item(key = "users_hero") {
                 GlowHeroSurface(
@@ -884,7 +892,7 @@ private fun CopyDetailRow(
                 Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     text = value,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
