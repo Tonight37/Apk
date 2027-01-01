@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v60) -- Standalone Alpine + Termux
-# smb-rev: 6000
+# A30s file server manager (v61) -- Standalone Alpine + Termux
+# smb-rev: 6100
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -1446,7 +1446,7 @@ the key for its own password. Every extra share forces file access as root (exac
 the main login). The main shares and every extra share are reached through per-login folders
 (links/), so a login that has no folder there can't open the share at all.
 """
-import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, sys, threading, time, zlib
+import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.parse, urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6938,16 +6938,21 @@ def ms_set_main(name, new_name=None, pw=None):
             raise
 
 
-# ================================================================ movies that browsers can't play (new in v22)
+# ================================================================ movies that browsers can't play (new in v22, HLS & max-quality in v61): smb movies check|convert|status|stop
 # A browser plays a movie with its own built-in player, so a file only works if that browser knows how it is packed.
 # Every browser knows MP4 + H.264 picture + AAC (or MP3) sound. Anything else (MKV/AVI wrappers, H.265/HEVC, Dolby or DTS
-# sound, 10-bit...) plays in VLC but only on SOME devices in a browser. "smb movies check" finds those files and
-# "smb movies convert" makes a web-friendly copy next to each one ("Movie.mkv" -> "Movie.web.mp4"). Originals are never
-# touched. It uses the cheapest fix that works: re-wrap only, fix the sound only, or a full re-encode.
+# sound, 10-bit, or HLS .m3u8 segmented video directories) plays in VLC or downloaders but not directly as a single file everywhere.
+# "smb movies check" finds those files and HLS streams and "smb movies convert" makes a universal high-quality copy next to
+# each one ("Movie.mkv" -> "Movie.web.mp4" or "Folder/index.m3u8" -> "Folder/Folder.web.mp4"). Originals are never touched.
+# Whenever picture and/or sound are already compatible it uses lossless -c copy (zero quality loss).
 MOVIE_EXT = (".mkv", ".mp4", ".m4v", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob",
              ".webm", ".3gp", ".divx", ".asf", ".ogv")
+HLS_EXT = (".m3u8", ".m3u")
+GENERIC_HLS_STEMS = {"index", "playlist", "master", "main", "stream", "video", "chunklist", "manifest"}
+SEG_CAND_EXT = (".m4s", ".ts", ".aac", ".m4a", ".mts", ".m2ts")
 WEB_SUFFIX = ".web.mp4"
 GOOD_AUDIO = ("aac", "mp3")
+MV_QUALITY_MODES = ("highest", "balanced")
 MV_STATUS = os.path.join(DIR, "movies.json")
 MV_PLAN = os.path.join(DIR, "movies.plan.json")
 MV_LOG = os.path.join(DIR, "movies.log")
@@ -6961,6 +6966,7 @@ VNAMES = {"hevc": "H.265 (HEVC)", "mpeg4": "MPEG-4/DivX/Xvid", "msmpeg4v3": "old
 ANAMES = {"ac3": "Dolby AC3", "eac3": "Dolby Digital Plus", "dts": "DTS", "truehd": "Dolby TrueHD", "flac": "FLAC",
           "opus": "Opus", "vorbis": "Vorbis", "wmav2": "Windows Media", "wmav1": "Windows Media", "wmapro": "Windows Media",
           "mp2": "MP2", "alac": "Apple Lossless"}
+_MV_FILTERS_CACHE = {}
 
 
 def mv_tool(prefix, name):
@@ -6990,7 +6996,441 @@ def mv_env(prefix):
     return e
 
 
-def mv_probe(prefix, path):
+def _mv_has_zscale(prefix):
+    if prefix in _MV_FILTERS_CACHE:
+        return _MV_FILTERS_CACHE[prefix]
+    ok = False
+    try:
+        r = subprocess.run([mv_tool(prefix, "ffmpeg"), "-hide_banner", "-filters"],
+                           capture_output=True, text=True, timeout=15, env=mv_env(prefix))
+        txt = r.stdout or ""
+        ok = bool(re.search(r"\bzscale\b", txt) and re.search(r"\btonemap\b", txt))
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _MV_FILTERS_CACHE[prefix] = ok
+    return ok
+
+
+def _mv_nat_key(s):
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", str(s or ""))]
+
+
+def mv_web_path(src):
+    d = os.path.dirname(src)
+    stem, ext = os.path.splitext(os.path.basename(src))
+    low_ext = ext.lower()
+    if low_ext in HLS_EXT or (low_ext == ".mp4" and stem.lower().startswith("init")):
+        parent_name = os.path.basename(d)
+        if (stem.lower() in GENERIC_HLS_STEMS or stem.lower().startswith("init")) and parent_name and parent_name not in ("0", "emulated", "storage"):
+            return os.path.join(d, parent_name + WEB_SUFFIX)
+    return os.path.join(d, stem + WEB_SUFFIX)
+
+
+def mv_has_web_copy(src):
+    return os.path.exists(mv_web_path(src)) or os.path.exists(os.path.splitext(src)[0] + WEB_SUFFIX)
+
+
+def _mv_is_orphan_fmp4_dir(dirpath, files=None):
+    if files is None:
+        try:
+            files = sorted(os.listdir(dirpath))
+        except OSError:
+            return False, None, []
+    inits = sorted((f for f in files if f.lower().startswith("init") and f.lower().endswith(".mp4")), key=_mv_nat_key)
+    m4s = sorted((f for f in files if f.lower().endswith(".m4s") and not f.startswith(".")), key=_mv_nat_key)
+    has_m3u8 = any(f.lower().endswith(HLS_EXT) and not f.startswith(".") for f in files)
+    if not has_m3u8 and inits and len(m4s) >= 2:
+        return True, os.path.join(dirpath, inits[0]), [os.path.join(dirpath, x) for x in m4s]
+    return False, None, []
+
+
+def _mv_hls_attr(line, key):
+    m = re.search(r'(?:^|[,\s:])' + re.escape(key) + r'="([^"]*)"', line)
+    if m:
+        return m.group(1)
+    m = re.search(r'(?:^|[,\s:])' + re.escape(key) + r'=([^,\s]*)', line)
+    return m.group(1) if m else ""
+
+
+def _mv_build_local_index(base_dir):
+    by_exact, by_lower = {}, {}
+    try:
+        for root, dirs, files in os.walk(base_dir):
+            rel_depth = os.path.relpath(root, base_dir)
+            depth = 0 if rel_depth == "." else rel_depth.count(os.sep) + 1
+            if depth >= 2:
+                dirs[:] = []
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for f in files:
+                if f.startswith("."):
+                    continue
+                fp = os.path.realpath(os.path.join(root, f))
+                by_exact.setdefault(f, fp)
+                by_lower.setdefault(f.lower(), fp)
+    except OSError:
+        pass
+    return by_exact, by_lower
+
+
+def _mv_resolve_local_file(base_dir, ref, local_index=None):
+    raw = str(ref or "").strip().strip('"').strip("'")
+    if not raw or raw.startswith("data:"):
+        return None
+    clean = urllib.parse.urlsplit(raw).path if "://" in raw else raw.split("?", 1)[0].split("#", 1)[0]
+    clean = urllib.parse.unquote(clean).replace("\\", "/").strip()
+    if not clean:
+        return None
+    cands = []
+    if not os.path.isabs(clean):
+        cands.append(os.path.join(base_dir, clean))
+    elif clean.startswith(STORAGE) or inside(clean, base_dir):
+        cands.append(clean)
+    bn = os.path.basename(clean.rstrip("/"))
+    if bn:
+        cands.append(os.path.join(base_dir, bn))
+        if local_index:
+            exact, low = local_index
+            if bn in exact:
+                cands.append(exact[bn])
+            elif bn.lower() in low:
+                cands.append(low[bn.lower()])
+    for c in cands:
+        try:
+            rp = os.path.realpath(c)
+            if os.path.isfile(rp):
+                return rp
+        except OSError:
+            pass
+    return None
+
+
+def _mv_plan_json_hints(base_dir, local_index):
+    hints = {}
+    pjson = os.path.join(base_dir, "plan.json")
+    if not os.path.isfile(pjson):
+        return hints
+    try:
+        data = json.load(open(pjson, errors="replace"))
+    except (OSError, ValueError):
+        return hints
+
+    def walk_obj(obj):
+        if isinstance(obj, dict):
+            u = obj.get("url") or obj.get("uri") or obj.get("src")
+            f = obj.get("file") or obj.get("filename") or obj.get("name") or obj.get("path") or obj.get("dest")
+            if isinstance(u, str) and isinstance(f, str):
+                rp = _mv_resolve_local_file(base_dir, f, local_index)
+                if rp:
+                    hints[u.strip()] = rp
+            for v in obj.values():
+                walk_obj(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk_obj(v)
+
+    walk_obj(data)
+    return hints
+
+
+def mv_hls_inspect(path, _seen=None):
+    """Parse an HLS playlist (or orphan init+m4s folder) into resolved local paths, total bytes, and metadata."""
+    real = os.path.realpath(path)
+    base_dir = os.path.dirname(real)
+    seen = set(_seen or ())
+    seen.add(real)
+    out = {"kind": "hls", "path": path, "resolved_lines": None, "audio_lines": None, "audio_files": set(),
+           "all_files": set(), "child_playlists": set(), "seg_files": [], "init_file": None, "is_fmp4": False,
+           "is_ts": False, "encrypted": False, "drm": False, "total_bytes": 0, "seg_count": 0, "duration": 0.0,
+           "error": ""}
+    if not path.lower().endswith(HLS_EXT):
+        is_orph, init_p, m4s_list = _mv_is_orphan_fmp4_dir(base_dir)
+        if not is_orph or os.path.realpath(init_p) != real:
+            out["error"] = "not an HLS playlist"
+            return out
+        init_rp = os.path.realpath(init_p)
+        seg_rps = [os.path.realpath(x) for x in m4s_list]
+        lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:0",
+                 "#EXT-X-PLAYLIST-TYPE:VOD", '#EXT-X-MAP:URI="%s"' % init_rp]
+        for sp in seg_rps:
+            lines.extend(["#EXTINF:6.0,", sp])
+        lines.append("#EXT-X-ENDLIST")
+        all_f = {init_rp} | set(seg_rps)
+        out.update(resolved_lines=lines, all_files=all_f, seg_files=seg_rps, init_file=init_rp,
+                   is_fmp4=True, seg_count=len(seg_rps),
+                   total_bytes=sum(os.path.getsize(x) for x in all_f if os.path.isfile(x)))
+        return out
+
+    try:
+        raw_txt = open(real, "r", encoding="utf-8-sig", errors="replace").read()
+    except OSError as e:
+        out["error"] = "couldn't read playlist (%s)" % e
+        return out
+    lines = [ln.strip() for ln in raw_txt.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    local_index = _mv_build_local_index(base_dir)
+
+    # Master playlist: pick highest resolution / highest bandwidth local variant + matching audio playlist.
+    if any(ln.startswith("#EXT-X-STREAM-INF") for ln in lines):
+        audio_tracks = []
+        variants = []
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("#EXT-X-MEDIA:"):
+                if _mv_hls_attr(ln, "TYPE").upper() == "AUDIO":
+                    auri = _mv_hls_attr(ln, "URI")
+                    arp = _mv_resolve_local_file(base_dir, auri, local_index) if auri else None
+                    if arp:
+                        out["child_playlists"].add(arp)
+                    audio_tracks.append({
+                        "group": _mv_hls_attr(ln, "GROUP-ID"),
+                        "default": _mv_hls_attr(ln, "DEFAULT").upper() == "YES",
+                        "auto": _mv_hls_attr(ln, "AUTOSELECT").upper() == "YES",
+                        "path": arp,
+                    })
+            elif ln.startswith("#EXT-X-STREAM-INF:"):
+                res_s = _mv_hls_attr(ln, "RESOLUTION")
+                pixels = 0
+                if "x" in res_s.lower():
+                    try:
+                        rw, rh = res_s.lower().split("x", 1)
+                        pixels = int(rw) * int(rh)
+                    except ValueError:
+                        pixels = 0
+                try:
+                    bw = int(_mv_hls_attr(ln, "BANDWIDTH") or 0)
+                except ValueError:
+                    bw = 0
+                agrp = _mv_hls_attr(ln, "AUDIO")
+                j = i + 1
+                while j < len(lines) and lines[j].startswith("#"):
+                    j += 1
+                if j < len(lines):
+                    vrp = _mv_resolve_local_file(base_dir, lines[j], local_index)
+                    if vrp:
+                        out["child_playlists"].add(vrp)
+                    variants.append({"pixels": pixels, "bw": bw, "audio": agrp, "path": vrp})
+                i = j
+            i += 1
+        local_vars = [v for v in variants if v["path"] and v["path"] not in seen]
+        if not local_vars:
+            out["error"] = "HLS master playlist has no downloaded stream files"
+            return out
+        local_vars.sort(key=lambda v: (v["pixels"], v["bw"]), reverse=True)
+        best = local_vars[0]
+        child = mv_hls_inspect(best["path"], seen)
+        child["child_playlists"].update(out["child_playlists"])
+        child["child_playlists"].add(best["path"])
+        child["path"] = path
+        if best["audio"]:
+            atr = [t for t in audio_tracks if t["group"] == best["audio"] and t["path"] and t["path"] not in seen]
+            atr.sort(key=lambda t: (t["default"], t["auto"]), reverse=True)
+            if atr:
+                ach = mv_hls_inspect(atr[0]["path"], seen)
+                child["child_playlists"].add(atr[0]["path"])
+                if not ach["error"] and ach["resolved_lines"]:
+                    child["audio_lines"] = ach["resolved_lines"]
+                    child["all_files"].update(ach["all_files"])
+                    child["total_bytes"] = sum(os.path.getsize(x) for x in child["all_files"] if os.path.isfile(x))
+        return child
+
+    hints = _mv_plan_json_hints(base_dir, local_index)
+    out_lines = []
+    seg_entries = []
+    inits_seen = []
+    cur_dur = 0.0
+    total_dur = 0.0
+    has_endlist = False
+    for ln in lines:
+        if ln.startswith("#EXT-X-ENDLIST"):
+            has_endlist = True
+            out_lines.append(ln)
+            continue
+        if ln.startswith("#EXTINF:"):
+            try:
+                cur_dur = float(ln.split(":", 1)[1].split(",", 1)[0].strip())
+            except ValueError:
+                cur_dur = 0.0
+            total_dur += max(0.0, cur_dur)
+            out_lines.append(ln)
+            continue
+        if ln.startswith("#EXT-X-KEY:"):
+            meth = _mv_hls_attr(ln, "METHOD").upper()
+            if meth.startswith("SAMPLE-AES") or meth in ("FAIRPLAY", "WIDEVINE", "PLAYREADY"):
+                out["drm"] = True
+                out["error"] = "DRM-protected HLS stream cannot be converted"
+                return out
+            if meth and meth != "NONE":
+                out["encrypted"] = True
+                kuri = _mv_hls_attr(ln, "URI")
+                if kuri and not kuri.startswith("data:"):
+                    krp = hints.get(kuri) or _mv_resolve_local_file(base_dir, kuri, local_index)
+                    if not krp:
+                        out["error"] = "missing HLS decryption key file"
+                        return out
+                    out["all_files"].add(krp)
+                    ln = re.sub(r'URI="[^"]*"', lambda _m, _p=krp: 'URI="%s"' % _p, ln, count=1)
+            out_lines.append(ln)
+            continue
+        if ln.startswith("#EXT-X-MAP:"):
+            muri = _mv_hls_attr(ln, "URI")
+            mrp = hints.get(muri) or _mv_resolve_local_file(base_dir, muri, local_index)
+            if not mrp:
+                inits = sorted((os.path.realpath(os.path.join(base_dir, f)) for f in os.listdir(base_dir)
+                                if f.lower().startswith("init") and f.lower().endswith(".mp4")), key=_mv_nat_key) if os.path.isdir(base_dir) else []
+                if len(inits) == 1:
+                    mrp = inits[0]
+            if not mrp:
+                out["error"] = "missing HLS init file (%s)" % (os.path.basename(muri) or "init.mp4")
+                return out
+            out["all_files"].add(mrp)
+            inits_seen.append(mrp)
+            if 'URI="' in ln:
+                ln = re.sub(r'URI="[^"]*"', lambda _m, _p=mrp: 'URI="%s"' % _p, ln, count=1)
+            else:
+                ln = re.sub(r'URI=[^,\s]*', lambda _m, _p=mrp: 'URI="%s"' % _p, ln, count=1)
+            out_lines.append(ln)
+            continue
+        if ln.startswith("#"):
+            out_lines.append(ln)
+            continue
+        rp = hints.get(ln) or _mv_resolve_local_file(base_dir, ln, local_index)
+        seg_entries.append([len(out_lines), ln, rp])
+        out_lines.append(rp or ln)
+
+    if not seg_entries:
+        out["error"] = "no video segments listed in HLS playlist"
+        return out
+
+    missing = [e for e in seg_entries if not e[2]]
+    if missing:
+        try:
+            local_segs = sorted(
+                (os.path.realpath(os.path.join(base_dir, f)) for f in os.listdir(base_dir)
+                 if not f.startswith(".") and not f.lower().startswith("init")
+                 and not f.lower().endswith(WEB_SUFFIX)
+                 and f.lower().endswith(SEG_CAND_EXT + (".mp4",))),
+                key=_mv_nat_key,
+            )
+        except OSError:
+            local_segs = []
+        if len(local_segs) == len(seg_entries):
+            for idx, e in enumerate(seg_entries):
+                e[2] = local_segs[idx]
+                out_lines[e[0]] = local_segs[idx]
+            missing = []
+    if missing:
+        out["error"] = "incomplete HLS download (%d of %d segments missing)" % (len(missing), len(seg_entries))
+        return out
+
+    if not has_endlist:
+        out_lines.append("#EXT-X-ENDLIST")
+
+    seg_files = [e[2] for e in seg_entries]
+    out["all_files"].add(real)
+    out["all_files"].update(seg_files)
+    out["resolved_lines"] = out_lines
+    out["seg_files"] = seg_files
+    out["seg_count"] = len(seg_files)
+    out["duration"] = total_dur
+    out["init_file"] = inits_seen[0] if len(set(inits_seen)) == 1 else None
+    out["is_fmp4"] = bool(inits_seen) or any(s.lower().endswith(".m4s") for s in seg_files[:5])
+    out["is_ts"] = (not out["is_fmp4"]) and any(s.lower().endswith((".ts", ".aac", ".mts", ".m2ts")) for s in seg_files[:5])
+    out["total_bytes"] = sum(os.path.getsize(x) for x in out["all_files"] if os.path.isfile(x))
+    return out
+
+
+class _MvTmpM3u8:
+    def __init__(self, hls):
+        self.hls = hls
+        self.files = []
+        self.main_path = None
+        self.audio_path = None
+
+    def __enter__(self):
+        os.makedirs(DIR, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", prefix=".mv_hls_v_", suffix=".m3u8", dir=DIR, delete=False, encoding="utf-8") as f:
+            f.write("\n".join(self.hls["resolved_lines"]) + "\n")
+            self.main_path = f.name
+            self.files.append(f.name)
+        if self.hls.get("audio_lines"):
+            with tempfile.NamedTemporaryFile("w", prefix=".mv_hls_a_", suffix=".m3u8", dir=DIR, delete=False, encoding="utf-8") as af:
+                af.write("\n".join(self.hls["audio_lines"]) + "\n")
+                self.audio_path = af.name
+                self.files.append(af.name)
+        return self
+
+    def __exit__(self, *a):
+        for fp in self.files:
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+
+
+def _mv_fmp4_pipe_probe(prefix, hls):
+    init_f = hls.get("init_file")
+    segs = hls.get("seg_files") or []
+    if not init_f or not segs or hls.get("encrypted"):
+        raise ValueError("HLS playlist unreadable")
+    sample = [init_f] + segs[:2]
+    cmd = [mv_tool(prefix, "ffprobe"), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-f", "mp4", "pipe:0"]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=mv_env(prefix))
+    try:
+        for fp in sample:
+            with open(fp, "rb") as rf:
+                while True:
+                    buf = rf.read(131072)
+                    if not buf:
+                        break
+                    p.stdin.write(buf)
+        p.stdin.close()
+    except (OSError, BrokenPipeError):
+        pass
+    out_b, err_b = p.communicate(timeout=60)
+    if p.returncode != 0 or not out_b.strip():
+        raise ValueError((err_b.decode(errors="replace").strip().splitlines() or ["ffprobe couldn't read fMP4 HLS"])[-1][:120])
+    return json.loads(out_b.decode(errors="replace"))
+
+
+def mv_probe(prefix, path, hls=None):
+    is_hls = bool(hls and hls.get("kind") == "hls") or path.lower().endswith(HLS_EXT)
+    if is_hls:
+        hls = hls or mv_hls_inspect(path)
+        if hls.get("error"):
+            raise ValueError(hls["error"])
+        with _MvTmpM3u8(hls) as tmps:
+            cmd = [mv_tool(prefix, "ffprobe"), "-v", "error", "-allowed_extensions", "ALL",
+                   "-protocol_whitelist", "file,crypto,data", "-print_format", "json", "-show_format", "-show_streams", tmps.main_path]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=mv_env(prefix))
+            except (OSError, subprocess.SubprocessError) as e:
+                raise ValueError("ffprobe couldn't run (%s)" % e)
+            if r.returncode != 0 or not r.stdout.strip():
+                if hls.get("is_fmp4") and hls.get("init_file") and not hls.get("encrypted"):
+                    hls["fmp4_pipe_preferred"] = True
+                    return _mv_fmp4_pipe_probe(prefix, hls)
+                msg = (r.stderr.strip().splitlines() or ["ffprobe couldn't read HLS"])[-1]
+                raise ValueError(msg[:120])
+            try:
+                info = json.loads(r.stdout)
+            except ValueError:
+                raise ValueError("ffprobe gave an unreadable answer")
+            if tmps.audio_path:
+                try:
+                    ar = subprocess.run(
+                        [mv_tool(prefix, "ffprobe"), "-v", "error", "-allowed_extensions", "ALL",
+                         "-protocol_whitelist", "file,crypto,data", "-print_format", "json", "-show_streams", tmps.audio_path],
+                        capture_output=True, text=True, timeout=60, env=mv_env(prefix),
+                    )
+                    if ar.returncode == 0 and ar.stdout.strip():
+                        aj = json.loads(ar.stdout)
+                        for s in (aj.get("streams") or []):
+                            if s.get("codec_type") == "audio":
+                                s["from_audio_input"] = True
+                                info.setdefault("streams", []).append(s)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    pass
+            return info
     try:
         r = subprocess.run([mv_tool(prefix, "ffprobe"), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
                            capture_output=True, text=True, timeout=120, env=mv_env(prefix))
@@ -6998,16 +7438,32 @@ def mv_probe(prefix, path):
         raise ValueError("ffprobe couldn't run (%s)" % e)
     if r.returncode != 0 or not r.stdout.strip():
         msg = (r.stderr.strip().splitlines() or ["ffprobe couldn't read it"])[-1]
-        raise ValueError((msg.split(": ", 1)[1] if msg.startswith(path + ": ") else msg)[:100])
+        raise ValueError((msg.split(": ", 1)[1] if msg.startswith(path + ": ") else msg)[:120])
     try:
         return json.loads(r.stdout)
     except ValueError:
         raise ValueError("ffprobe gave an unreadable answer")
 
 
-def mv_classify(path, info):
-    """What does a browser need from this file? -> dict with action (ok|remux|audio|convert|broken), why, and the facts."""
+def _mv_parse_fps(rate_str):
+    s = str(rate_str or "").strip()
+    if "/" in s:
+        try:
+            num, den = s.split("/", 1)
+            d = float(den)
+            return float(num) / d if d > 0 else 0.0
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def mv_classify(path, info, hls=None):
+    """What does a browser/device need from this file or HLS stream? -> dict with action, why, and stream metadata."""
     ext = os.path.splitext(path)[1].lower()
+    is_hls = bool(hls and hls.get("kind") == "hls") or ext in HLS_EXT
     fmt = (info.get("format") or {}).get("format_name", "") or ""
     streams = info.get("streams") or []
     vids = [s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
@@ -7016,32 +7472,77 @@ def mv_classify(path, info):
         dur = float((info.get("format") or {}).get("duration") or 0)
     except (TypeError, ValueError):
         dur = 0.0
+    if dur <= 0 and vids:
+        try:
+            dur = float(vids[0].get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+    if dur <= 0 and hls:
+        dur = float(hls.get("duration") or 0)
     if not vids:
         return {"action": "broken", "why": "there is no picture in it", "duration": dur}
     v = vids[0]
     a = next((s for s in auds if (s.get("disposition") or {}).get("default")), auds[0] if auds else None)
     vc, pix, prof = v.get("codec_name") or "?", v.get("pix_fmt") or "", v.get("profile") or ""
     ac = (a.get("codec_name") or "?") if a else ""
-    out = {"video": vc, "audio": ac or "none", "duration": dur, "height": int(v.get("height") or 0),
-           "vindex": v.get("index", 0), "aindex": a.get("index") if a else None}
+    try:
+        ch = int((a or {}).get("channels") or 2)
+    except (TypeError, ValueError):
+        ch = 2
+    try:
+        sr = int((a or {}).get("sample_rate") or 48000)
+    except (TypeError, ValueError):
+        sr = 48000
+    vord = 0
+    aord = 0
+    if a and not a.get("from_audio_input"):
+        same_in_auds = [s for s in auds if not s.get("from_audio_input")]
+        try:
+            aord = same_in_auds.index(a)
+        except ValueError:
+            aord = 0
+    w = int(v.get("width") or 0)
+    h = int(v.get("height") or 0)
+    fps = _mv_parse_fps(v.get("avg_frame_rate") or v.get("r_frame_rate"))
+    fo = (v.get("field_order") or "").lower()
+    interlaced = fo in ("tt", "bb", "tb", "bt")
+    ctrc = (v.get("color_transfer") or "").lower()
+    cpri = (v.get("color_primaries") or "").lower()
+    csp = (v.get("color_space") or "").lower()
+    crng = (v.get("color_range") or "").lower()
+    hdr = ctrc in ("smpte2084", "arib-std-b67") or "10" in pix or "12" in pix
+    is_ts = bool(hls.get("is_ts")) if is_hls else (ext in (".ts", ".m2ts", ".mts", ".aac"))
+    is_fmp4 = bool(hls.get("is_fmp4")) if is_hls else False
+    out = {
+        "video": vc, "audio": ac or "none", "duration": dur, "width": w, "height": h, "fps": fps,
+        "channels": ch, "sample_rate": sr, "interlaced": interlaced, "hdr": hdr,
+        "color_primaries": cpri, "color_transfer": ctrc, "color_space": csp, "color_range": crng,
+        "vindex": v.get("index", 0), "aindex": a.get("index") if a else None, "vord": vord, "aord": aord,
+        "has_separate_audio": bool(a and a.get("from_audio_input")),
+        "kind": "hls" if is_hls else "file", "is_ts": is_ts, "is_fmp4": is_fmp4,
+        "segments": hls.get("seg_count", 0) if hls else 0,
+    }
     h264_ok = vc == "h264" and pix in ("yuv420p", "yuvj420p") and not any(x in prof for x in ("10", "4:2:2", "4:4:4", "Predictive", "Intra"))
     audio_ok = a is None or ac in GOOD_AUDIO
     aname = "uncompressed" if ac.startswith("pcm") else ANAMES.get(ac, ac.upper() or "this kind of")
-    if ext == ".webm" and vc in ("vp8", "vp9") and (a is None or ac in ("opus", "vorbis")):
+    seg_note = ("%d segments" % hls["seg_count"]) if (hls and hls.get("seg_count")) else "segmented"
+    if not is_hls and ext == ".webm" and vc in ("vp8", "vp9") and (a is None or ac in ("opus", "vorbis")):
         out.update(action="ok", why="WebM: plays in most browsers")
     elif h264_ok and audio_ok:
-        if ext in (".mp4", ".m4v") and "mp4" in fmt.split(","):
+        if not is_hls and ext in (".mp4", ".m4v") and "mp4" in fmt.split(","):
             out.update(action="ok", why="plays everywhere")
+        elif is_hls:
+            out.update(action="remux", why="HLS (%s) -> single MP4 (zero quality loss)" % seg_note)
         else:
-            out.update(action="remux", why="the %s wrapper isn't understood by browsers (picture and sound are fine)" % (ext.lstrip(".").upper() or "file"))
+            out.update(action="remux", why="the %s wrapper isn't understood by browsers (zero quality loss)" % (ext.lstrip(".").upper() or "file"))
     elif h264_ok:
-        out.update(action="audio", why="%s sound isn't played by browsers (the picture is fine)" % aname)
+        out.update(action="audio", why=("%s sound in HLS (%s) -> high-rate AAC (picture untouched)" % (aname, seg_note)) if is_hls else ("%s sound isn't played by browsers (picture untouched)" % aname))
     else:
         if vc != "h264":
             n = VNAMES.get(vc, vc.upper())
-            why = "%s picture: %s" % (n, "only some devices can play it" if vc in ("hevc", "vp9", "av1") else "browsers can't play it")
+            why = ("%s HLS (%s)" % (n, seg_note)) if is_hls else ("%s picture: %s" % (n, "only some devices play it" if vc in ("hevc", "vp9", "av1") else "needs H.264 conversion"))
         else:
-            why = ("H.264 in a form browsers can't decode (%s %s)" % (pix or "?", prof or "")).strip()
+            why = ("H.264 in a non-standard form (%s %s)" % (pix or "?", prof or "")).strip()
         out.update(action="convert", why=why)
     return out
 
@@ -7056,28 +7557,74 @@ def mv_gb(n):
 
 
 def mv_files(folder):
-    """Every movie file under a folder (not hidden folders, not the phone's Android folder, not our own web copies)."""
+    """Every movie file or HLS segmented video under folder (skipping hidden/Android dirs, our .web.mp4 copies, and HLS chunks)."""
+    skip_paths = set()
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("Android", "lost+found"))
-        for f in sorted(files):
+        sorted_files = sorted(f for f in files if not f.startswith("."))
+        hls_files = [f for f in sorted_files if f.lower().endswith(HLS_EXT)]
+        if hls_files:
+            # Inspect master playlists first so their variant/audio .m3u8 files enter skip_paths cleanly.
+            masters, others = [], []
+            for f in hls_files:
+                fp = os.path.join(root, f)
+                try:
+                    head = open(fp, "r", encoding="utf-8-sig", errors="replace").read(4096)
+                except OSError:
+                    head = ""
+                (masters if "#EXT-X-STREAM-INF" in head else others).append(fp)
+            for fp in masters + others:
+                rp = os.path.realpath(fp)
+                if rp in skip_paths:
+                    continue
+                hls = mv_hls_inspect(fp)
+                skip_paths.update(hls.get("child_playlists") or ())
+                skip_paths.update(hls.get("all_files") or ())
+                yield fp
+            for f in sorted_files:
+                low = f.lower()
+                if low.endswith(".m4s") or (low.startswith("init") and low.endswith(".mp4")):
+                    skip_paths.add(os.path.realpath(os.path.join(root, f)))
+        else:
+            is_orph, init_p, m4s_list = _mv_is_orphan_fmp4_dir(root, sorted_files)
+            if is_orph and init_p:
+                skip_paths.add(os.path.realpath(init_p))
+                for mp in m4s_list:
+                    skip_paths.add(os.path.realpath(mp))
+                for f in sorted_files:
+                    if f.lower().startswith("init") and f.lower().endswith(".mp4"):
+                        skip_paths.add(os.path.realpath(os.path.join(root, f)))
+                yield init_p
+        for f in sorted_files:
             low = f.lower()
-            if f.startswith(".") or not low.endswith(MOVIE_EXT) or low.endswith(WEB_SUFFIX):
+            if not low.endswith(MOVIE_EXT) or low.endswith(WEB_SUFFIX):
                 continue
-            yield os.path.join(root, f)
+            fp = os.path.join(root, f)
+            if os.path.realpath(fp) in skip_paths:
+                continue
+            yield fp
 
 
 def mv_scan(prefix, folder, tell=None):
     items = []
     for p in mv_files(folder):
+        hls = mv_hls_inspect(p) if (p.lower().endswith(HLS_EXT) or os.path.basename(p).lower().startswith("init")) else None
+        if hls and hls.get("kind") == "hls" and not p.lower().endswith(HLS_EXT):
+            # Confirm orphan init*.mp4 marker vs ordinary file named init*.mp4
+            is_orph, _, _ = _mv_is_orphan_fmp4_dir(os.path.dirname(p))
+            if not is_orph:
+                hls = None
         try:
-            it = {"path": p, "size": os.path.getsize(p)}
+            sz = hls["total_bytes"] if (hls and hls.get("total_bytes")) else os.path.getsize(p)
+            it = {"path": p, "size": sz, "out_path": mv_web_path(p)}
         except OSError:
             continue
-        it["web_copy"] = os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX)
+        it["web_copy"] = mv_has_web_copy(p)
         try:
-            it.update(mv_classify(p, mv_probe(prefix, p)))
+            it.update(mv_classify(p, mv_probe(prefix, p, hls=hls), hls=hls))
         except (ValueError, KeyError) as e:
-            it.update(action="broken", why="couldn't be read (%s)" % e)
+            it.update(action="broken", why="couldn't be read (%s)" % e,
+                      kind="hls" if hls else "file", segments=(hls or {}).get("seg_count", 0))
         items.append(it)
         if tell:
             tell(len(items))
@@ -7098,11 +7645,11 @@ def mv_folder(p):
 
 
 def mv_args(rest):
-    o = {"prefix": "", "default": "", "only": "remux,audio,convert", "json": False, "all": False, "dry": False}
+    o = {"prefix": "", "default": "", "only": "remux,audio,convert", "quality": "highest", "json": False, "all": False, "dry": False}
     folder, i = "", 0
     while i < len(rest):
         x = rest[i]
-        if x in ("--prefix", "--only", "--default"):
+        if x in ("--prefix", "--only", "--default", "--quality"):
             if i + 1 >= len(rest):
                 raise ValueError("%s needs a value" % x)
             o[x[2:]] = rest[i + 1]
@@ -7125,6 +7672,8 @@ def mv_args(rest):
     if not only or any(w not in MV_ORDER for w in only):
         raise ValueError("--only can list: remux, audio, convert (separated by commas)")
     o["only"] = only
+    if o["quality"] not in MV_QUALITY_MODES:
+        raise ValueError("--quality must be: highest or balanced")
     return folder, o
 
 
@@ -7162,12 +7711,12 @@ def mv_check(prefix, folder, o):
     if o["json"]:
         print(json.dumps(items))
         return 0
-    print("Looked at %d movie file(s) in %s\n" % (len(items), folder))
+    print("Looked at %d movie(s) in %s\n" % (len(items), folder))
     todo = [i for i in items if i["action"] != "ok" and not i["web_copy"]]
     todo.sort(key=lambda i: (MV_ORDER.get(i["action"], 3), i["path"]))
     base = folder.rstrip("/") + "/"
     if todo:
-        print("These will NOT play on every device:")
+        print("These need conversion to play on every device:")
         for it in todo:
             print("  %-10s %s  (%s%s)\n             %s" % (MV_LABEL[it["action"]], it["path"][len(base):] if it["path"].startswith(base) else it["path"],
                   mv_gb(it["size"]), ", " + mv_hm(it.get("duration")) + " h" if it.get("duration") else "", it["why"]))
@@ -7187,38 +7736,95 @@ def mv_check(prefix, folder, o):
     if doable:
         parts = []
         if c["remux"]:
-            parts.append("%d to re-wrap (seconds each)" % c["remux"])
+            parts.append("%d to re-wrap (seconds each, zero loss)" % c["remux"])
         if c["audio"]:
-            parts.append("%d to fix the sound (a few minutes each)" % c["audio"])
+            parts.append("%d to fix the sound (picture untouched)" % c["audio"])
         if c["convert"]:
-            parts.append("%d to re-encode (%s of video: slow, roughly as long as the film or longer on a phone)" % (c["convert"], mv_hm(secs) + " h"))
+            parts.append("%d to re-encode at full resolution / highest quality (%s of video)" % (c["convert"], mv_hm(secs) + " h"))
         print("Need work: %d  ->  %s" % (doable, ", ".join(parts)))
     if c["broken"]:
-        print("Unreadable: %d (damaged, or not really a video)" % c["broken"])
+        print("Unreadable: %d (damaged, missing segments, or encrypted)" % c["broken"])
     if doable:
-        print("\nTo make web copies of them (originals stay untouched):  smb movies convert %s" % folder)
+        print("\nTo make universal copies of them (originals stay untouched):  smb movies convert %s" % folder)
     elif not c["broken"] or not todo:
-        print("\nNothing to do: every movie here already plays in a browser or has a web copy.")
+        print("\nNothing to do: every movie here already plays on every device or has a web copy.")
     return 0
 
 
-def mv_plan_cmd(item, prefix, action, threads):
-    src = item["path"]
-    final = os.path.splitext(src)[0] + WEB_SUFFIX
-    cmd = [mv_tool(prefix, "ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src, "-map", "0:%d" % item["vindex"]]
-    if item.get("aindex") is not None:
-        cmd += ["-map", "0:%d" % item["aindex"]]
-    cmd += ["-sn", "-dn"]
-    if action == "remux":
-        cmd += ["-c", "copy"]
-    elif action == "audio":
-        cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+def mv_plan_cmd(item, prefix, action, threads, quality="highest", input_override=None, audio_override=None, pipe_fmp4=False):
+    src = input_override or item["path"]
+    final = item.get("out_path") or mv_web_path(item["path"])
+    q = quality if quality in MV_QUALITY_MODES else "highest"
+    is_hls_in = (not pipe_fmp4) and (bool(input_override) or str(src).lower().endswith(HLS_EXT))
+    cmd = [mv_tool(prefix, "ffmpeg"), "-hide_banner", "-nostdin", "-y", "-fflags", "+genpts"]
+    if pipe_fmp4:
+        cmd += ["-f", "mp4", "-i", "pipe:0"]
     else:
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.2",
-                "-threads", str(threads)]
-        if (item.get("height") or 0) > 1080:
-            cmd += ["-vf", "scale=-2:1080"]
-        cmd += ["-c:a", "copy"] if item.get("audio") in GOOD_AUDIO else ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+        if is_hls_in:
+            cmd += ["-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data"]
+        cmd += ["-i", src]
+        if audio_override:
+            cmd += ["-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data", "-i", audio_override]
+    if audio_override:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    elif pipe_fmp4:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    else:
+        cmd += ["-map", "0:v:%d" % int(item.get("vord") or 0)]
+        if item.get("aindex") is not None:
+            cmd += ["-map", "0:a:%d" % int(item.get("aord") or 0)]
+    cmd += ["-map_metadata", "0", "-sn", "-dn"]
+    is_ts_adts = bool(item.get("is_ts")) and item.get("audio") == "aac"
+    ch = int(item.get("channels") or 2)
+    ac_out = "1" if ch == 1 else "2"
+    sr_in = int(item.get("sample_rate") or 48000)
+    sr_out = "44100" if sr_in == 44100 else "48000"
+    abps = "320k" if q == "highest" else "256k"
+
+    if action == "remux":
+        cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+        if is_ts_adts:
+            cmd += ["-bsf:a", "aac_adtstoasc"]
+    elif action == "audio":
+        cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", abps, "-ac", ac_out, "-ar", sr_out, "-avoid_negative_ts", "make_zero"]
+    else:
+        w = int(item.get("width") or 0)
+        h = int(item.get("height") or 0)
+        fps = float(item.get("fps") or 0)
+        lvl = "5.2" if ((w > 1920 or h > 1080) and fps > 32) else ("5.1" if (w > 1920 or h > 1080) else "4.2")
+        crf = "16" if q == "highest" else "19"
+        preset = "medium" if q == "highest" else "fast"
+        vf = []
+        if item.get("interlaced"):
+            vf.append("yadif=0:-1:0")
+        tone_mapped = False
+        if item.get("hdr") and _mv_has_zscale(prefix):
+            vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+            tone_mapped = True
+        if w <= 0 or h <= 0 or (w % 2 != 0) or (h % 2 != 0):
+            vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        if vf:
+            cmd += ["-vf", ",".join(vf)]
+        cmd += ["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+                "-profile:v", "high", "-level", lvl, "-threads", str(threads)]
+        if tone_mapped:
+            cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+        else:
+            valid_c = {"bt709", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020", "bt470m"}
+            if (item.get("color_primaries") or "") in valid_c:
+                cmd += ["-color_primaries", item["color_primaries"]]
+            if (item.get("color_transfer") or "") in valid_c:
+                cmd += ["-color_trc", item["color_transfer"]]
+            if (item.get("color_space") or "") in valid_c:
+                cmd += ["-colorspace", item["color_space"]]
+            if (item.get("color_range") or "") in ("tv", "pc", "mpeg", "jpeg"):
+                cmd += ["-color_range", item["color_range"]]
+        if item.get("audio") in GOOD_AUDIO:
+            cmd += ["-c:a", "copy"]
+            if is_ts_adts:
+                cmd += ["-bsf:a", "aac_adtstoasc"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", abps, "-ac", ac_out, "-ar", sr_out]
     cmd += ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-f", "mp4", final + ".part"]
     return cmd, final
 
@@ -7228,11 +7834,12 @@ def mv_write_status(st):
     write_atomic(MV_STATUS, json.dumps(st))
 
 
-def mv_launch(prefix, folder, todo):
+def mv_launch(prefix, folder, todo, quality="highest"):
     """Start the background converter for these scanned items (the same worker for the smb command and the admin page)."""
     if mv_running():
         raise ValueError("A conversion is already running -- see it with:  smb movies status   (stop it with:  smb movies stop)")
-    write_atomic(MV_PLAN, json.dumps({"folder": folder, "prefix": prefix, "items": todo}))
+    q = quality if quality in MV_QUALITY_MODES else "highest"
+    write_atomic(MV_PLAN, json.dumps({"folder": folder, "prefix": prefix, "quality": q, "items": todo}))
     try:
         os.remove(MV_STATUS)
     except OSError:
@@ -7257,20 +7864,41 @@ def mv_convert(prefix, folder, o):
     if not todo:
         print("Nothing to convert in %s (everything plays already, has a web copy, or isn't in --only)." % folder)
         return 0
-    print("%d file(s) to make web copies of: %d re-wrap, %d fix sound, %d re-encode (%s h of video)." % (len(todo), c["remux"], c["audio"], c["convert"], mv_hm(secs)))
+    q = o.get("quality", "highest")
+    print("%d movie(s) to convert (%s quality): %d re-wrap, %d fix sound, %d re-encode (%s h of video)." % (
+        len(todo), q, c["remux"], c["audio"], c["convert"], mv_hm(secs)))
     for it in todo[:12]:
-        print("  %-9s %s" % (MV_LABEL[it["action"]], os.path.basename(it["path"])))
+        tag = MV_LABEL[it["action"]] + (" HLS" if it.get("kind") == "hls" else "")
+        rel = os.path.basename(it.get("out_path") or mv_web_path(it["path"]))
+        print("  %-13s %s -> %s" % (tag, os.path.basename(it["path"]), rel))
     if len(todo) > 12:
         print("  ... and %d more" % (len(todo) - 12))
     if o["dry"]:
         print("\n(dry run: nothing was started)")
         return 0
-    mv_launch(prefix, folder, todo)
+    mv_launch(prefix, folder, todo, quality=q)
     print("\nStarted. It keeps going in the background, even if you close Termux.")
     print("   see how far it is:  smb movies status")
     print("   stop it:            smb movies stop")
     print("   (keep the phone charging: re-encoding makes it work hard and warm)")
     return 0
+
+
+def _mv_parse_progress_time(line):
+    if line.startswith(("out_time_us=", "out_time_ms=")):
+        try:
+            return int(line.split("=", 1)[1].strip()) / 1e6
+        except ValueError:
+            return None
+    if line.startswith("out_time="):
+        v = line.split("=", 1)[1].strip()
+        if ":" in v:
+            try:
+                hh, mm, ss = v.split(":", 2)
+                return int(hh) * 3600 + int(mm) * 60 + float(ss)
+            except ValueError:
+                return None
+    return None
 
 
 def mv_worker():
@@ -7285,9 +7913,12 @@ def mv_worker():
         pass
     plan = json.load(open(MV_PLAN))
     prefix, folder, items = plan.get("prefix", ""), plan["folder"], plan["items"]
+    quality = plan.get("quality", "highest")
+    if quality not in MV_QUALITY_MODES:
+        quality = "highest"
     threads = max(1, (os.cpu_count() or 4) // 2)
-    st = {"state": "running", "folder": folder, "started": time.time(), "worker_pid": os.getpid(), "total": len(items),
-          "done": 0, "failed": 0, "skipped": 0, "current": None, "results": []}
+    st = {"state": "running", "folder": folder, "quality": quality, "started": time.time(), "worker_pid": os.getpid(),
+          "total": len(items), "done": 0, "failed": 0, "skipped": 0, "current": None, "results": []}
     holder, stop = [None], [False]
 
     def on_term(sig, frm):
@@ -7310,90 +7941,168 @@ def mv_worker():
     errlog = os.path.join(DIR, "movies.ffmpeg.log")
 
     def result(it, what, note=""):
-        st["results"].append({"name": os.path.basename(it["path"]), "result": what, "note": note})
+        nm = os.path.basename(it.get("out_path") or mv_web_path(it["path"])).replace(WEB_SUFFIX, "") if it.get("kind") == "hls" else os.path.basename(it["path"])
+        st["results"].append({"name": nm, "result": what, "note": note})
         st["results"] = st["results"][-40:]
+
+    def run_attempt(it, attempt, input_ov, audio_ov, pipe_hls):
+        cmd, final = mv_plan_cmd(it, prefix, attempt, threads, quality=quality,
+                                 input_override=input_ov, audio_override=audio_ov, pipe_fmp4=bool(pipe_hls))
+        last = [0.0]
+        with open(errlog, "wb") as ef:
+            p = subprocess.Popen(
+                cmd,
+                stdin=(subprocess.PIPE if pipe_hls else subprocess.DEVNULL),
+                stdout=subprocess.PIPE, stderr=ef, env=mv_env(prefix),
+            )
+            holder[0] = p
+            feeder = None
+            if pipe_hls:
+                def feed_fmp4():
+                    try:
+                        all_parts = [pipe_hls["init_file"]] + list(pipe_hls.get("seg_files") or [])
+                        for fp in all_parts:
+                            if stop[0]:
+                                break
+                            with open(fp, "rb") as rf:
+                                while not stop[0]:
+                                    buf = rf.read(262144)
+                                    if not buf:
+                                        break
+                                    p.stdin.write(buf)
+                        p.stdin.close()
+                    except (OSError, BrokenPipeError):
+                        try:
+                            p.stdin.close()
+                        except OSError:
+                            pass
+                feeder = threading.Thread(target=feed_fmp4, daemon=True)
+                feeder.start()
+            for raw_line in p.stdout:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                t = _mv_parse_progress_time(line)
+                if t is not None and it.get("duration") and time.time() - last[0] >= 1.5:
+                    st["current"]["percent"] = max(0, min(99, int(100 * t / it["duration"])))
+                    mv_write_status(st)
+                    last[0] = time.time()
+            rc = p.wait()
+            if feeder:
+                feeder.join(timeout=2.0)
+            holder[0] = None
+        return rc, final
+
     for n, it in enumerate(items, 1):
         if stop[0]:
             break
-        name = os.path.basename(it["path"])
-        final = os.path.splitext(it["path"])[0] + WEB_SUFFIX
-        if os.path.exists(final):
+        out_path = it.get("out_path") or mv_web_path(it["path"])
+        name = os.path.basename(out_path).replace(WEB_SUFFIX, "") if it.get("kind") == "hls" else os.path.basename(it["path"])
+        if mv_has_web_copy(it["path"]) or os.path.exists(out_path):
             st["skipped"] += 1
             result(it, "skipped", "already has a web copy")
+            mv_write_status(st)
             continue
         if not os.path.exists(it["path"]):
             st["skipped"] += 1
             result(it, "skipped", "the file is gone")
+            mv_write_status(st)
             continue
-        need = int(it["size"] * (1.6 if it["action"] == "convert" else 1.1)) + 300000000
+        is_hls = it.get("kind") == "hls" or it["path"].lower().endswith(HLS_EXT)
+        hls = mv_hls_inspect(it["path"]) if is_hls else None
+        if hls and hls.get("error"):
+            st["failed"] += 1
+            result(it, "failed", hls["error"])
+            mv_write_status(st)
+            continue
+        need_size = hls["total_bytes"] if (hls and hls.get("total_bytes")) else it["size"]
+        need = int(need_size * (1.6 if it["action"] == "convert" else 1.1)) + 300000000
         try:
-            free = shutil.disk_usage(os.path.dirname(it["path"])).free
+            free = shutil.disk_usage(os.path.dirname(out_path)).free
         except OSError:
             free = need
         if free < need:
             st["failed"] += 1
             result(it, "failed", "not enough free space (needs about %s)" % mv_gb(need))
+            mv_write_status(st)
             continue
         action, ok = it["action"], False
-        for attempt in [action] + (["convert"] if action != "convert" else []):      # if copying fails, re-encode instead
-            cmd, final = mv_plan_cmd(it, prefix, attempt, threads)
-            st["current"] = {"name": name, "action": attempt, "percent": 0, "n": n, "of": len(items), "since": time.time()}
-            mv_write_status(st)
-            last = [0.0]
-            with open(errlog, "wb") as ef:
-                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=ef, text=True, bufsize=1, env=mv_env(prefix))
-                holder[0] = p
-                for line in p.stdout:
-                    if line.startswith(("out_time_us=", "out_time_ms=")):
-                        try:
-                            t = int(line.split("=", 1)[1]) / 1e6
-                        except ValueError:
-                            continue
-                        if it.get("duration") and time.time() - last[0] > 3:
-                            st["current"]["percent"] = max(0, min(99, int(100 * t / it["duration"])))
-                            mv_write_status(st)
-                            last[0] = time.time()
-                rc = p.wait()
-                holder[0] = None
-            part = final + ".part"
-            if stop[0]:
-                break
-            good = False
-            if rc == 0 and os.path.exists(part):
+        last_err = ""
+        # Try requested zero-loss/fast action first; for fMP4 HLS allow direct binary fMP4 remux fallback before lossy re-encode.
+        plan_steps = []
+        can_fmp4_pipe = bool(hls and hls.get("is_fmp4") and hls.get("init_file") and not hls.get("encrypted") and not hls.get("audio_lines"))
+        if can_fmp4_pipe and hls.get("fmp4_pipe_preferred"):
+            plan_steps.append((action, True))
+        plan_steps.append((action, False))
+        if can_fmp4_pipe and not hls.get("fmp4_pipe_preferred"):
+            plan_steps.append((action, True))
+        if action != "convert":
+            plan_steps.append(("convert", False))
+            if can_fmp4_pipe:
+                plan_steps.append(("convert", True))
+
+        def _exec_steps(input_ov, audio_ov):
+            nonlocal ok, last_err
+            for attempt, use_pipe in plan_steps:
+                if stop[0]:
+                    break
+                st["current"] = {"name": name, "action": attempt, "percent": 0, "n": n, "of": len(items),
+                                 "since": time.time(), "kind": ("hls" if is_hls else "file")}
+                mv_write_status(st)
+                rc, final = run_attempt(it, attempt, input_ov, audio_ov, hls if use_pipe else None)
+                part = final + ".part"
+                if stop[0]:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    return final
+                good = False
+                if rc == 0 and os.path.exists(part):
+                    try:
+                        chk = mv_classify(final, mv_probe(prefix, part))
+                        dur_ok = (not it.get("duration")) or (chk["duration"] > 0 and abs(chk["duration"] - it["duration"]) <= max(5.0, 0.05 * it["duration"]))
+                        good = (chk["action"] == "ok") and dur_ok
+                    except ValueError:
+                        good = False
+                if good:
+                    os.replace(part, final)
+                    ok = True
+                    return final
                 try:
-                    chk = mv_classify(final, mv_probe(prefix, part))
-                    good = chk["action"] == "ok" and (not it.get("duration") or abs(chk["duration"] - it["duration"]) <= max(3.0, 0.02 * it["duration"]))
-                except ValueError:
-                    good = False
-            if good:
-                os.replace(part, final)
-                ok = True
-                break
-            try:
-                os.remove(part)
-            except OSError:
-                pass
-            try:
-                tail = open(errlog, errors="replace").read().strip().splitlines()[-6:]
-            except OSError:
-                tail = []
-            with open(MV_LOG, "a") as lg:
-                lg.write("%s: %s of %s failed (exit %s)\n    %s\n" % (time.strftime("%F %T"), attempt, it["path"], rc, "\n    ".join(tail)))
+                    os.remove(part)
+                except OSError:
+                    pass
+                try:
+                    tail = open(errlog, errors="replace").read().strip().splitlines()[-6:]
+                except OSError:
+                    tail = []
+                if tail:
+                    last_err = next((t.strip() for t in reversed(tail) if t.strip()), "")[:90]
+                with open(MV_LOG, "a") as lg:
+                    lg.write("%s: %s%s of %s failed (exit %s)\n    %s\n" % (
+                        time.strftime("%F %T"), attempt, (" [fmp4-pipe]" if use_pipe else ""), it["path"], rc, "\n    ".join(tail)))
+            return out_path
+
+        if hls:
+            with _MvTmpM3u8(hls) as tmps:
+                final_out = _exec_steps(tmps.main_path, tmps.audio_path)
+        else:
+            final_out = _exec_steps(None, None)
+
         if stop[0]:
             try:
-                os.remove(final + ".part")
+                os.remove(final_out + ".part")
             except OSError:
                 pass
             break
         if ok:
             st["done"] += 1
             try:
-                result(it, "done", "%s -> %s" % (mv_gb(it["size"]), mv_gb(os.path.getsize(final))))
+                result(it, "done", "%s -> %s" % (mv_gb(need_size), mv_gb(os.path.getsize(final_out))))
             except OSError:
                 result(it, "done")
         else:
             st["failed"] += 1
-            result(it, "failed", "see %s" % MV_LOG)
+            result(it, "failed", last_err or ("see %s" % MV_LOG))
         st["current"] = None
         mv_write_status(st)
     st["state"] = "stopped" if stop[0] else "done"
@@ -7412,7 +8121,7 @@ def mv_status():
     if state == "running" and not alive:
         state = "interrupted"
     print("Movie conversion: %s" % {"running": "RUNNING", "done": "finished", "stopped": "stopped", "interrupted": "INTERRUPTED (the phone restarted or it was killed -- run convert again to carry on)"}.get(state, state))
-    print("Folder: %s" % st.get("folder"))
+    print("Folder: %s  (quality: %s)" % (st.get("folder"), st.get("quality") or "highest"))
     cur = st.get("current")
     if cur and state == "running":
         print("Now:    file %d of %d: %s (%s) %d%%" % (cur["n"], cur["of"], cur["name"], MV_LABEL.get(cur["action"], cur["action"]).lower(), cur["percent"]))
@@ -7466,9 +8175,14 @@ def mv_tools_ok(prefix):
 def mv_light(it, folder):
     base = folder.rstrip("/") + "/"
     p = it["path"]
-    return {"path": p, "name": os.path.basename(p), "rel": p[len(base):] if p.startswith(base) else p, "size": it.get("size", 0),
-            "duration": it.get("duration", 0), "action": it["action"], "why": it.get("why", ""), "video": it.get("video", ""),
-            "audio": it.get("audio", ""), "web_copy": os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX)}
+    out_p = it.get("out_path") or mv_web_path(p)
+    return {"path": p, "name": os.path.basename(p), "out_name": os.path.basename(out_p),
+            "rel": p[len(base):] if p.startswith(base) else p, "size": it.get("size", 0),
+            "duration": it.get("duration", 0), "action": it["action"], "why": it.get("why", ""),
+            "video": it.get("video", ""), "audio": it.get("audio", ""),
+            "width": it.get("width", 0), "height": it.get("height", 0),
+            "kind": it.get("kind", "file"), "segments": it.get("segments", 0),
+            "hdr": bool(it.get("hdr")), "web_copy": mv_has_web_copy(p)}
 
 
 def api_movies():
@@ -7519,9 +8233,12 @@ def api_movies_scan(folder):
     return {"ok": True}
 
 
-def api_movies_convert(paths):
+def api_movies_convert(paths, quality="highest"):
     if not isinstance(paths, list) or not paths:
         raise ValueError("Pick at least one movie.")
+    q = str(quality or "highest").lower()
+    if q not in MV_QUALITY_MODES:
+        q = "highest"
     prefix = mv_prefix()
     with MVJLOCK:
         if MVJOB["state"] != "done":
@@ -7533,15 +8250,15 @@ def api_movies_convert(paths):
         it = by.get(p) if isinstance(p, str) else None
         if it is None:
             raise ValueError("A movie you picked isn't in the list any more. Check the folder again.")
-        if it["action"] in MV_ORDER and not os.path.exists(os.path.splitext(p)[0] + WEB_SUFFIX) and it not in todo:
+        if it["action"] in MV_ORDER and not mv_has_web_copy(p) and it not in todo:
             todo.append(it)
     if not todo:
         raise ValueError("Nothing to convert in what you picked (they may already have web copies).")
     todo.sort(key=lambda i: (MV_ORDER[i["action"]], i["size"]))
     with MVLAUNCH:
-        mv_launch(prefix, folder, todo)
-    audit("started making web copies of %d movie(s) in %s" % (len(todo), folder), "system")
-    return {"ok": True, "n": len(todo)}
+        mv_launch(prefix, folder, todo, quality=q)
+    audit("started converting %d movie(s) (%s quality) in %s" % (len(todo), q, folder), "system")
+    return {"ok": True, "n": len(todo), "quality": q}
 
 
 def api_movies_stop():
@@ -7892,7 +8609,7 @@ S.scr={loaded:false,enabled:false,unlocked:false,unlockBusy:false,until:0,awake:
 
 function getPref(k,d){try{return localStorage.getItem(k)||d}catch(e){return d}}
 function setPref(k,v){try{localStorage.setItem(k,v)}catch(e){}}
-function resetPrefs(){try{['a30s_theme','a30s_accent','a30s_bg','a30s_card','a30s_radius','a30s_density','a30s_font','a30s_motion','a30s_poll','a30s_start_tab'].forEach(k=>localStorage.removeItem(k))}catch(e){}}
+function resetPrefs(){try{['a30s_theme','a30s_accent','a30s_bg','a30s_card','a30s_radius','a30s_density','a30s_font','a30s_motion','a30s_poll','a30s_start_tab','a30s_mv_quality'].forEach(k=>localStorage.removeItem(k))}catch(e){}}
 function theme(){return getPref('a30s_theme','dark')}
 function accent(){return getPref('a30s_accent','green')}
 function bgMode(){return getPref('a30s_bg','mesh')}
@@ -7903,6 +8620,7 @@ function fontMode(){return getPref('a30s_font','md')}
 function motionMode(){return getPref('a30s_motion','on')}
 function pollMode(){return getPref('a30s_poll','normal')}
 function startTab(){return getPref('a30s_start_tab','users')}
+function mvQuality(){return getPref('a30s_mv_quality','highest')==='balanced'?'balanced':'highest'}
 function applyTheme(){const t=theme(),de=document.documentElement.dataset;
  de.theme=t==='amoled'?'amoled':(t==='dark'||(t==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches))?'dark':'light';
  de.accent=accent();de.bg=bgMode();de.card=cardMode();de.radius=radMode();de.density=densMode();de.font=fontMode();de.motion=motionMode()}
@@ -8021,7 +8739,7 @@ function nav(){
  if(i.term&&i.term.enabled)T.push(['term','Terminal','terminal']);
  T.push(['about','About','info']);
  const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
- const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v60')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
+ const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v61')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
  return `<div class="nav ${cls}"><div class=in>`+brand+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
 const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
 
@@ -8205,11 +8923,12 @@ async function loadMovies(bg){
 function mvConvCard(cv){
  const run=cv.state==='running'&&cv.alive,cur=cv.current;
  const title={running:'Making web copies...',done:'Finished',stopped:'Stopped',interrupted:'Interrupted'}[cv.state]||cv.state;
+ const qChip=`<span class="chip ac">${cv.quality==='balanced'?'Balanced (CRF 19)':'Highest Quality (CRF 16)'}</span>`;
  const why=cv.state==='interrupted'?'<div class=note>It was stopped by a restart of the phone (or killed). Check the folder again and start it again to carry on: finished copies are kept.</div>':'';
- const prog=run&&cur?`<div class=sub style="margin:8px 0 0">File ${cur.n} of ${cur.of}: <b>${E(cur.name)}</b> (${E((MVL[cur.action]||cur.action).toLowerCase())})</div>${meter(cur.percent,100,'')}<div class=sub style="margin:0">${cur.percent}%</div>`:'';
+ const prog=run&&cur?`<div class=sub style="margin:8px 0 0">File ${cur.n} of ${cur.of}: <b>${E(cur.name)}</b> (${cur.kind==='hls'?'HLS &middot; ':''}${E((MVL[cur.action]||cur.action).toLowerCase())})</div>${meter(cur.percent,100,'')}<div class=sub style="margin:0">${cur.percent}%</div>`:'';
  const res=(cv.results||[]).slice(-6).reverse().map(r=>`<div class=frow><span class="chip ${r.result==='done'?'ok':r.result==='failed'?'bad':''}">${E(r.result)}</span><div class=grow><div class=fname>${E(r.name)}</div>${r.note?`<div class=sub style="margin:0">${E(r.note)}</div>`:''}</div></div>`).join('');
  return `<div class=card><div class=row><span class="ring ${run?'':(cv.failed?'bad':'ok')}">${ic(run?'film':(cv.failed?'alert':'check'),'l')}</span><div class=grow><h2>${E(title)}</h2>
-  <div class=sub style="margin:0">Done ${cv.done||0} &middot; failed ${cv.failed||0} &middot; skipped ${cv.skipped||0} &middot; of ${cv.total||0}</div></div></div>${prog}${why}
+  <div class=sub style="margin:0">Done ${cv.done||0} &middot; failed ${cv.failed||0} &middot; skipped ${cv.skipped||0} &middot; of ${cv.total||0} &nbsp;${qChip}</div></div></div>${prog}${why}
   ${run?`<div class=note>It keeps going in the background, even if you close this page. Keep the phone charging: re-encoding makes it work hard and warm.</div>
   <div class=btns><button class="btn danger sm" data-act=mvstop>${ic('power','s')} Stop</button></div>`:''}
   ${res?'<div style="margin-top:10px">'+res+'</div>':''}</div>`}
@@ -8221,30 +8940,35 @@ function vMovies(){
   <div class=sub style="margin:0">Making movies playable in browsers uses a video tool called ffmpeg, which isn't installed yet.</div></div></div>
   <div class=note>Open the Terminal tab or Termux and run this once (it downloads ffmpeg, which is big, so use Wi-Fi):</div>${kv('Command','smb movies setup')}
   <div class=note>Then come back here and pull down to refresh.</div></div>`;
- const sc=d.scan,cv=d.convert,run=!!(cv&&cv.state==='running'&&cv.alive),scanning=sc.state==='scanning',busy=run||scanning;
+ const sc=d.scan,cv=d.convert,run=!!(cv&&cv.state==='running'&&cv.alive),scanning=sc.state==='scanning',busy=run||scanning||!!m.busy,mq=mvQuality();
+ const qCtrl=`<div style="margin-top:12px"><div class=sub style="margin:0 0 6px">Encoding quality (when re-encoding is needed; compatible H.264/AAC &amp; HLS streams copy losslessly)</div>
+  <div class=seg style="display:flex"><button class="${mq==='highest'?'on':''}" data-act=mvqual data-v=highest ${busy?'disabled':''}>Highest (CRF 16 &middot; Full Res)</button><button class="${mq==='balanced'?'on':''}" data-act=mvqual data-v=balanced ${busy?'disabled':''}>Balanced (CRF 19 &middot; Faster)</button></div></div>`;
  const folder=`<div class=card><div class=row><span class=fi>${ic('folder','s')}</span><div class=grow><div class=sub style="margin:0">Folder with the movies</div><div class=fname>${m.folder?E(pretty(m.folder)):'No folder chosen yet'}</div></div></div>
-  <div class=btns><button class="btn g sm" data-act=mvpick ${busy?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=mvcheck ${(!m.folder||busy)?'disabled':''}>${ic('search','s')} Check it</button></div>
-  <div class=note>Choose any folder: internal storage, the SD card or somewhere else. &quot;Check it&quot; changes nothing: it just lists the movies that won&#39;t play in every browser.</div></div>`;
+  <div class=btns><button class="btn g sm" data-act=mvpick ${busy?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=mvcheck ${(!m.folder||busy)?'disabled':''}>${ic('search','s')} Check it</button></div>${qCtrl}
+  <div class=note>Supports MKV, AVI, MP4, MOV, WebM, TS, and segmented HLS folders (<code>index.m3u8</code> + <code>init0.mp4</code> / <code>.m4s</code> / <code>.ts</code>). &quot;Check it&quot; changes nothing: it finds videos that won&#39;t play on every device.</div></div>`;
  const conv=cv?mvConvCard(cv):'';
  let body='';
- if(scanning){const p=sc.total?Math.round(100*sc.scanned/sc.total):0;
+ if(scanning){
   body=`<div class=card><div class=row><div class=grow><b>Looking at your movies...</b><div class=sub style="margin:0">${sc.scanned} of ${sc.total} checked</div></div></div>${meter(sc.scanned,sc.total||1,'')}<div class=note>Folder: ${E(pretty(sc.folder))}</div></div>`}
  else if(sc.state==='error'){body=`<div class=card><span class="chip bad">Couldn't check that folder</span><div class=sub style="margin-top:8px">${E(sc.error)}</div></div>`}
  else if(sc.state==='done'){
   const its=sc.items,todo=its.filter(i=>i.action!=='ok'&&!i.web_copy),doable=todo.filter(mvDo),broken=todo.filter(i=>i.action==='broken');
   const fine=its.filter(i=>i.action==='ok'&&!i.web_copy).length,hasw=its.filter(i=>i.web_copy).length;
+  const stale=m.folder&&sc.folder&&m.folder!==sc.folder?`<div class="msg warn" style="margin:8px 0">Folder changed to <b>${E(pretty(m.folder))}</b> &mdash; tap <b>Check it</b> to scan the new folder.</div>`:'';
   const chips=`<span class="chip ok">${fine} play everywhere</span> `+(hasw?`<span class=chip>${hasw} already have a web copy</span> `:'')+(doable.length?`<span class="chip warn">${doable.length} need work</span> `:'')+(broken.length?`<span class="chip bad">${broken.length} unreadable</span>`:'');
-  const row=i=>{const on=!!m.sel[i.path];return `<div class=frow><button class="tick ${on?'on':''}" data-act=mvtoggle data-p="${E(i.path)}" aria-label="Select">${on?ic('check','s'):''}</button><div class=grow><div class=fname>${E(i.rel)}</div>
-   <div class=sub style="margin:0">${E(i.why)} &middot; ${fmtB(i.size)}${i.duration?' &middot; '+fmtDur(i.duration):''}</div></div><span class="chip ${i.action==='convert'?'warn':'ac'}">${MVL[i.action]}</span></div>`};
+  const row=i=>{const on=!!m.sel[i.path];const badges=(i.kind==='hls'?`<span class="chip ac">HLS${i.segments?' &middot; '+i.segments+' segs':''}</span> `:'')+(i.height?`<span class=chip>${i.height}p${i.hdr?' HDR':''}</span> `:'');
+   return `<div class=frow><button class="tick ${on?'on':''}" data-act=mvtoggle data-p="${E(i.path)}" aria-label="Select">${on?ic('check','s'):''}</button><div class=grow><div class=fname>${E(i.rel)}</div>
+   <div style="margin:3px 0">${badges}<span class=sub style="margin:0;display:inline">${E(i.why)} &middot; ${fmtB(i.size)}${i.duration?' &middot; '+fmtDur(i.duration):''}</span></div>
+   ${i.out_name?`<div class=sub style="margin:0">&rarr; <b>${E(i.out_name)}</b></div>`:''}</div><span class="chip ${i.action==='convert'?'warn':'ac'}">${MVL[i.action]}</span></div>`};
   const brow=i=>`<div class=frow><span class=fi style="color:var(--bad)">${ic('alert','s')}</span><div class=grow><div class=fname>${E(i.rel)}</div><div class=sub style="margin:0">${E(i.why)}</div></div><span class="chip bad">${MVL.broken}</span></div>`;
   const sel=doable.filter(i=>m.sel[i.path]),nre=sel.filter(i=>i.action==='convert').length,secs=sel.filter(i=>i.action==='convert').reduce((a,i)=>a+(i.duration||0),0);
-  body=`<div class=card><div class=sec>Results for ${E(pretty(sc.folder))}</div><div style="margin:8px 0">${chips}</div>`+
-   (todo.length?`<div class=sub style="margin:0 0 6px">These won&#39;t play on every device. Tick the ones to make web copies of:</div>${doable.map(row).join('')}${broken.map(brow).join('')}`:
-    `<div class=empty style="padding:14px 0"><div class=big>${ic('check','l')}</div><b>Nothing to do</b><div class=sub>Every movie here already plays in a browser or has a web copy.</div></div>`)+
+  body=`<div class=card><div class=sec>Results for ${E(pretty(sc.folder))}</div>${stale}<div style="margin:8px 0">${chips}</div>`+
+   (todo.length?`<div class=sub style="margin:0 0 6px">These won&#39;t play on every device. Tick the ones to make universal MP4 copies of:</div>${doable.map(row).join('')}${broken.map(brow).join('')}`:
+    `<div class=empty style="padding:14px 0"><div class=big>${ic('check','l')}</div><b>Nothing to do</b><div class=sub>Every movie here already plays on every device or has a web copy.</div></div>`)+
    (doable.length?`<div class=btns><button class="btn g sm" data-act=mvall>Select all</button><button class="btn g sm" data-act=mvnone>Select none</button></div>
    <button class="btn big" data-act=mvstart ${(sel.length&&!busy)?'':'disabled'}>${ic('film','s')} Make web copies of ${sel.length} selected</button>
-   <div class=note>Each copy is saved next to its original as <b>Name.web.mp4</b>; the original is never changed. Re-wrapping takes seconds and fixing sound a few minutes. ${nre?`<b>${nre} need a full re-encode (${fmtDur(secs)||'0:00 h'} of video): slow, about as long as the film or longer on a phone.</b>`:''} Subtitles stored inside a file aren&#39;t carried over.</div>`:'')+`</div>`}
- else if(!cv){body=`<div class=empty><div class=big>${ic('film','l')}</div><b>Ready when you are</b><div class=sub>Choose the folder with your movies and tap Check it.</div></div>`}
+   <div class=note>Each copy is saved next to its original (or inside an HLS folder as <b>FolderName.web.mp4</b>); originals and segments are never modified. Compatible video/audio (including H.264/AAC HLS) copies losslessly with zero quality loss. Re-encoding keeps the original resolution at ${mq==='highest'?'CRF 16 (highest quality) + 320k AAC':'CRF 19 (balanced) + 256k AAC'}. ${nre?`<b>${nre} need a full re-encode (${fmtDur(secs)||'0:00 h'} of video): slow, keep phone charging.</b>`:''}</div>`:'')+`</div>`}
+ else if(!cv){body=`<div class=empty><div class=big>${ic('film','l')}</div><b>Ready when you are</b><div class=sub>Choose the folder with your movies (including segmented HLS folders) and tap Check it.</div></div>`}
  return conv+folder+body}
 
 /* ---------- log ---------- */
@@ -9564,7 +10288,7 @@ function customCardHtml(inModal){
  const seg=(k,cur,opts)=>`<div class=seg style="display:flex;margin-top:6px">${opts.map(o=>`<button class="${cur===o[0]?'on':''}" data-act=pref data-k="${k}" data-v="${o[0]}">${o[1]}</button>`).join('')}</div>`;
  const sw=[['green','linear-gradient(135deg,#10d98e,#2dd4f7)','Emerald'],['blue','linear-gradient(135deg,#3b82f6,#38bdf8)','Sapphire'],['purple','linear-gradient(135deg,#a855f7,#ec4899)','Amethyst'],['orange','linear-gradient(135deg,#f97316,#fbbf24)','Amber'],['pink','linear-gradient(135deg,#ec4899,#a855f7)','Rose'],['red','linear-gradient(135deg,#ef4444,#f97316)','Crimson']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=pref data-k=a30s_accent data-v="${c[0]}" title="${c[2]}" aria-label="${c[2]}">${accent()===c[0]?ic('check','s'):''}</button>`).join('');
  const headRow=`<div class=row style="margin-bottom:4px"><span class="ring ok" style="width:40px;height:40px;background:rgba(var(--acrgb),.14);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)">${ic('palette')}</span><div class=grow><h2 style="margin:0">Customization Studio</h2><div class=sub style="margin:0">Live preview &middot; saved in this browser</div></div>${inModal?`<button class=ibtn data-act=closecustom aria-label="Close">${ic('x')}</button>`:''}</div>`;
- const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v60')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
+ const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v61')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
  return `<div class=card>${headRow}${prev}
  <div class=sec>Theme mode</div>${seg('a30s_theme',theme(),[['auto','Auto'],['light','Light'],['dark','Dark'],['amoled','AMOLED']])}
  <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div>
@@ -9615,7 +10339,7 @@ function vAbout(){
  <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
  <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
  <div class=btns><button class="btn g sm" data-act=signout>${ic('out','s')} Sign out</button><button class="btn danger sm" data-act=signoutall>Sign out on every device</button></div></div>
- <div class=sub style="text-align:center">smb ${E(i.version||'v60')} &middot; every change is in the Log tab</div>`}
+ <div class=sub style="text-align:center">smb ${E(i.version||'v61')} &middot; every change is in the Log tab</div>`}
 
 /* ---------- login ---------- */
 function vLogin(){
@@ -9825,7 +10549,7 @@ function bindScreenEvents(){
 const acts={
  tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';if(d.t==='users')loadAll(true);if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
  refresh:async()=>{if(S.refreshing)return;S.refreshing=true;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';S.log.loaded=false;render();
-  try{await loadAll(false);if(S.tab==='log')await loadLog();else if(S.tab==='movies')await loadMovies();else if(S.tab==='screen')await loadScreenInfo(false);else if(S.tab==='term')await loadTerm()}
+  try{await loadAll(false);if(S.tab==='conn')await loadConn(false);else if(S.tab==='status')await loadStatus(false);else if(S.tab==='log')await loadLog();else if(S.tab==='movies')await loadMovies();else if(S.tab==='screen')await loadScreenInfo(false);else if(S.tab==='term')await loadTerm()}
   finally{S.refreshing=false;render()}},
  custom:()=>{S.customOpen=true;render()},
  closecustom:()=>{S.customOpen=false;render()},
@@ -9870,19 +10594,20 @@ const acts={
    else if(c.fn==='logwipe'){try{await api('/api/log-clear',{});S.log.loaded=false;await loadLog();toast('Log cleared')}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='svcstop'){S.svcBusy[c.arg.id]=true;render();try{await api('/api/service',{id:c.arg.id,act:'stop'});toast((c.arg.id==='smb'?'SMB server':'Web page')+' stopped');S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy[c.arg.id];render()}}
    else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
-   else if(c.fn==='mvgo'){try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths});toast('Started: '+r.n+' movie'+(r.n===1?'':'s'));await loadMovies()}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='mvgo'){S.mv.busy=true;render();try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths,quality:mvQuality()});toast('Started: '+r.n+' movie'+(r.n===1?'':'s')+' ('+(r.quality||'highest')+')');S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}}
    else if(c.fn==='scrdel'){try{await api('/api/screen/delete-capture',{name:c.arg});toast('Deleted '+c.arg);await loadScreenRecordings()}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='restartall'){S.svcBusy.smb=true;S.svcBusy.web=true;render();try{await api('/api/service',{id:'smb',act:'restart'});await api('/api/service',{id:'web',act:'restart'});toast('SMB and web page restarted');S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy.smb;delete S.svcBusy.web;render()}}
   }finally{S.yesBusy=false}},
  mvpick:()=>openPick(S.mv.folder||S.info.internal||'/storage/emulated/0','movies'),
  usemv:d=>{S.mv.folder=d.p;S.pick=null;render()},
+ mvqual:d=>{setPref('a30s_mv_quality',d.v==='balanced'?'balanced':'highest');render()},
  mvcheck:async()=>{if(S.mv.busy)return;S.mv.busy=true;render();try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}},
  mvtoggle:d=>{S.mv.sel[d.p]=!S.mv.sel[d.p];render()},
  mvall:()=>{S.mv.sel={};((S.mv.data&&S.mv.data.scan.items)||[]).forEach(i=>{if(mvDo(i))S.mv.sel[i.path]=true});render()},
  mvnone:()=>{S.mv.sel={};render()},
- mvstart:()=>{const its=((S.mv.data&&S.mv.data.scan.items)||[]).filter(i=>mvDo(i)&&S.mv.sel[i.path]),nre=its.filter(i=>i.action==='convert').length;
+ mvstart:()=>{const its=((S.mv.data&&S.mv.data.scan.items)||[]).filter(i=>mvDo(i)&&S.mv.sel[i.path]),nre=its.filter(i=>i.action==='convert').length,mq=mvQuality();
   if(!its.length)return;
-  S.confirm={title:'Make web copies of '+its.length+' movie'+(its.length===1?'':'s')+'?',text:'Each copy is saved next to its original as Name.web.mp4 and the original is never changed.'+(nre?' '+nre+' of them need a full re-encode, which is slow and makes the phone warm: keep it charging.':' This should be quick.')+' It keeps going in the background and you can stop it any time.',label:'Start',fn:'mvgo'};render()},
+  S.confirm={title:'Make web copies of '+its.length+' movie'+(its.length===1?'':'s')+'?',text:'Each copy is saved as Name.web.mp4 (and HLS folders as FolderName.web.mp4); originals are never changed. Compatible streams copy losslessly; re-encodes use '+(mq==='highest'?'Highest Quality (CRF 16, original resolution, 320k audio)':'Balanced Quality (CRF 19, original resolution, 256k audio)')+'.'+(nre?' '+nre+' of them need a full re-encode, which is slow and makes the phone warm: keep it charging.':' This should be quick.')+' It keeps going in the background and you can stop it any time.',label:'Start',fn:'mvgo'};render()},
  mvstop:async()=>{if(S.mv.busy)return;S.mv.busy=true;render();try{const r=await api('/api/movies-stop',{});toast(r.msg);S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}},
  wask:d=>{S.confirm={title:'Sign out '+d.n+'?',text:'The web page can only sign everybody out at once, so this signs out every web page visitor, not just '+d.n+'. They can log in again straight away and uploads in progress are interrupted. To keep '+d.n+' out, switch them off on the Users tab.',label:'Sign everyone out',danger:true,fn:'wsignout'};render()},
  kick:async d=>{const pid=+d.pid;if(S.kickBusy[pid])return;S.kickBusy[pid]=true;render();try{await api('/api/kick',{pid});toast('Disconnected');setTimeout(()=>loadConn(false),800)}catch(x){toast(x.message,true)}finally{delete S.kickBusy[pid];render()}},
@@ -10622,7 +11347,7 @@ class H(BaseHTTPRequestHandler):
             if self.path == "/api/movies-scan":
                 return self.send(200, json.dumps(api_movies_scan(d.get("folder"))))
             if self.path == "/api/movies-convert":
-                return self.send(200, json.dumps(api_movies_convert(d.get("paths"))))
+                return self.send(200, json.dumps(api_movies_convert(d.get("paths"), d.get("quality", "highest"))))
             if self.path == "/api/movies-stop":
                 return self.send(200, json.dumps(api_movies_stop()))
         except PermissionError as e:
@@ -10918,7 +11643,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v60 --rev 6000" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v61 --rev 6100" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -11321,7 +12046,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v60, rev 6000)."
+        echo "Installed: the  smb  command is now this version (v61, rev 6100)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -11618,14 +12343,14 @@ cmd_movies() {
         check|convert|status|stop|setup) ;;
         *)
             cat <<'MVUSAGE'
-Movies that some browsers can't play (VLC plays them, a browser may not). You can also do all of this on the admin page (Movies tab).
+Movies that some browsers can't play or segmented HLS playlists (.m3u8 + init0.mp4 / .m4s / .ts). You can also do all of this on the admin page (Movies tab).
   smb movies setup               install the video tool (ffmpeg) once -- needed before check/convert or the Movies tab
-  smb movies check [FOLDER]      which movies won't play everywhere, and why (changes nothing)
-  smb movies convert [FOLDER]    make a web-friendly copy of each one next to it: Movie.mkv -> Movie.web.mp4
-                                 (originals are never touched; slow ones take a while -- it runs in the background)
+  smb movies check [FOLDER]      which movies or HLS folders need conversion, and why (changes nothing)
+  smb movies convert [FOLDER]    make a universal MP4 copy next to each one: Movie.mkv -> Movie.web.mp4 (HLS -> FolderName.web.mp4)
+                                 (originals/segments untouched; compatible H.264/AAC copies losslessly, re-encodes preserve full resolution)
   smb movies status              how far the conversion is
   smb movies stop                stop it (finished copies are kept; run convert again to carry on)
-Options for convert:  --only audio,remux,convert   (pick which kinds of fix to do)   --dry-run   (just show the plan)
+Options for convert:  --quality highest|balanced  (highest = CRF 16 + 320k audio, default)  --only audio,remux,convert  --dry-run
 FOLDER defaults to the Movies folder of the phone's storage; for the SD card use e.g. /storage/XXXX-XXXX/Movies
 MVUSAGE
             return 1 ;;
@@ -11924,7 +12649,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v60 / rev 6000)"
+    echo " RootSMB Doctor  (v61 / rev 6100)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -11948,7 +12673,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6000" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6100" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
     else
         echo "  admin.json rev : missing"
     fi
@@ -12030,6 +12755,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v60" ;;
+    version|-v|--version) echo "smb v61" ;;
     *)              usage ;;
 esac

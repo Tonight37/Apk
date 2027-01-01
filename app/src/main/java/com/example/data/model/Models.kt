@@ -48,8 +48,8 @@ data class RootInfo(
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
-        const val BUNDLED_SCRIPT_VERSION = "v60"
-        const val BUNDLED_SCRIPT_REV = 6000
+        const val BUNDLED_SCRIPT_VERSION = "v61"
+        const val BUNDLED_SCRIPT_REV = 6100
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")
