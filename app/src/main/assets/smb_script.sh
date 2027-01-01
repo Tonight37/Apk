@@ -2,6 +2,7 @@
 # ============================================================
 # A30s file server manager (v61) -- Standalone Alpine + Termux
 # smb-rev: 6100
+# smb-patch: 1
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
 #   smb start     [all|smb|web|admin]   set everything up and (re)start all or one service
@@ -94,6 +95,8 @@
 # updated phone: "CANNOT LINK EXECUTABLE curl") the script repairs it
 # itself, and it searches Termux's own package mirrors if needed.
 # ============================================================
+
+ulimit -f unlimited >/dev/null 2>&1 || true
 
 SMB_USER="admin"
 SMB_PASS="admin123"       # SMB and web page use this; keep ' and % out of it
@@ -1327,6 +1330,7 @@ start_quantum() {
     ensure_python || return 1
     install_quantum || return 1
     mk "$WEB_DIR" "$ADMIN_DIR" "$PREFIX/tmp"
+    rm -f "$WEB_DIR/effective_root" 2>/dev/null || true
     write_admin_app
     pybin=$(tool_bin python3)
     log "-> Starting FileBrowser Quantum (the first start can take up to a minute on this phone)..."
@@ -1377,7 +1381,7 @@ start_web() {
 
 # checks the web login works, your storage opens, and anonymous is refused
 test_web() {
-    local b tok code anon lp ok=0 base="http://127.0.0.1:$WEB_PORT"
+    local b tok code anon lp ok=0 base="http://127.0.0.1:$WEB_PORT" q_user jq_user jq_pass
     port_listening "$WEB_PORT" || { echo "FAIL  the web page isn't running -- run: smb start"; return 1; }
     curl_works || { echo "??    curl isn't working (run: smb web to repair it) -- can't test the web login"; return 1; }
     b=$(web_backend)
@@ -1386,9 +1390,12 @@ test_web() {
     lp=${SHARE_PATH#"$eroot"}; lp=${lp#/}          # e.g. emulated/0/ (or empty when served directly)
     [ "$lp" = "$SHARE_PATH" ] && lp=""
     [ -n "$lp" ] && lp="$lp/"
+    q_user=${SMB_USER//+/%2B}; q_user=${q_user// /%20}
+    jq_user=${SMB_USER//\\/\\\\}; jq_user=${jq_user//\"/\\\"}
+    jq_pass=${SMB_PASS//\\/\\\\}; jq_pass=${jq_pass//\"/\\\"}
 
     if [ "$b" = quantum ]; then
-        tok=$(curl -s -m 8 -X POST -H "X-Password: $SMB_PASS" "$base/api/auth/login?username=$SMB_USER")
+        tok=$(curl -s -m 8 -X POST -H "X-Password: $SMB_PASS" "$base/api/auth/login?username=$q_user")
         case "$tok" in
             eyJ*) code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "$base/api/users") ;;
             *)    code="login refused" ;;
@@ -1396,7 +1403,7 @@ test_web() {
         anon="$base/api/users"
     elif [ "$b" = filebrowser ]; then
         tok=$(curl -s -m 8 -X POST -H 'Content-Type: application/json' \
-            -d "{\"username\":\"$SMB_USER\",\"password\":\"$SMB_PASS\"}" "$base/api/login")
+            -d "{\"username\":\"$jq_user\",\"password\":\"$jq_pass\"}" "$base/api/login")
         case "$tok" in
             eyJ*) code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -H "X-Auth: $tok" "$base/api/resources/$lp") ;;
             *)    code="login refused" ;;
@@ -1446,11 +1453,24 @@ the key for its own password. Every extra share forces file access as root (exac
 the main login). The main shares and every extra share are reached through per-login folders
 (links/), so a login that has no folder there can't open the share at all.
 """
-import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.parse, urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+
+
+def _unlimit_fsize():
+    """Clear any inherited RLIMIT_FSIZE (e.g., from web terminal wrappers) before spawning Quantum, ffmpeg, or large I/O."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        inf = getattr(resource, "RLIM_INFINITY", -1)
+        if soft != hard:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))
+        if hard != inf and os.geteuid() == 0:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (inf, inf))
+    except (OSError, ValueError, AttributeError):
+        pass
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_FILE = os.path.join(DIR, "admin.json")
@@ -2572,14 +2592,15 @@ def watchdog_tick():
         if sv["smb"]["ok"]:
             wd_try("nmbd", sv["nmbd"]["ok"], restart_nmbd, "Network name service")
     be = fb_backend()
-    if be in ("filebrowser", "quantum"):
+    if be in ("filebrowser", "quantum", "miniserve"):
         if svc_held("web"):
             WD.setdefault("web", {"fails": 0, "restarts": []})["fails"] = 0
         else:
             # Never prematurely kill a live web server experiencing transient I/O load while streaming a movie
-            web_alive = proc_exists("fbquantum" if be == "quantum" else "filebrowser")
+            wproc = "fbquantum" if be == "quantum" else ("miniserve" if be == "miniserve" else "filebrowser")
+            web_alive = proc_exists(wproc)
             wd_try("web", sv["web"]["ok"], restart_web, "Web page", min_fails=4 if web_alive else 2)
-    if be == "quantum" and not svc_held("web"):
+    if be in ("filebrowser", "quantum", "miniserve") and not svc_held("web"):
         qb_trim_log()
 
 
@@ -2703,7 +2724,7 @@ def set_main_account(current, new_user=None, new_pw=None):
             raise ValueError("New password: 6-64 characters, letters, numbers and _ . @ # + = : , - only")
     with LOCK:
         warns, fb_done = [], False
-        if fb_backend() in ("filebrowser", "quantum"):
+        if fb_backend() in ("filebrowser", "quantum", "miniserve"):
             try:                                   # first, because it is the part most likely to refuse
                 fb_set_main(old, new_user if rename else None, new_pw if repass else None)
                 fb_done = True
@@ -3026,7 +3047,7 @@ def start_job(cmd, as_root, button=""):
         if not as_root and uid > 0:
             os.chown(p, uid, gid)
     env = term_env()
-    wrapper = 'ulimit -f 16384 2>/dev/null; "$1" -c "$2" > "$3" 2>&1 < /dev/null; echo $? > "$4"'
+    wrapper = '"$1" -c "$2" > "$3" 2>&1 < /dev/null; echo $? > "$4"'
     sh_bin = "/bin/sh" if is_alp else "/system/bin/sh"
     bash_bin = ("/bin/bash" if os.path.exists("/bin/bash") else "/usr/bin/bash") if is_alp else os.path.join(c["prefix"], "bin", "bash")
     argv = [sh_bin, "-c", wrapper, "term", bash_bin, cmd, op, rp]
@@ -3116,14 +3137,27 @@ def jobs_janitor():
     metas = sorted((m for m in (load_json(job_paths(j)[0], None) for j in names) if m), key=lambda m: -m["started"])
     for i, m in enumerate(metas):
         age = now - m["started"]
-        if job_alive(m) and age > 1800:
+        alive = job_alive(m)
+        if alive and age > 1800:
             kill_job(m["id"])
-        elif not job_alive(m) and (age > 86400 or i >= 30):
+        elif not alive and (age > 86400 or i >= 30):
             for p in job_paths(m["id"]):
                 try:
                     os.remove(p)
                 except OSError:
                     pass
+        elif not alive:
+            op = job_paths(m["id"])[1]
+            try:
+                if os.path.getsize(op) > 8 * 1024 * 1024:
+                    with open(op, "rb") as f:
+                        f.seek(-2 * 1024 * 1024, os.SEEK_END)
+                        f.readline()
+                        tail = f.read()
+                    with open(op, "wb") as f:
+                        f.write(b"... [earlier output trimmed]\n" + tail)
+            except OSError:
+                pass
 
 
 def term_run(key, cmd, as_root, confirm=False, button=""):
@@ -5823,9 +5857,13 @@ def fb_apply_rest(name, u, password=None):
     if os.path.exists(WEBOFF_FILE):
         fb_remove(name)
         return ["Extra web logins are switched off (the safety check failed)."]
+    kind = web_kind(u)
+    if kind == "none":
+        fb_remove_rest(name)
+        return []
     password = password or _get_extra_webpw(name)
     scope = web_target(name, u, notes)
-    perm = fb_perm(web_kind(u))
+    perm = fb_perm(kind)
     ex = fb_find(fb_list(), name)
     if ex is None:
         if not password:
@@ -5914,10 +5952,11 @@ def fb_stop():
 
 
 def fb_start():
+    _unlimit_fsize()
     c = cfg()
     with open(c.get("web_log") or os.devnull, "ab") as lg:
         p = subprocess.Popen([c["fb_bin"], "--database", c["fb_db"]], stdin=subprocess.DEVNULL, stdout=lg,
-                             stderr=subprocess.STDOUT, start_new_session=True, env=fb_env())
+                             stderr=subprocess.STDOUT, start_new_session=True, env=fb_env(), preexec_fn=_unlimit_fsize)
     threading.Thread(target=p.wait, daemon=True).start()
     try:
         with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -5938,10 +5977,14 @@ def fb_flags(scope, perm, lock=True):
 
 
 def fb_apply_cli(name, u, password=None):
+    kind = web_kind(u)
+    if kind == "none":
+        fb_remove_cli(name)
+        return []
     notes = []
     password = password or _get_extra_webpw(name)
     scope = web_target(name, u, notes)
-    perm = fb_perm(web_kind(u))
+    perm = fb_perm(kind)
     with FBCLI:
         fb_stop()
         try:
@@ -6286,10 +6329,13 @@ def qb_config(s, sources, defaults, level):
         c += ["    - name: %s" % q(name), "      path: %s" % q(path), "      config:", "        defaultEnabled: false",
               "        defaultPermissions:", "          view: true", "          download: true",
               "          modify: %s" % q(rw).lower(), "          create: %s" % q(rw).lower(), "          delete: %s" % q(rw).lower()]
-    c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
     if level >= 1:
-        c += ["  tokenExpirationHours: 168", "  methods:", "    password:", "      enabled: true", "      signup: false",
+        c += ["auth:", "  key: %s" % q(s["key"]), "  tokenExpirationHours: 168", "  methods:", "    password:",
+              "      enabled: true", "      signup: false", "      minLength: 4",
+              "      adminUsername: %s" % q(QB_API_USER), "      adminPassword: %s" % q(s["api_pass"]),
               "frontend:", "  name: %s" % q(s.get("title") or "RootSMB")]
+    else:
+        c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
     return "\n".join(c) + "\n"
 
 
@@ -6459,15 +6505,26 @@ def qb_stop(s):
 
 def qb_spawn(s, cfgfile, level, truncate):
     """Start Quantum with this config file and wait until it answers. True if it came up."""
-    try:
-        os.makedirs(os.path.join(s.get("web_dir") or DIR, "cache"), exist_ok=True)
-    except OSError:
-        pass
+    _unlimit_fsize()
+    wdir = s.get("web_dir") or DIR
+    for sub in ("cache", "tmp"):
+        d = os.path.join(wdir, sub)
+        try:
+            os.makedirs(d, mode=0o755, exist_ok=True)
+            os.chmod(d, 0o755)
+            for fn in os.listdir(d):
+                if fn.startswith("speed_test_") and fn.endswith(".tmp"):
+                    try:
+                        os.remove(os.path.join(d, fn))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     with open(s.get("log") or os.devnull, "wb" if truncate else "ab") as lg:
         lg.write(("\n== %s: starting FileBrowser Quantum (config level %d) ==\n" % (time.strftime("%H:%M:%S"), level)).encode())
         lg.flush()
-        p = subprocess.Popen([s["bin"], "-c", cfgfile], cwd=s.get("web_dir") or DIR, stdin=subprocess.DEVNULL,
-                             stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=qb_env(s))
+        p = subprocess.Popen([s["bin"], "-c", cfgfile], cwd=wdir, stdin=subprocess.DEVNULL,
+                             stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=qb_env(s), preexec_fn=_unlimit_fsize)
     threading.Thread(target=p.wait, daemon=True).start()
     try:                                       # root may lower the odds that Android kills it when memory runs low
         with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -6489,7 +6546,7 @@ def qb_promote(s, name, cfgfile, level):
     qb_stop(s)
     try:
         r = subprocess.run([s["bin"], "user", "promote", name, "-c", cfgfile], cwd=s.get("web_dir") or DIR,
-                           env=qb_env(s), capture_output=True, text=True, timeout=60)
+                           env=qb_env(s), capture_output=True, text=True, timeout=60, preexec_fn=_unlimit_fsize)
         ok = r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
@@ -6574,7 +6631,7 @@ def qb_run(s, sources, users, fresh=False):
 def qb_trim_log(limit=8 * 1024 * 1024, keep=2 * 1024 * 1024):
     """The web page's log would grow forever (every request is logged): when it gets big keep only the end."""
     try:
-        path = qb_settings().get("log")
+        path = cfg().get("web_log") or qb_settings().get("log")
         if not path or os.path.getsize(path) <= limit:
             return
         with open(path, "rb") as f:
@@ -6837,13 +6894,14 @@ def ms_run(s, entries):
         for u, p in entries:
             cmd += ["--auth", "%s:%s" % (u, p)]
     cmd += ["--", str(s.get("root") or STORAGE)]
+    _unlimit_fsize()
     with MSLOCK:
         ms_stop(s)
         with open(s.get("log") or os.devnull, "ab") as lg:
             lg.write(("\n== %s: starting miniserve (%d login(s)) ==\n" % (time.strftime("%H:%M:%S"), len(entries))).encode())
             lg.flush()
             p = subprocess.Popen(cmd, cwd=s.get("web_dir") or DIR, stdin=subprocess.DEVNULL,
-                                 stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=ms_env(s))
+                                 stdout=lg, stderr=subprocess.STDOUT, start_new_session=True, env=ms_env(s), preexec_fn=_unlimit_fsize)
         threading.Thread(target=p.wait, daemon=True).start()
         try:
             with open("/proc/%d/oom_score_adj" % p.pid, "w") as f:
@@ -7140,7 +7198,8 @@ def mv_hls_inspect(path, _seen=None):
     seen.add(real)
     out = {"kind": "hls", "path": path, "resolved_lines": None, "audio_lines": None, "audio_files": set(),
            "all_files": set(), "child_playlists": set(), "seg_files": [], "init_file": None, "is_fmp4": False,
-           "is_ts": False, "encrypted": False, "drm": False, "total_bytes": 0, "seg_count": 0, "duration": 0.0,
+           "is_ts": False, "audio_is_ts": False, "byterange": False, "discontinuity": False,
+           "encrypted": False, "drm": False, "total_bytes": 0, "seg_count": 0, "duration": 0.0,
            "error": ""}
     if not path.lower().endswith(HLS_EXT):
         is_orph, init_p, m4s_list = _mv_is_orphan_fmp4_dir(base_dir)
@@ -7229,6 +7288,7 @@ def mv_hls_inspect(path, _seen=None):
                 child["child_playlists"].add(atr[0]["path"])
                 if not ach["error"] and ach["resolved_lines"]:
                     child["audio_lines"] = ach["resolved_lines"]
+                    child["audio_is_ts"] = bool(ach.get("is_ts"))
                     child["all_files"].update(ach["all_files"])
                     child["total_bytes"] = sum(os.path.getsize(x) for x in child["all_files"] if os.path.isfile(x))
         return child
@@ -7290,6 +7350,14 @@ def mv_hls_inspect(path, _seen=None):
                 ln = re.sub(r'URI=[^,\s]*', lambda _m, _p=mrp: 'URI="%s"' % _p, ln, count=1)
             out_lines.append(ln)
             continue
+        if ln.startswith("#EXT-X-BYTERANGE:"):
+            out["byterange"] = True
+            out_lines.append(ln)
+            continue
+        if ln.startswith("#EXT-X-DISCONTINUITY"):
+            out["discontinuity"] = True
+            out_lines.append(ln)
+            continue
         if ln.startswith("#"):
             out_lines.append(ln)
             continue
@@ -7335,6 +7403,7 @@ def mv_hls_inspect(path, _seen=None):
     out["init_file"] = inits_seen[0] if len(set(inits_seen)) == 1 else None
     out["is_fmp4"] = bool(inits_seen) or any(s.lower().endswith(".m4s") for s in seg_files[:5])
     out["is_ts"] = (not out["is_fmp4"]) and any(s.lower().endswith((".ts", ".aac", ".mts", ".m2ts")) for s in seg_files[:5])
+    out["audio_is_ts"] = out["is_ts"]
     out["total_bytes"] = sum(os.path.getsize(x) for x in out["all_files"] if os.path.isfile(x))
     return out
 
@@ -7512,6 +7581,7 @@ def mv_classify(path, info, hls=None):
     crng = (v.get("color_range") or "").lower()
     hdr = ctrc in ("smpte2084", "arib-std-b67") or "10" in pix or "12" in pix
     is_ts = bool(hls.get("is_ts")) if is_hls else (ext in (".ts", ".m2ts", ".mts", ".aac"))
+    audio_is_ts = bool(hls.get("audio_is_ts", is_ts)) if is_hls else is_ts
     is_fmp4 = bool(hls.get("is_fmp4")) if is_hls else False
     out = {
         "video": vc, "audio": ac or "none", "duration": dur, "width": w, "height": h, "fps": fps,
@@ -7519,7 +7589,7 @@ def mv_classify(path, info, hls=None):
         "color_primaries": cpri, "color_transfer": ctrc, "color_space": csp, "color_range": crng,
         "vindex": v.get("index", 0), "aindex": a.get("index") if a else None, "vord": vord, "aord": aord,
         "has_separate_audio": bool(a and a.get("from_audio_input")),
-        "kind": "hls" if is_hls else "file", "is_ts": is_ts, "is_fmp4": is_fmp4,
+        "kind": "hls" if is_hls else "file", "is_ts": is_ts, "audio_is_ts": audio_is_ts, "is_fmp4": is_fmp4,
         "segments": hls.get("seg_count", 0) if hls else 0,
     }
     h264_ok = vc == "h264" and pix in ("yuv420p", "yuvj420p") and not any(x in prof for x in ("10", "4:2:2", "4:4:4", "Predictive", "Intra"))
@@ -7774,7 +7844,7 @@ def mv_plan_cmd(item, prefix, action, threads, quality="highest", input_override
         if item.get("aindex") is not None:
             cmd += ["-map", "0:a:%d" % int(item.get("aord") or 0)]
     cmd += ["-map_metadata", "0", "-sn", "-dn"]
-    is_ts_adts = bool(item.get("is_ts")) and item.get("audio") == "aac"
+    is_ts_adts = bool(item.get("audio_is_ts", item.get("is_ts"))) and item.get("audio") == "aac"
     ch = int(item.get("channels") or 2)
     ac_out = "1" if ch == 1 else "2"
     sr_in = int(item.get("sample_rate") or 48000)
@@ -7953,7 +8023,7 @@ def mv_worker():
             p = subprocess.Popen(
                 cmd,
                 stdin=(subprocess.PIPE if pipe_hls else subprocess.DEVNULL),
-                stdout=subprocess.PIPE, stderr=ef, env=mv_env(prefix),
+                stdout=subprocess.PIPE, stderr=ef, env=mv_env(prefix), preexec_fn=_unlimit_fsize,
             )
             holder[0] = p
             feeder = None
@@ -8028,7 +8098,7 @@ def mv_worker():
         last_err = ""
         # Try requested zero-loss/fast action first; for fMP4 HLS allow direct binary fMP4 remux fallback before lossy re-encode.
         plan_steps = []
-        can_fmp4_pipe = bool(hls and hls.get("is_fmp4") and hls.get("init_file") and not hls.get("encrypted") and not hls.get("audio_lines"))
+        can_fmp4_pipe = bool(hls and hls.get("is_fmp4") and hls.get("init_file") and not hls.get("encrypted") and not hls.get("audio_lines") and not hls.get("byterange") and not hls.get("discontinuity"))
         if can_fmp4_pipe and hls.get("fmp4_pipe_preferred"):
             plan_steps.append((action, True))
         plan_steps.append((action, False))
@@ -11366,6 +11436,7 @@ def opt(args, flag, default=""):
 
 
 def main():
+    _unlimit_fsize()
     a = sys.argv[1:]
     cmd = a[0] if a else "serve"
     if cmd == "init":
@@ -12430,7 +12501,7 @@ cmd_webupdate() {
     stop_web >/dev/null 2>&1
     [ -f "$QB_BIN" ] && mv -f "$QB_BIN" "$QB_BIN.old"
     start_web; rc=$?
-    if [ ! -x "$QB_BIN" ] && [ -f "$QB_BIN.old" ]; then
+    if { [ ! -x "$QB_BIN" ] || { [ "$WEB_SERVER" = quantum ] && [ "$(web_backend)" != quantum ]; }; } && [ -f "$QB_BIN.old" ]; then
         mv -f "$QB_BIN.old" "$QB_BIN"
         echo "-> The update didn't work out: keeping the version you had."
         start_web; rc=$?

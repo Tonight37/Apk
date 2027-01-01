@@ -350,7 +350,7 @@ internal fun ExtraUserEditorSheet(
                 Text(
                     text = when {
                         isMiniserve -> "Miniserve allows login using this username and password against the shared root folder."
-                        webMode == WebAccessMode.AUTO -> "Follows folder permissions: if any folder is writable, web login can write."
+                        webMode == WebAccessMode.AUTO -> "Follows folder permissions: read & write only when all folders are writable, otherwise read-only."
                         webMode == WebAccessMode.RO -> "Can browse and download files on port 8080, without upload or delete."
                         else -> "Can browse, upload, rename, and delete inside allowed folders on port 8080."
                     },

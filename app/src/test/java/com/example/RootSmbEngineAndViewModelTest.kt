@@ -2094,6 +2094,42 @@ class RootSmbEngineAndViewModelTest {
         assertTrue(bundled.contains("if(S.tab==='conn')await loadConn(false);else if(S.tab==='status')await loadStatus(false)"))
         // Never force-downscale 4K/original resolution videos to 1080p
         assertFalse(bundled.contains("scale=-2:1080"))
+
+        // Quantum startup crash fix: never cap RLIMIT_FSIZE to 8MB in web terminal wrappers; unlimit in chroot & python
+        assertFalse(bundled.contains("ulimit -f 16384"))
+        assertTrue(bundled.contains("ulimit -f unlimited"))
+        assertTrue(bundled.contains("def _unlimit_fsize():"))
+        assertTrue(bundled.contains("preexec_fn=_unlimit_fsize"))
+        assertTrue(bundled.contains("methods:\", \"    password:"))
+        assertTrue(bundled.contains("minLength: 4"))
+        assertTrue(bundled.contains("adminUsername: %s"))
+        assertTrue(bundled.contains("adminPassword: %s"))
+        assertTrue(bundled.contains("speed_test_"))
+        assertTrue(bundled.contains("if kind == \"none\":\n        fb_remove_rest(name)"))
+        assertTrue(bundled.contains("if be in (\"filebrowser\", \"quantum\", \"miniserve\"):"))
+        assertTrue(bundled.contains("if fb_backend() in (\"filebrowser\", \"quantum\", \"miniserve\"):"))
+        assertTrue(bundled.contains("not hls.get(\"byterange\") and not hls.get(\"discontinuity\")"))
+
+        // Patch marker parsing & upgrade drift detection for already-deployed v61 scripts
+        assertEquals(RootInfo.BUNDLED_SCRIPT_PATCH, RootInfo.parseScriptPatch(bundled))
+        val unpatchedInfo = RootInfo(
+            status = RootStatus.GRANTED,
+            termuxScriptInstalled = true,
+            termuxScriptVersion = "v61",
+            termuxScriptRev = 6100,
+            termuxScriptPatch = 0,
+        )
+        assertTrue(unpatchedInfo.isTermuxOutdated)
+        val patchedInfo = unpatchedInfo.copy(termuxScriptPatch = RootInfo.BUNDLED_SCRIPT_PATCH)
+        assertFalse(patchedInfo.isTermuxOutdated)
+
+        val chrootWrapper = LibsuRootEngine.buildChrootWrapperScript(
+            termuxPrefix = "/data/local/rootsmb/usr",
+            runtimeRoot = "/data/local/rootsmb",
+            rootfs = "/data/local/rootsmb/rootfs",
+            homeDir = "/data/local/rootsmb/home",
+        )
+        assertTrue(chrootWrapper.contains("ulimit -f unlimited"))
     }
 
     private data class RecordedCall(
@@ -2113,6 +2149,7 @@ class RootSmbEngineAndViewModelTest {
         var lastDeployedScriptContent: String? = null
         var deployFailureOverride: Throwable? = null
         var reportedTermuxRev: Int = RootInfo.BUNDLED_SCRIPT_REV
+        var reportedTermuxPatch: Int = RootInfo.BUNDLED_SCRIPT_PATCH
         var throwOnPostDeployProbe: Boolean = false
         var throwAlwaysOnProbe: Boolean = false
         var standaloneReadySimulated: Boolean = true
@@ -2143,6 +2180,7 @@ class RootSmbEngineAndViewModelTest {
                 termuxScriptSizeBytes = 415_000L,
                 termuxScriptVersion = "v61",
                 termuxScriptRev = reportedTermuxRev,
+                termuxScriptPatch = reportedTermuxPatch,
             )
         }
 
@@ -2331,7 +2369,11 @@ class RootSmbEngineAndViewModelTest {
                 webKind = when (request.webMode) {
                     WebAccessMode.RW -> "rw"
                     WebAccessMode.RO -> "ro"
-                    WebAccessMode.AUTO -> if (request.folders.any { it.rw }) "rw" else "ro"
+                    WebAccessMode.AUTO -> when {
+                        request.folders.isEmpty() -> "none"
+                        request.folders.all { it.rw } -> "rw"
+                        else -> "ro"
+                    }
                 },
                 webHasLogin = true,
                 hasPassword = true,

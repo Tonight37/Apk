@@ -197,11 +197,15 @@ class ScriptRepository(private val context: Context) {
         }
 
         val savedBundledVer = prefs.getInt(KEY_BUNDLED_VERSION, 0)
+        val savedBundledPatch = prefs.getInt(KEY_BUNDLED_PATCH, 0)
         if (!activeScriptFile.exists()) {
             activeScriptFile.writeText(bundled, Charsets.UTF_8)
             activeScriptFile.setExecutable(true, true)
-            prefs.edit().putInt(KEY_BUNDLED_VERSION, CURRENT_BUNDLED_VERSION).apply()
-        } else if (savedBundledVer < CURRENT_BUNDLED_VERSION || bundledChanged) {
+            prefs.edit()
+                .putInt(KEY_BUNDLED_VERSION, CURRENT_BUNDLED_VERSION)
+                .putInt(KEY_BUNDLED_PATCH, CURRENT_BUNDLED_PATCH)
+                .apply()
+        } else if (savedBundledVer < CURRENT_BUNDLED_VERSION || savedBundledPatch < CURRENT_BUNDLED_PATCH || bundledChanged) {
             val currentActive = runCatching { activeScriptFile.readText(Charsets.UTF_8) }.getOrDefault("")
             val currentInfo = ScriptParser.inspectScript(currentActive)
             val bundledInfo = ScriptParser.inspectScript(bundled)
@@ -210,6 +214,8 @@ class ScriptRepository(private val context: Context) {
                         currentInfo.isLikelyTruncated ||
                         !currentActive.contains("A30s file server manager (v61)") ||
                         !currentActive.contains("smb-rev: 6100") ||
+                        !currentActive.contains("smb-patch: $CURRENT_BUNDLED_PATCH") ||
+                        !currentActive.contains("_unlimit_fsize") ||
                         !currentActive.contains("mv_hls_inspect") ||
                         !currentActive.contains("allow insecure wide links") ||
                         !currentActive.contains("_set_adb_tcp") ||
@@ -229,7 +235,10 @@ class ScriptRepository(private val context: Context) {
                 activeScriptFile.writeText(preserved, Charsets.UTF_8)
                 activeScriptFile.setExecutable(true, true)
             }
-            prefs.edit().putInt(KEY_BUNDLED_VERSION, CURRENT_BUNDLED_VERSION).apply()
+            prefs.edit()
+                .putInt(KEY_BUNDLED_VERSION, CURRENT_BUNDLED_VERSION)
+                .putInt(KEY_BUNDLED_PATCH, CURRENT_BUNDLED_PATCH)
+                .apply()
         }
         activeScriptFile.readText(Charsets.UTF_8)
     }
@@ -459,7 +468,9 @@ class ScriptRepository(private val context: Context) {
         private const val KEY_DENSITY = "layout_density"
         private const val KEY_REDUCED_MOTION = "reduced_motion"
         private const val KEY_BUNDLED_VERSION = "bundled_script_version"
+        private const val KEY_BUNDLED_PATCH = "bundled_script_patch"
         private const val CURRENT_BUNDLED_VERSION = 6100
+        private const val CURRENT_BUNDLED_PATCH = 1
         private const val MAX_SNAPSHOTS = 25
         private const val MAX_HISTORY = 30
     }

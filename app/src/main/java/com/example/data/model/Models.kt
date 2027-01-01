@@ -37,25 +37,34 @@ data class RootInfo(
     val termuxScriptSizeBytes: Long = 0L,
     val termuxScriptVersion: String = "",
     val termuxScriptRev: Int = 0,
+    val termuxScriptPatch: Int = 0,
     val errorMessage: String = "",
     val lastCheckedMs: Long = 0L,
 ) {
     val isGranted: Boolean get() = status == RootStatus.GRANTED
     val isTermuxOutdated: Boolean
-        get() = termuxScriptInstalled &&
-            (termuxScriptVersion != BUNDLED_SCRIPT_VERSION || termuxScriptRev < BUNDLED_SCRIPT_REV)
+        get() = termuxScriptInstalled && (
+            termuxScriptVersion != BUNDLED_SCRIPT_VERSION ||
+                termuxScriptRev < BUNDLED_SCRIPT_REV ||
+                (termuxScriptRev == BUNDLED_SCRIPT_REV && termuxScriptPatch < BUNDLED_SCRIPT_PATCH)
+            )
     val isStandaloneReady: Boolean
         get() = runtimeMode == RuntimeMode.STANDALONE && termuxInstalled && termuxBashAvailable && standalonePackagesReady
 
     companion object {
         const val BUNDLED_SCRIPT_VERSION = "v61"
         const val BUNDLED_SCRIPT_REV = 6100
+        const val BUNDLED_SCRIPT_PATCH = 1
 
         private val revRegex = Regex("""(?m)^#\s*smb-rev:\s*(\d+)""")
+        private val patchRegex = Regex("""(?m)^#\s*smb-patch:\s*(\d+)""")
         private val verRegex = Regex("""(?m)^#\s*A30s file server manager\s*\((v\d+)\)""")
 
         fun parseScriptRev(content: String): Int =
             revRegex.find(content.take(4096))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
+        fun parseScriptPatch(content: String): Int =
+            patchRegex.find(content.take(4096))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
 
         fun parseScriptVersion(content: String): String =
             verRegex.find(content.take(4096))?.groupValues?.getOrNull(1).orEmpty()

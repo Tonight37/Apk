@@ -268,13 +268,16 @@ class LibsuRootEngine : RootEngine {
               SMB_VER=$(grep -oE 'A30s file server manager \(v[0-9]+\)' $safePrefix/bin/smb 2>/dev/null | grep -oE 'v[0-9]+' | head -n1)
               [ -z "${'$'}SMB_VER" ] && SMB_VER=$(grep -oE 'echo "smb v[0-9]+"' $safePrefix/bin/smb 2>/dev/null | grep -oE 'v[0-9]+' | head -n1)
               SMB_REV=$(grep -oE '# smb-rev: [0-9]+' $safePrefix/bin/smb 2>/dev/null | grep -oE '[0-9]+' | head -n1)
+              SMB_PATCH=$(grep -oE '# smb-patch: [0-9]+' $safePrefix/bin/smb 2>/dev/null | grep -oE '[0-9]+' | head -n1)
               echo "SMB_VER=${'$'}SMB_VER"
               echo "SMB_REV=${'$'}{SMB_REV:-0}"
+              echo "SMB_PATCH=${'$'}{SMB_PATCH:-0}"
             else
               echo "SMB=0"
               echo "SMB_SIZE=0"
               echo "SMB_VER="
               echo "SMB_REV=0"
+              echo "SMB_PATCH=0"
             fi
             """.trimIndent()
         } else {
@@ -297,13 +300,16 @@ class LibsuRootEngine : RootEngine {
               SMB_VER=$(grep -oE 'A30s file server manager \(v[0-9]+\)' $safePrefix/bin/smb 2>/dev/null | grep -oE 'v[0-9]+' | head -n1)
               [ -z "${'$'}SMB_VER" ] && SMB_VER=$(grep -oE 'echo "smb v[0-9]+"' $safePrefix/bin/smb 2>/dev/null | grep -oE 'v[0-9]+' | head -n1)
               SMB_REV=$(grep -oE '# smb-rev: [0-9]+' $safePrefix/bin/smb 2>/dev/null | grep -oE '[0-9]+' | head -n1)
+              SMB_PATCH=$(grep -oE '# smb-patch: [0-9]+' $safePrefix/bin/smb 2>/dev/null | grep -oE '[0-9]+' | head -n1)
               echo "SMB_VER=${'$'}SMB_VER"
               echo "SMB_REV=${'$'}{SMB_REV:-0}"
+              echo "SMB_PATCH=${'$'}{SMB_PATCH:-0}"
             else
               echo "SMB=0"
               echo "SMB_SIZE=0"
               echo "SMB_VER="
               echo "SMB_REV=0"
+              echo "SMB_PATCH=0"
             fi
             """.trimIndent()
         }
@@ -332,6 +338,7 @@ class LibsuRootEngine : RootEngine {
             termuxScriptSizeBytes = map["SMB_SIZE"]?.toLongOrNull() ?: 0L,
             termuxScriptVersion = map["SMB_VER"].orEmpty(),
             termuxScriptRev = map["SMB_REV"]?.toIntOrNull() ?: 0,
+            termuxScriptPatch = map["SMB_PATCH"]?.toIntOrNull() ?: 0,
             lastCheckedMs = now,
         )
     }
@@ -2161,6 +2168,7 @@ SHIM
             homeDir: String,
         ): String = """
             #!/system/bin/sh
+            ulimit -f unlimited 2>/dev/null || true
             if [ -f /etc/alpine-release ]; then
               exec "${'$'}@"
             fi
