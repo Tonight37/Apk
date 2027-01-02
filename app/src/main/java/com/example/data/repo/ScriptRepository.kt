@@ -212,9 +212,11 @@ class ScriptRepository(private val context: Context) {
             if (!bundledInfo.isLikelyTruncated && (
                     bundledChanged ||
                         currentInfo.isLikelyTruncated ||
-                        !currentActive.contains("A30s file server manager (v62)") ||
-                        !currentActive.contains("smb-rev: 6200") ||
+                        !currentActive.contains("A30s file server manager (v63)") ||
+                        !currentActive.contains("smb-rev: 6300") ||
                         !currentActive.contains("smb-patch: $CURRENT_BUNDLED_PATCH") ||
+                        !currentActive.contains("api_subs_search") ||
+                        !currentActive.contains("extractEmbeddedSubtitles") ||
                         !currentActive.contains("ms_detect_caps") ||
                         !currentActive.contains("_unlimit_fsize") ||
                         !currentActive.contains("mv_hls_inspect") ||
@@ -470,7 +472,7 @@ class ScriptRepository(private val context: Context) {
         private const val KEY_REDUCED_MOTION = "reduced_motion"
         private const val KEY_BUNDLED_VERSION = "bundled_script_version"
         private const val KEY_BUNDLED_PATCH = "bundled_script_patch"
-        private const val CURRENT_BUNDLED_VERSION = 6200
+        private const val CURRENT_BUNDLED_VERSION = 6300
         private const val CURRENT_BUNDLED_PATCH = 0
         private const val MAX_SNAPSHOTS = 25
         private const val MAX_HISTORY = 30

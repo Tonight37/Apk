@@ -581,7 +581,7 @@ fun RootSmbAppScreen(
                                     onCheckSyntax = { viewModel.runSyntaxCheck() },
                                     onDeploy = { viewModel.deployScriptToTermux() },
                                     onImport = { importLauncher.launch(arrayOf("*/*")) },
-                                    onExport = { exportLauncher.launch("smb_v62.sh") },
+                                    onExport = { exportLauncher.launch("smb_v63.sh") },
                                     onPullTermux = { viewModel.pullScriptFromTermux() },
                                     onOpenSnapshots = { viewModel.openSnapshotsSheet(true) },
                                     onShowDiff = { viewModel.previewEditorDiffAgainstOriginal() },

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v62) -- Standalone Alpine + Termux
-# smb-rev: 6200
+# A30s file server manager (v63) -- Standalone Alpine + Termux
+# smb-rev: 6300
 # smb-patch: 0
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
@@ -1467,7 +1467,7 @@ the key for its own password. Every extra share forces file access as root (exac
 the main login). The main shares and every extra share are reached through per-login folders
 (links/), so a login that has no folder there can't open the share at all.
 """
-import base64, calendar, fcntl, hashlib, hmac, http.client, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, calendar, fcntl, hashlib, hmac, http.client, io, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zipfile, zlib
 import urllib.error, urllib.parse, urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6384,7 +6384,8 @@ def qb_config(s, sources, defaults, level):
         c += ["auth:", "  key: %s" % q(s["key"]), "  tokenExpirationHours: 168", "  methods:", "    password:",
               "      enabled: true", "      signup: false", "      minLength: 4",
               "      adminUsername: %s" % q(QB_API_USER), "      adminPassword: %s" % q(s["api_pass"]),
-              "frontend:", "  name: %s" % q(s.get("title") or "RootSMB")]
+              "frontend:", "  name: %s" % q(s.get("title") or "RootSMB"),
+              "integrations:", "  media:", "    extractEmbeddedSubtitles: true"]
     else:
         c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
     return "\n".join(c) + "\n"
@@ -8493,6 +8494,1007 @@ def web_info():
     return {"backend": fb_backend(), "off": os.path.exists(WEBOFF_FILE)}
 
 
+# ---------------------------------------------------------------- online subtitles (v63)
+# Searches SubDL (API key only) and OpenSubtitles (API key + optional account login for downloads + moviehash).
+# Decodes Arabic Windows-1256 / UTF-16 / BOM / Latin-1 into clean UTF-8 and saves BOTH .srt (SMB players) and .vtt (browsers / Quantum).
+
+SUBS_CFG_FILE = os.path.join(DIR, "subs_config.json")
+SUBS_LOCK = threading.Lock()
+SUBS_OS_JWT = {"token": "", "user": "", "exp": 0.0}
+SUBS_MAX_BYTES = 10 * 1024 * 1024
+SUBS_MAX_ZIP_FILES = 200
+SUBS_MAX_ZIP_TOTAL = 50 * 1024 * 1024
+SUBS_USER_AGENT = "RootSMB v63"
+SUBS_ALLOW_HOSTS = (
+    "api.subdl.com", "dl.subdl.com", "subdl.com",
+    "api.opensubtitles.com", "dl.opensubtitles.com", "www.opensubtitles.com", "opensubtitles.com",
+    "dl.opensubtitles.org", "www.opensubtitles.org", "opensubtitles.org",
+)
+SUBS_ALLOW_SUFFIXES = (".subdl.com", ".opensubtitles.com", ".opensubtitles.org")
+SUBS_LANGS = {
+    "ar": "Arabic", "en": "English", "fr": "French", "es": "Spanish",
+    "de": "German", "tr": "Turkish", "it": "Italian", "ru": "Russian",
+    "pt": "Portuguese", "hi": "Hindi", "nl": "Dutch", "pl": "Polish",
+    "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "fa": "Persian",
+    "id": "Indonesian", "sv": "Swedish", "el": "Greek", "he": "Hebrew",
+    "uk": "Ukrainian", "ro": "Romanian", "cs": "Czech", "ur": "Urdu",
+}
+SUBS_LANG_ALIASES = {
+    "ara": "ar", "arabic": "ar", "arb": "ar",
+    "eng": "en", "english": "en", "en-us": "en", "en-gb": "en",
+    "fre": "fr", "fra": "fr", "french": "fr",
+    "spa": "es", "spanish": "es", "es-es": "es", "es-la": "es",
+    "ger": "de", "deu": "de", "german": "de",
+    "tur": "tr", "turkish": "tr",
+    "ita": "it", "italian": "it",
+    "rus": "ru", "russian": "ru",
+    "por": "pt", "pob": "pt", "pt-br": "pt", "pt-pt": "pt", "portuguese": "pt", "brazillian portuguese": "pt", "brazilian portuguese": "pt",
+    "hin": "hi", "hindi": "hi",
+    "dut": "nl", "nld": "nl", "dutch": "nl",
+    "pol": "pl", "polish": "pl",
+    "chi": "zh", "zho": "zh", "zh-cn": "zh", "zh-tw": "zh", "chinese": "zh", "chinese bg code": "zh",
+    "jpn": "ja", "japanese": "ja",
+    "kor": "ko", "korean": "ko",
+    "per": "fa", "fas": "fa", "farsi": "fa", "persian": "fa", "farsi_persian": "fa",
+    "ind": "id", "indonesian": "id",
+    "swe": "sv", "swedish": "sv",
+    "gre": "el", "ell": "el", "greek": "el",
+    "heb": "he", "hebrew": "he",
+    "ukr": "uk", "ukrainian": "uk",
+    "rum": "ro", "ron": "ro", "romanian": "ro",
+    "cze": "cs", "ces": "cs", "czech": "cs",
+    "urd": "ur", "urdu": "ur",
+}
+_SUBS_NOISE = re.compile(
+    r"\b(?:2160p|1080p|1080i|720p|576p|480p|360p|4k|8k|uhd|fhd|hd|sd|"
+    r"bluray|blu-ray|bdrip|brrip|bdremux|remux|web-?dl|web-?rip|web|hdtv|hdrip|dvdrip|dvdscr|hdcam|cam|tc|ts|"
+    r"x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|mpeg2|vp9|"
+    r"aac(?:\d\.\d)?|ac3|eac3|ddp?(?:\d\.\d)?|dts(?:-hd)?|truehd|atmos|flac|mp3|opus|"
+    r"hdr10\+?|hdr|dolby\.?vision|dv|10bit|8bit|proper|repack|internal|extended|unrated|theatrical|"
+    r"director'?s?\.?cut|imax|dual|multi|subbed|dubbed|nf|amzn|dsnp|hmax|atvp|hulu|pcok|pmtp|"
+    r"yts|yify|rarbg|eztv|ettv|evo|galaxyrg|galaxy|sparks|geckos|ntb|framestor|tigole|qxr|psa)\b",
+    re.I,
+)
+_SUBS_LANG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$")
+_SUBS_TIME_SRT = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})")
+_SUBS_TIME_ASS = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$")
+_SUBS_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def subs_norm_lang(code):
+    raw = str(code or "").strip().lower().replace("_", "-")
+    if not raw:
+        return "und"
+    if raw in SUBS_LANGS:
+        return raw
+    if raw in SUBS_LANG_ALIASES:
+        return SUBS_LANG_ALIASES[raw]
+    base = raw.split("-", 1)[0]
+    if base in SUBS_LANGS:
+        return base
+    if base in SUBS_LANG_ALIASES:
+        return SUBS_LANG_ALIASES[base]
+    return raw if _SUBS_LANG_RE.match(raw) else "und"
+
+
+def subs_lang_label(code):
+    c = subs_norm_lang(code)
+    return SUBS_LANGS.get(c, c.upper() if c != "und" else "Unknown")
+
+
+def _subs_hint(secret):
+    s = str(secret or "")
+    if not s:
+        return ""
+    if len(s) >= 8:
+        return "••••" + s[-4:]
+    return "saved"
+
+
+def subs_load_cfg():
+    d = load_json(SUBS_CFG_FILE, {}) or {}
+    if not isinstance(d, dict):
+        d = {}
+    langs = []
+    for x in (d.get("default_langs") or ["ar", "en"]):
+        c = subs_norm_lang(x)
+        if c != "und" and c not in langs:
+            langs.append(c)
+    if not langs:
+        langs = ["ar", "en"]
+    prov = str(d.get("provider") or "both").lower()
+    if prov not in ("both", "subdl", "opensubtitles"):
+        prov = "both"
+    return {
+        "subdl_key": str(d.get("subdl_key") or "").strip(),
+        "os_key": str(d.get("os_key") or "").strip(),
+        "os_user": str(d.get("os_user") or "").strip(),
+        "os_pass": str(d.get("os_pass") or ""),
+        "default_langs": langs[:8],
+        "provider": prov,
+        "overwrite": bool(d.get("overwrite", True)),
+    }
+
+
+def subs_save_cfg(d):
+    with SUBS_LOCK:
+        cur = subs_load_cfg()
+        if d.get("clear_subdl"):
+            cur["subdl_key"] = ""
+        elif str(d.get("subdl_key") or "").strip():
+            cur["subdl_key"] = str(d["subdl_key"]).strip()
+        if d.get("clear_os"):
+            cur["os_key"] = ""
+        elif str(d.get("os_key") or "").strip():
+            cur["os_key"] = str(d["os_key"]).strip()
+        if d.get("clear_os_login"):
+            cur["os_user"] = ""
+            cur["os_pass"] = ""
+            SUBS_OS_JWT.update(token="", user="", exp=0.0)
+        else:
+            if "os_user" in d and str(d.get("os_user") or "").strip():
+                new_u = str(d["os_user"]).strip()
+                if new_u != cur["os_user"]:
+                    SUBS_OS_JWT.update(token="", user="", exp=0.0)
+                cur["os_user"] = new_u
+            if str(d.get("os_pass") or ""):
+                cur["os_pass"] = str(d["os_pass"])
+                SUBS_OS_JWT.update(token="", user="", exp=0.0)
+        if "provider" in d:
+            p = str(d.get("provider") or "both").lower()
+            if p not in ("both", "subdl", "opensubtitles"):
+                raise ValueError("Provider must be both, subdl, or opensubtitles.")
+            cur["provider"] = p
+        if "default_langs" in d and isinstance(d["default_langs"], list):
+            langs = []
+            for x in d["default_langs"]:
+                c = subs_norm_lang(x)
+                if c != "und" and c not in langs:
+                    langs.append(c)
+            cur["default_langs"] = (langs or ["ar", "en"])[:8]
+        if "overwrite" in d:
+            cur["overwrite"] = bool(d.get("overwrite"))
+        write_atomic(SUBS_CFG_FILE, json.dumps(cur, indent=2) + "\n", mode=0o600)
+    return subs_public_cfg()
+
+
+def subs_public_cfg():
+    c = subs_load_cfg()
+    return {
+        "has_subdl_key": bool(c["subdl_key"]),
+        "subdl_hint": _subs_hint(c["subdl_key"]),
+        "has_os_key": bool(c["os_key"]),
+        "os_hint": _subs_hint(c["os_key"]),
+        "has_os_login": bool(c["os_user"] and c["os_pass"]),
+        "os_user": c["os_user"],
+        "default_langs": c["default_langs"],
+        "provider": c["provider"],
+        "overwrite": c["overwrite"],
+        "langs": [[k, v] for k, v in SUBS_LANGS.items()],
+    }
+
+
+def subs_clean_query(filename):
+    raw = os.path.basename(str(filename or ""))
+    stem = raw
+    if stem.lower().endswith(WEB_SUFFIX):
+        stem = stem[:-len(WEB_SUFFIX)]
+    else:
+        stem, _ = os.path.splitext(stem)
+    # Strip bracketed release tags like [YTS.MX] or (1080p)
+    work = re.sub(r"\[[^\]]*\]", " ", stem)
+    work = work.replace(".", " ").replace("_", " ")
+    # Extract season/episode first
+    season, episode = None, None
+    m_se = re.search(r"\bS(\d{1,2})\s*E(\d{1,3})\b", work, re.I)
+    if not m_se:
+        m_se = re.search(r"\b(\d{1,2})x(\d{2,3})\b", work, re.I)
+    if m_se:
+        season, episode = int(m_se.group(1)), int(m_se.group(2))
+        work = work[:m_se.start()] + " " + work[m_se.end():]
+    # Extract year (preferring last valid year in name)
+    year = None
+    years = list(re.finditer(r"(?:\(|\b)(19\d{2}|20\d{2})(?:\)|\b)", work))
+    if years:
+        ym = years[-1]
+        yval = int(ym.group(1))
+        if 1900 <= yval <= 2099:
+            year = yval
+            # Trim everything after year if release noise follows
+            after = work[ym.end():]
+            before = work[:ym.start()]
+            if before.strip():
+                work = before if (not after.strip() or _SUBS_NOISE.search(after)) else (before + " " + after)
+            else:
+                work = after
+    work = re.sub(r"\([^)]*\)", " ", work)
+    # Cut at first technical tag token when title precedes it
+    m_cut = _SUBS_NOISE.search(work)
+    if m_cut and work[:m_cut.start()].strip():
+        work = work[:m_cut.start()]
+    work = re.sub(r"[-]+$", " ", work)
+    work = re.sub(r"\s+", " ", work).strip(" -.")
+    if not work:
+        work = re.sub(r"\s+", " ", stem.replace(".", " ").replace("_", " ")).strip()
+    return {"query": work, "year": year, "season": season, "episode": episode, "raw": raw}
+
+
+def subs_movie_hash(path):
+    """Standard OpenSubtitles 64-bit hash (size + first 64KB + last 64KB)."""
+    chunk = 65536
+    try:
+        fsize = os.path.getsize(path)
+        if fsize < chunk * 2:
+            return ""
+        h = fsize
+        with open(path, "rb") as f:
+            buf = f.read(chunk)
+            for (val,) in struct.iter_unpack("<Q", buf):
+                h = (h + val) & 0xFFFFFFFFFFFFFFFF
+            f.seek(fsize - chunk)
+            buf = f.read(chunk)
+            for (val,) in struct.iter_unpack("<Q", buf):
+                h = (h + val) & 0xFFFFFFFFFFFFFFFF
+        return "%016x" % h
+    except (OSError, struct.error):
+        return ""
+
+
+def subs_check_media_path(p):
+    if not p or not isinstance(p, str):
+        raise ValueError("Missing movie file path.")
+    real = os.path.realpath(p)
+    if not os.path.isfile(real):
+        raise ValueError("Movie file not found.")
+    if not inside(real, STORAGE):
+        raise ValueError("Movie file must be inside phone storage.")
+    if os.path.splitext(real)[1].lower() not in MOVIE_EXT:
+        raise ValueError("Unsupported video file type.")
+    return real
+
+
+def subs_check_sub_path(p):
+    if not p or not isinstance(p, str):
+        raise ValueError("Missing subtitle file path.")
+    real = os.path.realpath(p)
+    if not os.path.isfile(real):
+        raise ValueError("Subtitle file not found.")
+    if not inside(real, STORAGE):
+        raise ValueError("Subtitle file must be inside phone storage.")
+    if os.path.splitext(real)[1].lower() not in (".srt", ".vtt"):
+        raise ValueError("Only .srt and .vtt subtitle files can be deleted here.")
+    return real
+
+
+def subs_video_stem(video_path):
+    base = os.path.basename(video_path)
+    if base.lower().endswith(WEB_SUFFIX):
+        return base[:-len(WEB_SUFFIX)]
+    return os.path.splitext(base)[0]
+
+
+def subs_find_tracks(video_path):
+    d = os.path.dirname(video_path)
+    stem = subs_video_stem(video_path)
+    full_stem = os.path.splitext(os.path.basename(video_path))[0]
+    stems = {stem.lower(), full_stem.lower()}
+    tracks = []
+    try:
+        entries = sorted(os.listdir(d), key=str.lower)
+    except OSError:
+        return tracks
+    for name in entries:
+        low = name.lower()
+        if not low.endswith((".srt", ".vtt")):
+            continue
+        ext = os.path.splitext(low)[1]
+        no_ext = name[:-len(ext)]
+        no_ext_low = no_ext.lower()
+        matched_tail = None
+        for st in stems:
+            if no_ext_low == st:
+                matched_tail = ""
+                break
+            if no_ext_low.startswith(st + "."):
+                matched_tail = no_ext[len(st) + 1:]
+                break
+        if matched_tail is None:
+            continue
+        parts = [p for p in matched_tail.split(".") if p]
+        lang = "und"
+        is_hi = False
+        is_forced = False
+        for p in parts:
+            pl = p.lower()
+            if pl in ("hi", "sdh", "cc"):
+                is_hi = True
+            elif pl == "forced":
+                is_forced = True
+            elif lang == "und":
+                cand = subs_norm_lang(pl)
+                if cand != "und":
+                    lang = cand
+        fp = os.path.join(d, name)
+        try:
+            sz = os.path.getsize(fp)
+        except OSError:
+            continue
+        tracks.append({
+            "path": fp,
+            "name": name,
+            "ext": ext,
+            "lang": lang,
+            "label": subs_lang_label(lang),
+            "size": sz,
+            "is_hi": is_hi,
+            "is_forced": is_forced,
+        })
+    return tracks
+
+
+def subs_list_folder(folder):
+    real = mv_folder(folder)
+    skip = {".thumbnails", ".trash", ".trashes", "lost+found", "$recycle.bin", "system volume information"}
+    items = []
+    for root, dirs, files in os.walk(real):
+        rel_root = os.path.relpath(root, real)
+        low_parts = set(p.lower() for p in rel_root.replace("\\", "/").split("/") if p and p != ".")
+        if "android" in low_parts and ("data" in low_parts or "obb" in low_parts):
+            dirs[:] = []
+            continue
+        dirs[:] = sorted([x for x in dirs if not x.startswith(".") and x.lower() not in skip], key=str.lower)
+        for fn in sorted(files, key=str.lower):
+            if fn.startswith("."):
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in MOVIE_EXT:
+                continue
+            if fn.lower() in ("init0.mp4", "init.mp4"):
+                continue
+            fp = os.path.join(root, fn)
+            try:
+                sz = os.path.getsize(fp)
+            except OSError:
+                continue
+            if sz < 512 * 1024 and ext == ".ts":
+                # Skip tiny HLS .ts segments
+                continue
+            tracks = subs_find_tracks(fp)
+            langs = []
+            for t in tracks:
+                if t["lang"] != "und" and t["lang"] not in langs:
+                    langs.append(t["lang"])
+            rel = os.path.relpath(fp, real)
+            q_info = subs_clean_query(fn)
+            if os.path.splitext(fn)[0].lower() in GENERIC_HLS_STEMS:
+                q_info = subs_clean_query(os.path.basename(root))
+            items.append({
+                "path": fp,
+                "rel": rel,
+                "name": fn,
+                "dir": root,
+                "size": sz,
+                "ext": ext,
+                "is_web_copy": fn.lower().endswith(WEB_SUFFIX),
+                "query_info": q_info,
+                "tracks": tracks,
+                "track_langs": langs,
+                "has_ar": "ar" in langs,
+                "has_en": "en" in langs,
+            })
+            if len(items) >= 500:
+                break
+        if len(items) >= 500:
+            break
+    items.sort(key=lambda x: x["rel"].lower())
+    return {"folder": real, "items": items, "truncated": len(items) >= 500}
+
+
+def subs_decode_bytes(raw, lang_hint=""):
+    if not raw:
+        return "", "utf-8"
+    if isinstance(raw, str):
+        t = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+        return t, "utf-8"
+    # BOM detection first
+    if raw.startswith(b"\xef\xbb\xbf"):
+        enc = "utf-8-sig"
+        return raw.decode(enc).replace("\r\n", "\n").replace("\r", "\n").replace("\x00", ""), enc
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        enc = "utf-32"
+        return raw.decode(enc, errors="replace").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", ""), enc
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc = "utf-16"
+        return raw.decode(enc, errors="replace").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", ""), enc
+    # Strict UTF-8
+    try:
+        return raw.decode("utf-8").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", ""), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    lh = subs_norm_lang(lang_hint)
+    candidates = []
+    if lh in ("ar", "fa", "ur"):
+        candidates = ["cp1256", "iso8859_6"]
+    elif lh in ("ru", "uk", "bg"):
+        candidates = ["cp1251", "iso8859_5"]
+    elif lh == "tr":
+        candidates = ["cp1254", "iso8859_9"]
+    elif lh == "el":
+        candidates = ["cp1253", "iso8859_7"]
+    elif lh == "he":
+        candidates = ["cp1255", "iso8859_8"]
+    elif lh in ("pl", "cs", "ro"):
+        candidates = ["cp1250", "iso8859_2"]
+    candidates += ["cp1252", "latin-1"]
+    for enc in candidates:
+        try:
+            txt = raw.decode(enc).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+            return txt, enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="replace").replace("\r\n", "\n").replace("\r", "\n").replace("\x00", ""), "latin-1"
+
+
+def _ass_ts_to_srt(ts):
+    m = _SUBS_TIME_ASS.match(ts.strip())
+    if not m:
+        return "00:00:00,000"
+    h, mi, s, frac = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    ms = int(frac.ljust(3, "0")[:3])
+    return "%02d:%02d:%02d,%03d" % (h, mi, s, ms)
+
+
+def subs_ass_to_srt(text):
+    out = []
+    idx = 1
+    in_events = False
+    fmt = None
+    for line in text.split("\n"):
+        s = line.strip()
+        if s.lower() == "[events]":
+            in_events = True
+            continue
+        if in_events and s.startswith("[") and s.endswith("]"):
+            in_events = False
+            continue
+        if not in_events:
+            continue
+        if s.lower().startswith("format:"):
+            fmt = [x.strip().lower() for x in s[7:].split(",")]
+            continue
+        if not s.lower().startswith("dialogue:"):
+            continue
+        cols = fmt or ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+        parts = s[9:].split(",", max(0, len(cols) - 1))
+        if len(parts) < len(cols):
+            continue
+        row = {cols[i]: parts[i].strip() for i in range(len(cols))}
+        t0 = _ass_ts_to_srt(row.get("start", ""))
+        t1 = _ass_ts_to_srt(row.get("end", ""))
+        body = row.get("text", "")
+        body = re.sub(r"\{[^}]*\}", "", body)
+        body = body.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
+        if not body:
+            continue
+        out.append("%d\n%s --> %s\n%s" % (idx, t0, t1, body))
+        idx += 1
+    return ("\n\n".join(out) + "\n") if out else text
+
+
+def _pad_ts(ts, sep):
+    m = _SUBS_TIME_SRT.match(ts.strip())
+    if not m:
+        return ts
+    return "%02d:%s:%s%s%s" % (int(m.group(1)), m.group(2), m.group(3), sep, m.group(4))
+
+
+def subs_srt_to_vtt(text):
+    clean = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if clean.upper().startswith("WEBVTT"):
+        return clean + "\n"
+    blocks = re.split(r"\n{2,}", clean)
+    cues = []
+    for blk in blocks:
+        lines = [ln.rstrip() for ln in blk.split("\n")]
+        lines = [ln for ln in lines if ln != ""]
+        if not lines:
+            continue
+        t_idx = -1
+        for i, ln in enumerate(lines[:3]):
+            if "-->" in ln and _SUBS_TIME_SRT.search(ln):
+                t_idx = i
+                break
+        if t_idx < 0:
+            continue
+        tline = _SUBS_TIME_SRT.sub(lambda m: "%02d:%s:%s.%s" % (int(m.group(1)), m.group(2), m.group(3), m.group(4)), lines[t_idx])
+        body = lines[t_idx + 1:]
+        if not body:
+            continue
+        cues.append(tline + "\n" + "\n".join(body))
+    if not cues:
+        # Simple fallback line conversion
+        converted = _SUBS_TIME_SRT.sub(lambda m: "%02d:%s:%s.%s" % (int(m.group(1)), m.group(2), m.group(3), m.group(4)), clean)
+        return "WEBVTT\n\n" + converted + "\n"
+    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
+
+
+def subs_vtt_to_srt(text):
+    clean = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    clean = re.sub(r"^WEBVTT[^\n]*\n+", "", clean, flags=re.I)
+    blocks = re.split(r"\n{2,}", clean)
+    cues = []
+    idx = 1
+    for blk in blocks:
+        lines = [ln.rstrip() for ln in blk.split("\n") if ln.strip() != ""]
+        if not lines or lines[0].upper().startswith(("NOTE", "STYLE", "REGION")):
+            continue
+        t_idx = -1
+        for i, ln in enumerate(lines[:2]):
+            if "-->" in ln and _SUBS_TIME_SRT.search(ln):
+                t_idx = i
+                break
+        if t_idx < 0:
+            continue
+        tline = _SUBS_TIME_SRT.sub(lambda m: "%02d:%s:%s,%s" % (int(m.group(1)), m.group(2), m.group(3), m.group(4)), lines[t_idx])
+        tline = re.sub(r"(-->\s*\d{2}:\d{2}:\d{2},\d{3}).*$", r"\1", tline)
+        body = lines[t_idx + 1:]
+        if not body:
+            continue
+        cues.append("%d\n%s\n%s" % (idx, tline, "\n".join(body)))
+        idx += 1
+    return ("\n\n".join(cues) + "\n") if cues else clean + "\n"
+
+
+def subs_extract_from_zip(raw_zip, match_hint="", season=None, episode=None):
+    if len(raw_zip) > SUBS_MAX_BYTES:
+        raise ValueError("Subtitle archive is too large.")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+    except zipfile.BadZipFile:
+        raise ValueError("Downloaded subtitle archive was invalid or corrupted.")
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > SUBS_MAX_ZIP_FILES:
+            raise ValueError("Subtitle archive has too many files.")
+        total_uncomp = 0
+        cands = []
+        hint_tokens = set(re.findall(r"[a-z0-9]+", str(match_hint or "").lower())) - {"the", "a", "an", "and", "of", "to", "in", "mp4", "mkv", "avi", "srt", "vtt", "web"}
+        ep_pats = []
+        if season is not None and episode is not None:
+            ep_pats = [
+                re.compile(r"s0*%de0*%d(?!\d)" % (int(season), int(episode)), re.I),
+                re.compile(r"\b0*%dx0*%d(?!\d)" % (int(season), int(episode)), re.I),
+            ]
+        for info in infos:
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            # Guard against zip-slip and symlinks
+            if name.startswith("/") or name.startswith("..") or "/../" in ("/" + name):
+                raise ValueError("Subtitle archive contains an unsafe file path.")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue
+            if info.file_size <= 0 or info.file_size > SUBS_MAX_BYTES:
+                raise ValueError("Subtitle archive entry exceeds safe size limit.")
+            total_uncomp += info.file_size
+            if total_uncomp > SUBS_MAX_ZIP_TOTAL:
+                raise ValueError("Subtitle archive exceeds safe uncompressed size limit.")
+            low = name.lower()
+            if "__macosx/" in low:
+                continue
+            ext = os.path.splitext(low)[1]
+            if ext not in (".srt", ".vtt", ".ass", ".ssa"):
+                continue
+            score = 0
+            if ext == ".srt":
+                score += 40
+            elif ext == ".vtt":
+                score += 25
+            else:
+                score += 10
+            base_low = os.path.basename(low)
+            if ep_pats and any(p.search(base_low) for p in ep_pats):
+                score += 500
+            ftokens = set(re.findall(r"[a-z0-9]+", base_low))
+            score += len(hint_tokens & ftokens) * 15
+            cands.append((score, info.file_size, info))
+        if not cands:
+            raise ValueError("No .srt, .vtt, or .ass subtitle file was found inside the download.")
+        cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        best = cands[0][2]
+        data = zf.read(best)
+        if len(data) > SUBS_MAX_BYTES:
+            raise ValueError("Extracted subtitle file is too large.")
+        return os.path.basename(best.filename), data
+
+
+def subs_safe_url(url):
+    u = urlparse(str(url or "").strip())
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("Blocked non-HTTPS subtitle URL.")
+    if u.username or u.password:
+        raise ValueError("Blocked URL with embedded credentials.")
+    host = u.hostname.lower().rstrip(".")
+    if host == "localhost" or _SUBS_IPV4_RE.match(host) or ":" in host:
+        raise ValueError("Blocked invalid subtitle host.")
+    if host not in SUBS_ALLOW_HOSTS and not any(host.endswith(suf) for suf in SUBS_ALLOW_SUFFIXES):
+        raise ValueError("Blocked untrusted subtitle host: %s" % host)
+    return u.geturl()
+
+
+class _SubsSafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        safe = subs_safe_url(urllib.parse.urljoin(req.full_url, newurl))
+        return urllib.request.Request(safe, headers=req.headers, method="GET")
+
+
+def _subs_opener():
+    return urllib.request.build_opener(_SubsSafeRedirect())
+
+
+def subs_http_bytes(url, method="GET", headers=None, body=None, timeout=25):
+    safe = subs_safe_url(url)
+    hdrs = {"User-Agent": SUBS_USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(safe, data=data, headers=hdrs, method=method)
+    try:
+        with _subs_opener().open(req, timeout=timeout) as resp:
+            chunks = []
+            total = 0
+            while True:
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > SUBS_MAX_BYTES:
+                    raise ValueError("Subtitle download exceeded 10 MB limit.")
+                chunks.append(buf)
+            return resp.status, b"".join(chunks), resp.headers
+    except urllib.error.HTTPError as e:
+        raw = b""
+        try:
+            raw = e.read(4096)
+        except Exception:
+            pass
+        msg = ""
+        try:
+            j = json.loads(raw.decode("utf-8", "ignore"))
+            msg = str(j.get("message") or j.get("error") or "")
+        except Exception:
+            pass
+        raise RuntimeError("HTTP %d%s" % (e.code, (": " + msg) if msg else ""))
+    except urllib.error.URLError as e:
+        raise RuntimeError("Network error: %s" % (e.reason or e))
+
+
+def subs_http_json(url, method="GET", headers=None, body=None, timeout=18):
+    hdrs = {"Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    _, raw, _ = subs_http_bytes(url, method=method, headers=hdrs, body=body, timeout=timeout)
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise RuntimeError("Subtitle service returned invalid JSON.")
+
+
+def subs_save_pair(video_path, lang, raw_bytes, src_name="", overwrite=True):
+    real_vid = subs_check_media_path(video_path)
+    norm_lang = subs_norm_lang(lang)
+    if norm_lang == "und":
+        norm_lang = "en"
+    txt, enc = subs_decode_bytes(raw_bytes, lang_hint=norm_lang)
+    if not txt.strip():
+        raise ValueError("Subtitle file is empty.")
+    low_src = str(src_name or "").lower()
+    if low_src.endswith((".ass", ".ssa")) or txt.lstrip().startswith("[Script Info]"):
+        srt_text = subs_ass_to_srt(txt)
+        vtt_text = subs_srt_to_vtt(srt_text)
+    elif txt.lstrip().upper().startswith("WEBVTT") or low_src.endswith(".vtt"):
+        vtt_text = subs_srt_to_vtt(txt)
+        srt_text = subs_vtt_to_srt(vtt_text)
+    else:
+        srt_text = txt.rstrip() + "\n"
+        vtt_text = subs_srt_to_vtt(srt_text)
+    d = os.path.dirname(real_vid)
+    stem = subs_video_stem(real_vid)
+    base_name = "%s.%s" % (stem, norm_lang)
+    srt_path = os.path.join(d, base_name + ".srt")
+    vtt_path = os.path.join(d, base_name + ".vtt")
+    if not overwrite and (os.path.exists(srt_path) or os.path.exists(vtt_path)):
+        i = 2
+        while i <= 20:
+            cand = "%s.%s.%d" % (stem, norm_lang, i)
+            s_c, v_c = os.path.join(d, cand + ".srt"), os.path.join(d, cand + ".vtt")
+            if not os.path.exists(s_c) and not os.path.exists(v_c):
+                srt_path, vtt_path = s_c, v_c
+                break
+            i += 1
+    write_atomic(srt_path, srt_text, mode=0o644)
+    write_atomic(vtt_path, vtt_text, mode=0o644)
+    return {
+        "srt": srt_path,
+        "vtt": vtt_path,
+        "srt_name": os.path.basename(srt_path),
+        "vtt_name": os.path.basename(vtt_path),
+        "lang": norm_lang,
+        "label": subs_lang_label(norm_lang),
+        "encoding": enc,
+    }
+
+
+def subs_search_subdl(query, year, langs, season, episode, c):
+    if not c.get("subdl_key"):
+        return [], "SubDL API key not set."
+    params = {
+        "api_key": c["subdl_key"],
+        "film_name": query,
+        "languages": ",".join(l.upper() for l in langs),
+        "subs_per_page": "20",
+    }
+    if year:
+        params["year"] = str(int(year))
+    if season is not None and episode is not None:
+        params["type"] = "tv"
+        params["season_number"] = str(int(season))
+        params["episode_number"] = str(int(episode))
+    url = "https://api.subdl.com/api/v1/subtitles?" + urllib.parse.urlencode(params)
+    j = subs_http_json(url)
+    if not j.get("status"):
+        return [], str(j.get("error") or "SubDL returned no match.")
+    out = []
+    for s in (j.get("subtitles") or [])[:30]:
+        u_path = str(s.get("url") or "").strip()
+        if not u_path.startswith("/"):
+            continue
+        lg = subs_norm_lang(s.get("lang") or s.get("language") or "")
+        out.append({
+            "provider": "subdl",
+            "id": "subdl:" + u_path,
+            "url_path": u_path,
+            "file_id": None,
+            "lang": lg,
+            "lang_label": subs_lang_label(lg),
+            "name": str(s.get("subtitle_name") or s.get("name") or s.get("release_name") or "Subtitle"),
+            "release": str(s.get("release_name") or ""),
+            "author": str(s.get("author") or ""),
+            "hi": bool(s.get("hi") or s.get("hearing_impaired")),
+            "ai": False,
+            "downloads": 0,
+            "rating": 0,
+            "hash_match": False,
+        })
+    return out, ""
+
+
+def subs_search_os(query, year, langs, season, episode, moviehash, c):
+    if not c.get("os_key"):
+        return [], "OpenSubtitles API key not set."
+    params = []
+    if query:
+        params.append(("query", query))
+    if langs:
+        params.append(("languages", ",".join(sorted(set(l.lower() for l in langs)))))
+    if moviehash:
+        params.append(("moviehash", moviehash))
+    if year:
+        params.append(("year", str(int(year))))
+    if season is not None:
+        params.append(("season_number", str(int(season))))
+    if episode is not None:
+        params.append(("episode_number", str(int(episode))))
+    params.sort(key=lambda kv: kv[0])
+    url = "https://api.opensubtitles.com/api/v1/subtitles?" + urllib.parse.urlencode(params)
+    j = subs_http_json(url, headers={"Api-Key": c["os_key"]})
+    out = []
+    for row in (j.get("data") or [])[:30]:
+        attr = row.get("attributes") or {}
+        files = attr.get("files") or []
+        f0 = files[0] if files else {}
+        fid = f0.get("file_id")
+        if not fid:
+            continue
+        lg = subs_norm_lang(attr.get("language") or "")
+        out.append({
+            "provider": "opensubtitles",
+            "id": "os:%s" % fid,
+            "url_path": "",
+            "file_id": int(fid),
+            "lang": lg,
+            "lang_label": subs_lang_label(lg),
+            "name": str(f0.get("file_name") or attr.get("release") or "Subtitle"),
+            "release": str(attr.get("release") or ""),
+            "author": str((attr.get("uploader") or {}).get("name") or ""),
+            "hi": bool(attr.get("hearing_impaired")),
+            "ai": bool(attr.get("ai_translated")),
+            "downloads": int(attr.get("download_count") or 0),
+            "rating": float(attr.get("ratings") or 0),
+            "hash_match": bool(moviehash and attr.get("moviehash_match")),
+        })
+    return out, ""
+
+
+def subs_os_login(c, force=False):
+    if not c.get("os_key"):
+        raise ValueError("OpenSubtitles API key is not saved.")
+    if not c.get("os_user") or not c.get("os_pass"):
+        raise ValueError("OpenSubtitles downloads need a free OpenSubtitles username and password saved in Subtitle settings (SubDL only needs an API key).")
+    now = time.time()
+    if not force and SUBS_OS_JWT["token"] and SUBS_OS_JWT["user"] == c["os_user"] and now < SUBS_OS_JWT["exp"]:
+        return SUBS_OS_JWT["token"]
+    j = subs_http_json(
+        "https://api.opensubtitles.com/api/v1/login",
+        method="POST",
+        headers={"Api-Key": c["os_key"]},
+        body={"username": c["os_user"], "password": c["os_pass"]},
+    )
+    tok = str(j.get("token") or "")
+    if not tok:
+        raise RuntimeError("OpenSubtitles login did not return a session token.")
+    SUBS_OS_JWT.update(token=tok, user=c["os_user"], exp=now + 6 * 3600)
+    return tok
+
+
+def subs_download_subdl(url_path, c, match_hint="", season=None, episode=None):
+    if not c.get("subdl_key"):
+        raise ValueError("SubDL API key is not saved.")
+    p = str(url_path or "").strip()
+    if not p.startswith("/") or ".." in p:
+        raise ValueError("Invalid SubDL download path.")
+    url = "https://dl.subdl.com" + p + ("&" if "?" in p else "?") + urllib.parse.urlencode({"api_key": c["subdl_key"]})
+    _, raw, _ = subs_http_bytes(url, headers={"x-api-key": c["subdl_key"]})
+    if raw[:2] == b"PK":
+        return subs_extract_from_zip(raw, match_hint=match_hint, season=season, episode=episode)
+    return "subtitle.srt", raw
+
+
+def subs_download_os(file_id, c, match_hint="", season=None, episode=None):
+    fid = int(file_id)
+    tok = subs_os_login(c, force=False)
+    try:
+        j = subs_http_json(
+            "https://api.opensubtitles.com/api/v1/download",
+            method="POST",
+            headers={"Api-Key": c["os_key"], "Authorization": "Bearer " + tok},
+            body={"file_id": fid},
+        )
+    except RuntimeError as e:
+        if "HTTP 401" in str(e):
+            tok = subs_os_login(c, force=True)
+            j = subs_http_json(
+                "https://api.opensubtitles.com/api/v1/download",
+                method="POST",
+                headers={"Api-Key": c["os_key"], "Authorization": "Bearer " + tok},
+                body={"file_id": fid},
+            )
+        else:
+            raise
+    link = str(j.get("link") or "").strip()
+    if not link:
+        raise RuntimeError("OpenSubtitles did not return a download link.")
+    fname = str(j.get("file_name") or "subtitle.srt")
+    _, raw, _ = subs_http_bytes(link)
+    if raw[:2] == b"PK":
+        return subs_extract_from_zip(raw, match_hint=match_hint, season=season, episode=episode)
+    return fname, raw
+
+
+def api_subs_config_get():
+    return subs_public_cfg()
+
+
+def api_subs_config_save(d):
+    res = subs_save_cfg(d)
+    audit("updated subtitle settings", "system")
+    return {"ok": True, "config": res}
+
+
+def api_subs_list(folder):
+    if not folder:
+        default = os.path.join(cfg().get("share_path") or STORAGE + "/emulated/0", "Movies")
+        if os.path.isdir(default):
+            folder = default
+        else:
+            return {"folder": "", "items": [], "truncated": False}
+    return subs_list_folder(folder)
+
+
+def api_subs_search(d):
+    c = subs_load_cfg()
+    video_path = str(d.get("video_path") or "").strip()
+    real_vid = subs_check_media_path(video_path) if video_path else ""
+    query = str(d.get("query") or "").strip()
+    if not query and real_vid:
+        query = subs_clean_query(os.path.basename(real_vid))["query"]
+    if not query:
+        raise ValueError("Enter a movie or show name to search.")
+    year = None
+    if str(d.get("year") or "").strip().isdigit():
+        yv = int(str(d["year"]).strip())
+        if 1900 <= yv <= 2099:
+            year = yv
+    season = int(d["season"]) if str(d.get("season") or "").strip().isdigit() else None
+    episode = int(d["episode"]) if str(d.get("episode") or "").strip().isdigit() else None
+    langs = []
+    raw_langs = d.get("langs") if isinstance(d.get("langs"), list) else c["default_langs"]
+    for x in raw_langs:
+        lc = subs_norm_lang(x)
+        if lc != "und" and lc not in langs:
+            langs.append(lc)
+    if not langs:
+        langs = ["ar", "en"]
+    prov = str(d.get("provider") or c["provider"] or "both").lower()
+    if prov not in ("both", "subdl", "opensubtitles"):
+        prov = "both"
+    use_hash = bool(d.get("use_hash", True)) and bool(real_vid)
+    moviehash = subs_movie_hash(real_vid) if (use_hash and prov in ("both", "opensubtitles") and c.get("os_key")) else ""
+
+    results = []
+    warnings = []
+    want_subdl = prov in ("both", "subdl")
+    want_os = prov in ("both", "opensubtitles")
+    if want_subdl:
+        try:
+            r, w = subs_search_subdl(query, year, langs, season, episode, c)
+            results.extend(r)
+            if w:
+                warnings.append(w)
+        except Exception as e:
+            warnings.append("SubDL: %s" % e)
+    if want_os:
+        try:
+            r, w = subs_search_os(query, year, langs, season, episode, moviehash, c)
+            results.extend(r)
+            if w:
+                warnings.append(w)
+        except Exception as e:
+            warnings.append("OpenSubtitles: %s" % e)
+    # Sort: hash matches first, then requested language order, then downloads/rating
+    lorder = {lg: i for i, lg in enumerate(langs)}
+    results.sort(key=lambda r: (
+        0 if r.get("hash_match") else 1,
+        lorder.get(r.get("lang"), 99),
+        0 if r.get("provider") == "subdl" else 1,
+        -(r.get("downloads") or 0),
+    ))
+    return {"ok": True, "query": query, "moviehash": moviehash, "results": results, "warnings": warnings}
+
+
+def api_subs_download(d):
+    c = subs_load_cfg()
+    video_path = str(d.get("video_path") or "").strip()
+    real_vid = subs_check_media_path(video_path)
+    prov = str(d.get("provider") or "").lower()
+    lang = subs_norm_lang(d.get("lang") or "en")
+    season = int(d["season"]) if str(d.get("season") or "").strip().isdigit() else None
+    episode = int(d["episode"]) if str(d.get("episode") or "").strip().isdigit() else None
+    hint = str(d.get("release") or os.path.basename(real_vid))
+    overwrite = bool(d["overwrite"]) if "overwrite" in d else c["overwrite"]
+    if prov == "subdl":
+        src_name, raw = subs_download_subdl(d.get("url_path"), c, match_hint=hint, season=season, episode=episode)
+    elif prov == "opensubtitles":
+        src_name, raw = subs_download_os(d.get("file_id"), c, match_hint=hint, season=season, episode=episode)
+    else:
+        raise ValueError("Unsupported subtitle provider.")
+    saved = subs_save_pair(real_vid, lang, raw, src_name=src_name, overwrite=overwrite)
+    tracks = subs_find_tracks(real_vid)
+    audit("downloaded %s subtitle (%s) for %s" % (saved["label"], prov, os.path.basename(real_vid)), "system")
+    return {"ok": True, "saved": saved, "tracks": tracks}
+
+
+def api_subs_delete(d):
+    sub_path = subs_check_sub_path(str(d.get("path") or ""))
+    video_path = str(d.get("video_path") or "").strip()
+    os.remove(sub_path)
+    audit("deleted subtitle %s" % os.path.basename(sub_path), "system")
+    tracks = subs_find_tracks(subs_check_media_path(video_path)) if video_path else []
+    return {"ok": True, "tracks": tracks}
+
+
 # ---------------------------------------------------------------- web page
 
 PAGE = r"""<!doctype html><html lang=en data-theme=dark data-accent=green data-bg=mesh data-card=elevated data-radius=standard data-density=comfy data-font=md data-motion=on><head><meta charset=utf-8>
@@ -8726,6 +9728,17 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:13.5px}li{margin:
  body.has-nav .qgrid{grid-template-columns:repeat(3,1fr)}
  body.has-nav #toast{left:calc(50% + 128px);bottom:28px}
 }
+.subgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:520px){.subgrid{grid-template-columns:1fr}}
+.subchips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.subchip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--ln-hi);background:var(--chip);color:var(--tx);border-radius:999px;padding:3px 9px;font-size:12px;font-weight:650}
+.subchip.ok{background:var(--okbg);color:var(--ok);border-color:rgba(var(--okrgb),.32)}
+.subchip.ac{background:rgba(var(--acrgb),.15);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)}
+.subchip button{border:0;background:none;color:inherit;padding:0 2px;cursor:pointer;font-size:14px;line-height:1;opacity:.75}.subchip button:hover{opacity:1;color:var(--bad)}
+.subres{padding:11px 0;border-top:1px solid var(--ln);display:flex;align-items:flex-start;gap:10px}
+.subres:first-child{border-top:0}
+.subres .rtitle{font-weight:650;font-size:13.5px;word-break:break-word;line-height:1.35}
+.subres .rmeta{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;align-items:center}
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style></head><body><div id=app></div><div id=toast></div>
 <script>
@@ -8773,12 +9786,14 @@ const IC={
  voldown:'<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>',
  max:'<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
  min:'<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
- palette:'<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>'
+ palette:'<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
+ cc:'<rect x="2" y="4" width="20" height="16" rx="2" ry="2"/><path d="M10 10a2 2 0 1 0 0 4"/><path d="M16 10a2 2 0 1 0 0 4"/>'
 };
 const ic=(n,c)=>`<svg class="i ${c||''}" viewBox="0 0 24 24" aria-hidden="true">${IC[n]||''}</svg>`;
 const CATS=[['all','All','file'],['signin','Sign-ins','in'],['security','Security','shield'],['users','Users','users'],['account','Account','key'],['watchdog','Watchdog','activity'],['web','Web page','globe'],['terminal','Terminal','terminal'],['system','System','server']];
 const CATIC=Object.fromEntries(CATS.map(c=>[c[0],c[2]]));
 let S={tab:'users',_anim:true,_bootTab:false,customOpen:false,refreshing:false,users:[],userQ:'',info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:'',busy:false},
+ subs:{subtab:'convert',folder:'',items:[],loaded:false,loading:false,err:'',q:'',flt:'all',cfg:null,cfgOpen:false,cfgBusy:false,cfgErr:'',cfgForm:{subdl_key:'',os_key:'',os_user:'',os_pass:'',provider:'both',default_langs:['ar','en'],overwrite:true,clear_subdl:false,clear_os:false,clear_os_login:false},search:null},
  login:false,loginBusy:false,lg:{u:'',p:'',r:false,show:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,wdBusy:false,wsyncBusy:false,acctBusy:false,yesBusy:false,kickBusy:{},userBusy:{},
  _lastAll:'',_lastConn:'',_lastStatus:'',_lastMv:'',
  acct:{u:'',cur:'',nw:'',rep:'',show:false},log:{cat:'all',q:'',entries:[],total:0,limit:60,summary:null,loaded:false,qt:null}};
@@ -8815,7 +9830,7 @@ function applyTheme(){const t=theme(),de=document.documentElement.dataset;
  de.accent=accent();de.bg=bgMode();de.card=cardMode();de.radius=radMode();de.density=densMode();de.font=fontMode();de.motion=motionMode()}
 async function api(p,b,ms){
  const ac=typeof AbortController!=='undefined'?new AbortController():null;
- const isLong=/^\/api\/(save|delete|toggle|web-sync|web-signout|service|account|password|movies-|wakelock|term-run)/.test(p);
+ const isLong=/^\/api\/(save|delete|toggle|web-sync|web-signout|service|account|password|movies-|wakelock|term-run|subs\/(search|download))/.test(p);
  const wait=ms||(p.indexOf('/api/screen/')===0?8000:isLong?90000:22000);
  let timedOut=false;
  const t=ac?setTimeout(()=>{timedOut=true;try{ac.abort()}catch(e){}},wait):null;
@@ -8928,7 +9943,7 @@ function nav(){
  if(i.term&&i.term.enabled)T.push(['term','Terminal','terminal']);
  T.push(['about','About','info']);
  const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
- const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v62')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
+ const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v63')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
  return `<div class="nav ${cls}"><div class=in>`+brand+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
 const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
 
@@ -8998,7 +10013,7 @@ function vEdit(){
  <button class="btn big" data-act=save ${e.saving?'disabled':''}>${e.saving?'Saving...':'Save'}</button></div>`}
 
 function vPick(){
- const r=S.pick,mv=r.mode==='movies',have=p=>mv?false:!!(S.edit&&(S.edit.folders||[]).some(f=>f.path===p));
+ const r=S.pick,mv=r.mode==='movies'||r.mode==='subs',isSub=r.mode==='subs',have=p=>mv?false:!!(S.edit&&(S.edit.folders||[]).some(f=>f.path===p));
  const roots=['/storage/emulated/0','/mnt/pass_through/0/emulated/0','/mnt/user/0/emulated/0','/mnt/runtime/full/emulated/0','/mnt/runtime/write/emulated/0','/data/media/0','/storage','/mnt/media_rw','/mnt','/data/media'];
  let root=roots.find(b=>r.path===b||r.path.indexOf(b+'/')===0)||'/storage';
  let rel=r.path===root?[]:r.path.slice(root.length+1).split('/').filter(Boolean);
@@ -9008,12 +10023,13 @@ function vPick(){
  const intPath=S.info.internal||'/storage/emulated/0';
  const quick=[`<button class=mini data-act=go data-p="${E(intPath)}">Internal storage</button>`]
   .concat((S.info.sd||[]).map(p=>`<button class=mini data-act=go data-p="${E(p)}">SD card</button>`)).join('');
- const use=p=>mv?`<button class=mini data-act=usemv data-p="${E(p)}">Choose</button>`:(have(p)?'<span class="chip ok">Added</span>':`<button class=mini data-act=addp data-p="${E(p)}">+ Add</button>`);
+ const mvAct=isSub?'usesubs':'usemv';
+ const use=p=>mv?`<button class=mini data-act=${mvAct} data-p="${E(p)}">Choose</button>`:(have(p)?'<span class="chip ok">Added</span>':`<button class=mini data-act=addp data-p="${E(p)}">+ Add</button>`);
  const dirs=(r.dirs||[]).map(d=>{const p=r.path+'/'+d;return `<div class=dir><span class=fi style="color:var(--mut)">${ic('folder','s')}</span><span class=nm data-act=go data-p="${E(p)}">${E(d)}</span>
   ${use(p)}</div>`}).join('')||
   '<div class=dir><span class=sub style="margin:0">No subfolders here</span></div>';
- const here=mv?(r.path==='/storage'?'':'<button class="btn sm" data-act=usemv data-p="'+E(r.path)+'">Use this folder</button>'):(have(r.path)?'<span class="chip ok">Added</span>':'<button class="btn sm" data-act=addp data-p="'+E(r.path)+'">Add this</button>');
- return `<div class=wrap><div class=bar><button class=ibtn data-act=donepick>${ic('back')}</button><h1>${mv?'Pick the movie folder':'Pick folders'}</h1></div>
+ const here=mv?(r.path==='/storage'?'':'<button class="btn sm" data-act='+mvAct+' data-p="'+E(r.path)+'">Use this folder</button>'):(have(r.path)?'<span class="chip ok">Added</span>':'<button class="btn sm" data-act=addp data-p="'+E(r.path)+'">Add this</button>');
+ return `<div class=wrap><div class=bar><button class=ibtn data-act=donepick>${ic('back')}</button><h1>${isSub?'Pick folder for subtitles':mv?'Pick the movie folder':'Pick folders'}</h1></div>
  <div class=card><div class=quick>${quick}</div><div class=crumbs>${crumbs}</div>
  <div class=row><div class=grow><div class=sub style="margin:0">This folder:</div><div class=fname>${E(pretty(r.path))}</div></div>
  ${here}</div>
@@ -9121,14 +10137,143 @@ function mvConvCard(cv){
   ${run?`<div class=note>It keeps going in the background, even if you close this page. Keep the phone charging: re-encoding makes it work hard and warm.</div>
   <div class=btns><button class="btn danger sm" data-act=mvstop>${ic('power','s')} Stop</button></div>`:''}
   ${res?'<div style="margin-top:10px">'+res+'</div>':''}</div>`}
+const SUB_QUICK_LANGS=[['ar','Arabic'],['en','English'],['fr','French'],['es','Spanish'],['de','German'],['tr','Turkish'],['it','Italian'],['ru','Russian'],['pt','Portuguese'],['hi','Hindi']];
+async function loadSubsConfig(quiet){
+ const sb=S.subs;
+ try{
+  const c=await api('/api/subs/config');sb.cfg=c;
+  sb.cfgForm.provider=c.provider||'both';
+  sb.cfgForm.default_langs=(c.default_langs&&c.default_langs.length)?c.default_langs.slice():['ar','en'];
+  sb.cfgForm.overwrite=c.overwrite!==false;
+  if(!c.has_subdl_key&&!c.has_os_key&&!quiet)sb.cfgOpen=true;
+ }catch(e){if(e.message==='signin')return;sb.cfgErr=e.message}
+ if(S.tab==='movies'&&sb.subtab==='subs'&&!S.edit&&!S.pick)render()}
+async function loadSubsList(folder){
+ const sb=S.subs;if(sb.loading)return;
+ const f=folder!=null?folder:(sb.folder||S.mv.folder||'');
+ sb.loading=true;sb.err='';render();
+ try{
+  const r=await api('/api/subs/list'+(f?'?folder='+encodeURIComponent(f):''));
+  sb.folder=r.folder||f;sb.items=r.items||[];sb.loaded=true;
+  if(r.folder&&!S.mv.folder)S.mv.folder=r.folder;
+ }catch(e){if(e.message==='signin')return;sb.err=e.message}
+ finally{sb.loading=false;if(S.tab==='movies'&&sb.subtab==='subs'&&!S.edit&&!S.pick)render()}}
+function subsListHtml(){
+ const sb=S.subs,q=String(sb.q||'').trim().toLowerCase(),flt=sb.flt||'all';
+ const list=(sb.items||[]).filter(it=>{
+  if(flt==='no_ar'&&it.has_ar)return false;
+  if(flt==='no_en'&&it.has_en)return false;
+  if(flt==='none'&&it.tracks&&it.tracks.length)return false;
+  if(q&&it.rel.toLowerCase().indexOf(q)<0&&((it.query_info&&it.query_info.query)||'').toLowerCase().indexOf(q)<0)return false;
+  return true;
+ });
+ if(!list.length)return `<div class=empty style="padding:18px 8px"><div class=big>${ic('cc','l')}</div><b>${sb.items.length?'No movies match that filter':'No videos found in this folder'}</b><div class=sub>${sb.items.length?'Try switching filters or clearing the search box.':'Choose another folder that holds your movie files.'}</div></div>`;
+ return list.map(it=>{
+  const byLang={};
+  (it.tracks||[]).forEach(t=>{const k=t.lang||'und';if(!byLang[k])byLang[k]=[];byLang[k].push(t)});
+  const chips=(it.tracks||[]).map(t=>`<span class="subchip ${t.lang==='ar'||t.lang==='en'?'ok':'ac'}" title="${E(t.name)}">${E((t.lang||'??').toUpperCase())} ${E(t.ext)}${t.is_hi?' HI':''}<button type=button data-act=subdel data-p="${E(t.path)}" data-v="${E(it.path)}" data-n="${E(t.name)}" aria-label="Delete ${E(t.name)}">&times;</button></span>`).join('');
+  return `<div class=frow style="align-items:flex-start"><span class=fi style="margin-top:2px">${ic('film','s')}</span><div class=grow><div class=fname>${E(it.rel)}</div>
+   <div class=sub style="margin:2px 0 0">${fmtB(it.size)}${it.is_web_copy?' &middot; Web copy':''}</div>
+   <div class=subchips>${chips||'<span class=sub style="margin:0">No subtitles yet</span>'}</div></div>
+   <button class="btn sm" data-act=subopen data-v="${E(it.path)}" style="flex:none">${ic('search','s')} Find</button></div>`;
+ }).join('')}
+function subsCfgCard(){
+ const sb=S.subs,c=sb.cfg,f=sb.cfgForm;
+ const hasAny=!!(c&&(c.has_subdl_key||c.has_os_key));
+ const status=hasAny
+  ?`${c.has_subdl_key?'<span class="chip ok">SubDL ready</span> ':''}${c.has_os_key?'<span class="chip ok">OpenSubtitles ready'+(c.has_os_login?' (login saved)':' (search only)')+'</span>':''}`
+  :'<span class="chip warn">Add an API key to search online</span>';
+ if(!sb.cfgOpen)return `<div class=card><div class=row><span class=fi>${ic('key','s')}</span><div class=grow><b>Subtitle sources</b><div style="margin-top:4px">${status}</div></div><button class="btn g sm" data-act=subcfg>Settings</button></div></div>`;
+ const langBtns=SUB_QUICK_LANGS.map(([code,lbl])=>{const on=(f.default_langs||[]).indexOf(code)>=0;return `<button type=button class="fchip ${on?'on':''}" data-act=subcfglang data-l="${code}">${E(lbl)} (${code.toUpperCase()})</button>`}).join('');
+ return `<div class=card><div class=row><span class=fi>${ic('key','s')}</span><div class=grow><h2>Subtitle sources</h2><div class=sub style="margin:0">Keys are stored privately (owner-only, chmod 600) on the phone and are never shown back.</div></div><button class="btn g sm" data-act=subcfg>Hide</button></div>
+  ${sb.cfgErr?`<div class="msg bad" style="margin-top:10px">${E(sb.cfgErr)}</div>`:''}
+  <div style="margin-top:12px"><label>SubDL API key <span class=hint>&mdash; easiest default (works with API key only) ${c&&c.has_subdl_key?'&middot; <b>Saved ('+E(c.subdl_hint)+')</b>':''}</span></label>
+  <div class=pw><input type=password autocomplete=off data-subcfg=subdl_key value="${E(f.subdl_key)}" placeholder="${c&&c.has_subdl_key?'Saved — leave blank to keep':'Paste free SubDL API key'}">${c&&c.has_subdl_key?`<button type=button class="btn g sm" data-act=subclr data-k=subdl>${f.clear_subdl?'Undo clear':'Clear'}</button>`:''}</div></div>
+  <div style="margin-top:8px"><label>OpenSubtitles API key <span class=hint>&mdash; optional backup + movie-hash match ${c&&c.has_os_key?'&middot; <b>Saved ('+E(c.os_hint)+')</b>':''}</span></label>
+  <div class=pw><input type=password autocomplete=off data-subcfg=os_key value="${E(f.os_key)}" placeholder="${c&&c.has_os_key?'Saved — leave blank to keep':'Paste free OpenSubtitles API key'}">${c&&c.has_os_key?`<button type=button class="btn g sm" data-act=subclr data-k=os>${f.clear_os?'Undo clear':'Clear'}</button>`:''}</div></div>
+  <div class=subgrid style="margin-top:4px">
+   <div><label>OpenSubtitles username <span class=hint>(needed for OS downloads)</span></label><input type=text autocomplete=off data-subcfg=os_user value="${E(f.os_user)}" placeholder="Optional username"></div>
+   <div><label>OpenSubtitles password <span class=hint>${c&&c.has_os_login?'Saved — blank keeps it':'Optional'}</span></label><input type=password autocomplete=off data-subcfg=os_pass value="${E(f.os_pass)}" placeholder="${c&&c.has_os_login?'Saved — leave blank to keep':'Optional password'}"></div>
+  </div>
+  ${c&&c.has_os_login?`<div style="margin:-4px 0 8px"><button type=button class="mini bad" data-act=subclr data-k=os_login>${f.clear_os_login?'Undo clear login':'Clear saved OpenSubtitles login'}</button></div>`:''}
+  <label style="margin-top:6px">Default search source</label>
+  <div class=seg style="display:flex;margin:5px 0 12px">${[['both','Both'],['subdl','SubDL'],['opensubtitles','OpenSubtitles']].map(([v,l])=>`<button type=button class="${f.provider===v?'on':''}" data-act=subcfgprov data-v="${v}">${l}</button>`).join('')}</div>
+  <label>Default languages</label>
+  <div class=filters style="margin-top:5px;flex-wrap:wrap">${langBtns}</div>
+  <label class=chk style="margin-top:8px"><input type=checkbox data-subcfg-ow ${f.overwrite?'checked':''}> Replace existing <code>.srt</code> / <code>.vtt</code> of the same language</label>
+  <div class=btns><button class="btn sm" data-act=subsave ${sb.cfgBusy?'disabled':''}>${sb.cfgBusy?'Saving...':'Save subtitle settings'}</button></div></div>`}
+function vSubtitles(){
+ const sb=S.subs;
+ const folder=`<div class=card><div class=row><span class=fi>${ic('folder','s')}</span><div class=grow><div class=sub style="margin:0">Movies folder</div><div class=fname>${sb.folder?E(pretty(sb.folder)):'No folder chosen yet'}</div></div></div>
+  <div class=btns><button class="btn g sm" data-act=subpick ${sb.loading?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=subscan ${sb.loading?'disabled':''}>${ic('refresh','s')} ${sb.loading?'Scanning...':'Scan folder'}</button></div>
+  <div class=note>Downloads clean UTF-8 subtitles (Arabic Windows-1256 auto-fixed) and saves both <b>.srt</b> (for SMB apps like VLC/Nova/Kodi) and <b>.vtt</b> (for FileBrowser Quantum) right next to each movie.</div></div>`;
+ let body='';
+ if(sb.err)body=`<div class=card><span class="chip bad">Couldn't scan folder</span><div class=sub style="margin-top:8px">${E(sb.err)}</div></div>`;
+ else if(sb.loading&&!sb.loaded)body='<div class=empty>Scanning videos and subtitles...</div>';
+ else if(sb.loaded){
+  const total=sb.items.length,noAr=sb.items.filter(x=>!x.has_ar).length,noEn=sb.items.filter(x=>!x.has_en).length,noAny=sb.items.filter(x=>!x.tracks||!x.tracks.length).length;
+  const flt=sb.flt||'all';
+  body=`<div class=card><div class=sec>Videos (${total})</div>
+   <div class=filters style="margin-top:6px">
+    <button class="fchip ${flt==='all'?'on':''}" data-act=subflt data-v=all>All (${total})</button>
+    <button class="fchip ${flt==='no_ar'?'on':''}" data-act=subflt data-v=no_ar>Missing Arabic (${noAr})</button>
+    <button class="fchip ${flt==='no_en'?'on':''}" data-act=subflt data-v=no_en>Missing English (${noEn})</button>
+    <button class="fchip ${flt==='none'?'on':''}" data-act=subflt data-v=none>No subs (${noAny})</button>
+   </div>
+   <div class=search style="margin:6px 0 8px">${ic('search','s')}<input type=search data-subq value="${E(sb.q||'')}" placeholder="Filter movies..."></div>
+   <div id=sublist>${subsListHtml()}</div></div>`;
+ }else{
+  body=`<div class=empty><div class=big>${ic('cc','l')}</div><b>Ready to fetch subtitles</b><div class=sub>Choose your movies folder and tap Scan folder.</div></div>`;
+ }
+ return subsCfgCard()+folder+body}
+function subSearchModal(){
+ const sr=S.subs.search;if(!sr)return '';
+ const v=sr.video;
+ const langBtns=SUB_QUICK_LANGS.map(([code,lbl])=>{const on=(sr.langs||[]).indexOf(code)>=0;return `<button type=button class="fchip ${on?'on':''}" data-act=submlang data-l="${code}">${E(lbl)}</button>`}).join('');
+ const warns=(sr.warnings||[]).map(w=>`<div class="msg bad" style="margin:6px 0;padding:8px 11px;font-size:12.5px">${E(w)}</div>`).join('');
+ const resHtml=sr.busy?'<div class=empty style="padding:20px 8px">Searching subtitle sources...</div>':
+  (sr.results&&sr.results.length?sr.results.map((r,idx)=>{
+   const dk=r.id||String(idx),dlB=sr.dlBusy&&sr.dlBusy[dk],done=sr.done&&sr.done[dk];
+   const badges=`<span class="chip ${r.provider==='subdl'?'ac':''}">${r.provider==='subdl'?'SubDL':'OpenSubtitles'}</span>`
+    +`<span class="chip ok">${E((r.lang||'??').toUpperCase())} &middot; ${E(r.lang_label||'')}</span>`
+    +(r.hash_match?'<span class="chip ok">Hash match</span>':'')
+    +(r.hi?'<span class=chip>HI</span>':'')
+    +(r.ai?'<span class="chip warn">AI</span>':'')
+    +(r.downloads?`<span class=sub style="margin:0">${r.downloads} dl</span>`:'');
+   return `<div class=subres><div class=grow><div class=rtitle>${E(r.release||r.name)}</div>${r.release&&r.name&&r.release!==r.name?`<div class=sub style="margin:2px 0 0">${E(r.name)}</div>`:''}<div class=rmeta>${badges}</div></div>
+    <button class="btn sm ${done?'g':''}" data-act=subdl data-i="${idx}" ${(dlB||done)?'disabled':''} style="flex:none">${done?ic('check','s')+' Saved':(dlB?'Saving...':'Download')}</button></div>`;
+  }).join(''):(sr.searched?'<div class=empty style="padding:18px 8px"><b>No subtitles found</b><div class=sub>Try shortening the title, clearing the year, or switching language/source.</div></div>':''));
+ return `<div class="modal wide" data-sub-bg=1><div class=card>
+  <div class=row><div class=grow><h2>Find subtitles</h2><div class=sub style="margin:2px 0 0">${E(v.rel)}</div></div><button class=ibtn data-act=subclose aria-label="Close">${ic('x')}</button></div>
+  <div style="margin-top:10px"><label>Title / search</label><input type=text data-subf=query value="${E(sr.query)}" placeholder="Movie or show title"></div>
+  <div class=subgrid>
+   <div><label>Year <span class=hint>(optional)</span></label><input type=text inputmode=numeric data-subf=year value="${E(sr.year||'')}" placeholder="2026"></div>
+   <div style="display:flex;gap:8px">
+    <div style="flex:1"><label>Season</label><input type=text inputmode=numeric data-subf=season value="${E(sr.season||'')}" placeholder="—"></div>
+    <div style="flex:1"><label>Episode</label><input type=text inputmode=numeric data-subf=episode value="${E(sr.episode||'')}" placeholder="—"></div>
+   </div>
+  </div>
+  <label>Languages</label>
+  <div class=filters style="margin-top:4px;flex-wrap:wrap">${langBtns}</div>
+  <div style="display:flex;gap:8px;align-items:center;margin-top:4px"><input type=text data-subf=customLang value="${E(sr.customLang||'')}" placeholder="Extra ISO code (e.g. nl, pl, ko)" style="margin:0;flex:1"></div>
+  <label style="margin-top:10px">Source</label>
+  <div class=seg style="display:flex;margin:4px 0 8px">${[['both','Both'],['subdl','SubDL'],['opensubtitles','OpenSubtitles']].map(([val,lbl])=>`<button type=button class="${sr.provider===val?'on':''}" data-act=submprov data-v="${val}">${lbl}</button>`).join('')}</div>
+  <label class=chk><input type=checkbox data-subf-hash ${sr.use_hash?'checked':''}> Match file hash on OpenSubtitles (best sync)</label>
+  <button class="btn big" data-act=subgo ${sr.busy?'disabled':''}>${ic('search','s')} ${sr.busy?'Searching...':'Search subtitles'}</button>
+  ${sr.err?`<div class="msg bad" style="margin-top:10px">${E(sr.err)}</div>`:''}
+  ${warns}
+  <div style="margin-top:12px">${resHtml}</div>
+ </div></div>`}
 function vMovies(){
- const m=S.mv,d=m.data;
- if(m.err&&!d)return `<div class=card><span class="chip bad">Couldn't load the movie tools</span><div class=sub style="margin-top:8px">${E(m.err)}</div></div>`;
- if(!d)return '<div class=empty>Loading...</div>';
- if(!d.tools)return `<div class=card><div class=row><span class=ring style="background:var(--warnbg);color:var(--warn)">${ic('film','l')}</span><div class=grow><h2>One-time setup needed</h2>
+ const m=S.mv,d=m.data,sb=S.subs;
+ const subTabs=`<div class=seg style="display:flex;margin:0 0 12px"><button class="${sb.subtab==='convert'?'on':''}" data-act=mvsubtab data-v=convert>${ic('film','s')} Convert</button><button class="${sb.subtab==='subs'?'on':''}" data-act=mvsubtab data-v=subs>${ic('cc','s')} Subtitles</button></div>`;
+ if(sb.subtab==='subs')return subTabs+vSubtitles();
+ if(m.err&&!d)return subTabs+`<div class=card><span class="chip bad">Couldn't load the movie tools</span><div class=sub style="margin-top:8px">${E(m.err)}</div></div>`;
+ if(!d)return subTabs+'<div class=empty>Loading...</div>';
+ if(!d.tools)return subTabs+`<div class=card><div class=row><span class=ring style="background:var(--warnbg);color:var(--warn)">${ic('film','l')}</span><div class=grow><h2>One-time setup needed</h2>
   <div class=sub style="margin:0">Making movies playable in browsers uses a video tool called ffmpeg, which isn't installed yet.</div></div></div>
   <div class=note>Open the Terminal tab or Termux and run this once (it downloads ffmpeg, which is big, so use Wi-Fi):</div>${kv('Command','smb movies setup')}
-  <div class=note>Then come back here and pull down to refresh.</div></div>`;
+  <div class=note>Then come back here and pull down to refresh. You can still use the <b>Subtitles</b> tab right now.</div></div>`;
  const sc=d.scan,cv=d.convert,run=!!(cv&&cv.state==='running'&&cv.alive),scanning=sc.state==='scanning',busy=run||scanning||!!m.busy,mq=mvQuality();
  const qCtrl=`<div style="margin-top:12px"><div class=sub style="margin:0 0 6px">Encoding quality (when re-encoding is needed; compatible H.264/AAC &amp; HLS streams copy losslessly)</div>
   <div class=seg style="display:flex"><button class="${mq==='highest'?'on':''}" data-act=mvqual data-v=highest ${busy?'disabled':''}>Highest (CRF 16 &middot; Full Res)</button><button class="${mq==='balanced'?'on':''}" data-act=mvqual data-v=balanced ${busy?'disabled':''}>Balanced (CRF 19 &middot; Faster)</button></div></div>`;
@@ -9158,7 +10303,7 @@ function vMovies(){
    <button class="btn big" data-act=mvstart ${(sel.length&&!busy)?'':'disabled'}>${ic('film','s')} Make web copies of ${sel.length} selected</button>
    <div class=note>Each copy is saved next to its original (or inside an HLS folder as <b>FolderName.web.mp4</b>); originals and segments are never modified. Compatible video/audio (including H.264/AAC HLS) copies losslessly with zero quality loss. Re-encoding keeps the original resolution at ${mq==='highest'?'CRF 16 (highest quality) + 320k AAC':'CRF 19 (balanced) + 256k AAC'}. ${nre?`<b>${nre} need a full re-encode (${fmtDur(secs)||'0:00 h'} of video): slow, keep phone charging.</b>`:''}</div>`:'')+`</div>`}
  else if(!cv){body=`<div class=empty><div class=big>${ic('film','l')}</div><b>Ready when you are</b><div class=sub>Choose the folder with your movies (including segmented HLS folders) and tap Check it.</div></div>`}
- return conv+folder+body}
+ return subTabs+conv+folder+body}
 
 /* ---------- log ---------- */
 function dayLabel(t){
@@ -10477,7 +11622,7 @@ function customCardHtml(inModal){
  const seg=(k,cur,opts)=>`<div class=seg style="display:flex;margin-top:6px">${opts.map(o=>`<button class="${cur===o[0]?'on':''}" data-act=pref data-k="${k}" data-v="${o[0]}">${o[1]}</button>`).join('')}</div>`;
  const sw=[['green','linear-gradient(135deg,#10d98e,#2dd4f7)','Emerald'],['blue','linear-gradient(135deg,#3b82f6,#38bdf8)','Sapphire'],['purple','linear-gradient(135deg,#a855f7,#ec4899)','Amethyst'],['orange','linear-gradient(135deg,#f97316,#fbbf24)','Amber'],['pink','linear-gradient(135deg,#ec4899,#a855f7)','Rose'],['red','linear-gradient(135deg,#ef4444,#f97316)','Crimson']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=pref data-k=a30s_accent data-v="${c[0]}" title="${c[2]}" aria-label="${c[2]}">${accent()===c[0]?ic('check','s'):''}</button>`).join('');
  const headRow=`<div class=row style="margin-bottom:4px"><span class="ring ok" style="width:40px;height:40px;background:rgba(var(--acrgb),.14);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)">${ic('palette')}</span><div class=grow><h2 style="margin:0">Customization Studio</h2><div class=sub style="margin:0">Live preview &middot; saved in this browser</div></div>${inModal?`<button class=ibtn data-act=closecustom aria-label="Close">${ic('x')}</button>`:''}</div>`;
- const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v62')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
+ const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v63')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
  return `<div class=card>${headRow}${prev}
  <div class=sec>Theme mode</div>${seg('a30s_theme',theme(),[['auto','Auto'],['light','Light'],['dark','Dark'],['amoled','AMOLED']])}
  <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div>
@@ -10528,7 +11673,7 @@ function vAbout(){
  <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
  <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
  <div class=btns><button class="btn g sm" data-act=signout>${ic('out','s')} Sign out</button><button class="btn danger sm" data-act=signoutall>Sign out on every device</button></div></div>
- <div class=sub style="text-align:center">smb ${E(i.version||'v62')} &middot; every change is in the Log tab</div>`}
+ <div class=sub style="text-align:center">smb ${E(i.version||'v63')} &middot; every change is in the Log tab</div>`}
 
 /* ---------- login ---------- */
 function vLogin(){
@@ -10549,7 +11694,7 @@ function modal(){
 function schedulePoll(){
  clearTimeout(S.timer);
  const pm=pollMode();
- if(pm==='manual'||S.login||S.edit||S.pick||S.customOpen||S.tab==='about'||document.hidden)return;
+ if(pm==='manual'||S.login||S.edit||S.pick||S.customOpen||S.subs.search||(S.tab==='movies'&&S.subs.subtab==='subs')||S.tab==='about'||document.hidden)return;
  const base=S.tab==='conn'?8000:S.tab==='status'?12000:S.tab==='screen'?12000:S.tab==='movies'?(mvBusy()?3000:15000):S.tab==='log'?10000:S.tab==='term'?20000:30000;
  const wait=pm==='fast'?Math.max(2500,Math.round(base*0.5)):base;
  S.timer=setTimeout(()=>{
@@ -10562,9 +11707,10 @@ function render(){
  let fSel=null,fS=null,fE=null;
  const ae=document.activeElement;
  if(ae&&appEl&&appEl.contains(ae)&&ae.dataset){
-  for(const k of ['bind','lg','acct','term','scr']){if(ae.dataset[k]){fSel='[data-'+k+'="'+ae.dataset[k]+'"]';break}}
+  for(const k of ['bind','lg','acct','term','scr','subcfg','subf']){if(ae.dataset[k]){fSel='[data-'+k+'="'+ae.dataset[k]+'"]';break}}
   if(!fSel&&('logq' in ae.dataset))fSel='[data-logq]';
   if(!fSel&&('userq' in ae.dataset))fSel='[data-userq]';
+  if(!fSel&&('subq' in ae.dataset))fSel='[data-subq]';
   if(fSel&&typeof ae.selectionStart==='number'){fS=ae.selectionStart;fE=ae.selectionEnd}
  }
  const sy=window.scrollY||0;
@@ -10576,12 +11722,14 @@ function render(){
  if(S.pick)b=vPick();else if(S.edit)b=vEdit();
  else{const v=S.tab==='users'?vUsers():S.tab==='conn'?vConn():S.tab==='status'?vStatus():S.tab==='movies'?vMovies():S.tab==='log'?vLog():S.tab==='screen'?vScreen():S.tab==='term'?vTerm():vAbout();
   b=`<div class=wrap>${head()}${v}</div>`+nav()}
- appEl.innerHTML=b+customModal()+modal();
+ appEl.innerHTML=b+subSearchModal()+customModal()+modal();
  if(sy>0)try{window.scrollTo(0,sy)}catch(e){}
  if(fSel){const nf=$(fSel);if(nf){try{nf.focus({preventScroll:true})}catch(e){try{nf.focus()}catch(e2){}}if(fS!==null&&nf.setSelectionRange)try{nf.setSelectionRange(fS,fE)}catch(e){}}}
  if(!S.edit&&!S.pick){
   if(S.tab==='log'&&!S.log.loaded)loadLog();
-  if(S.tab==='movies'&&!S.mv.data&&!S.mv.err)loadMovies();
+  if(S.tab==='movies'&&S.subs.subtab==='convert'&&!S.mv.data&&!S.mv.err)loadMovies();
+  if(S.tab==='movies'&&S.subs.subtab==='subs'&&!S.subs.cfg&&!S.subs.cfgErr)loadSubsConfig();
+  if(S.tab==='movies'&&S.subs.subtab==='subs'&&!S.subs.loaded&&!S.subs.loading&&!S.subs.err)loadSubsList();
   if(S.tab==='term'&&!S.term.loaded)loadTerm();
   if(S.tab==='screen'&&!S.scr.loaded)loadScreenInfo();
   if(S.tab==='screen'){bindScreenEvents();syncStreamSrc()}
@@ -10596,7 +11744,7 @@ async function openPick(p,mode){
  S._anim=true;try{const r=await api('/api/ls?path='+encodeURIComponent(p));r.mode=mode||'';S.pick=r}catch(e){toast(e.message,true)}render()}
 function addFolder(p){
  if(!S.edit.folders.some(f=>f.path===p)){S.edit.folders.push({path:p,rw:false});toast('Added: '+pretty(p))}render()}
-function goLogin(note,user){document.body.classList.remove('has-nav');clearInterval(S.scr.tick);S.scr.tick=null;clearInterval(S.term.tick);S.term.tick=null;stopScreenStream(true);toggleScreenFull(false);S.login=true;S._anim=true;S._bootTab=false;S.customOpen=false;S.users=[];S.userQ='';S.conn=null;S.status=null;S.edit=null;S.pick=null;S.open=null;S.log.loaded=false;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';
+function goLogin(note,user){document.body.classList.remove('has-nav');clearInterval(S.scr.tick);S.scr.tick=null;clearInterval(S.term.tick);S.term.tick=null;stopScreenStream(true);toggleScreenFull(false);S.login=true;S._anim=true;S._bootTab=false;S.customOpen=false;S.users=[];S.userQ='';S.conn=null;S.status=null;S.edit=null;S.pick=null;S.open=null;S.subs.search=null;S.subs.cfgForm.subdl_key='';S.subs.cfgForm.os_key='';S.subs.cfgForm.os_pass='';S.log.loaded=false;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';
  S.lg={u:user||'',p:'',r:false,show:false};S.loginErr='';S.loginNote=note||'';S.acct={u:'',cur:'',nw:'',rep:'',show:false};
  clearTimeout(S.term.poll);S.term.loaded=false;S.term.unlocked=false;S.term.job=null;S.term.jobs=[];S.term.pw='';S.term.epw='';
  S.scr.loaded=false;S.scr.unlocked=false;S.scr.paused=true;S.scr.hasFrame=false;S.scr.pw='';S.scr.text='';render()}
@@ -10736,9 +11884,9 @@ function bindScreenEvents(){
  }
 }
 const acts={
- tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}S.tab=d.t;S._anim=true;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';if(d.t==='users')loadAll(true);if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
+ tab:d=>{if(d.t!=='screen'){stopScreenStream(true);toggleScreenFull(false)}if(d.t!=='movies')S.subs.search=null;S.tab=d.t;S._anim=true;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';if(d.t==='users')loadAll(true);if(d.t==='conn')loadConn();if(d.t==='status')loadStatus();if(d.t==='movies')loadMovies();if(d.t==='log')loadLog();if(d.t==='term')loadTerm();if(d.t==='screen')loadScreenInfo(S.scr.loaded);render()},
  refresh:async()=>{if(S.refreshing)return;S.refreshing=true;S._lastAll='';S._lastConn='';S._lastStatus='';S._lastMv='';S.log.loaded=false;render();
-  try{await loadAll(false);if(S.tab==='conn')await loadConn(false);else if(S.tab==='status')await loadStatus(false);else if(S.tab==='log')await loadLog();else if(S.tab==='movies')await loadMovies();else if(S.tab==='screen')await loadScreenInfo(false);else if(S.tab==='term')await loadTerm()}
+  try{await loadAll(false);if(S.tab==='conn')await loadConn(false);else if(S.tab==='status')await loadStatus(false);else if(S.tab==='log')await loadLog();else if(S.tab==='movies'){if(S.subs.subtab==='subs'){await loadSubsConfig(true);await loadSubsList(S.subs.folder||S.mv.folder)}else await loadMovies()}else if(S.tab==='screen')await loadScreenInfo(false);else if(S.tab==='term')await loadTerm()}
   finally{S.refreshing=false;render()}},
  custom:()=>{S.customOpen=true;render()},
  closecustom:()=>{S.customOpen=false;render()},
@@ -10785,10 +11933,38 @@ const acts={
    else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='mvgo'){S.mv.busy=true;render();try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths,quality:mvQuality()});toast('Started: '+r.n+' movie'+(r.n===1?'':'s')+' ('+(r.quality||'highest')+')');S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}}
    else if(c.fn==='scrdel'){try{await api('/api/screen/delete-capture',{name:c.arg});toast('Deleted '+c.arg);await loadScreenRecordings()}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='subdel'){try{const r=await api('/api/subs/delete',{path:c.arg.path,video_path:c.arg.video});const it=S.subs.items.find(x=>x.path===c.arg.video);if(it){it.tracks=r.tracks||[];it.track_langs=[...new Set(it.tracks.map(t=>t.lang).filter(l=>l&&l!=='und'))];it.has_ar=it.track_langs.indexOf('ar')>=0;it.has_en=it.track_langs.indexOf('en')>=0}toast('Deleted '+c.arg.name);render()}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='restartall'){S.svcBusy.smb=true;S.svcBusy.web=true;render();try{await api('/api/service',{id:'smb',act:'restart'});await api('/api/service',{id:'web',act:'restart'});toast('SMB and web page restarted');S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy.smb;delete S.svcBusy.web;render()}}
   }finally{S.yesBusy=false}},
  mvpick:()=>openPick(S.mv.folder||S.info.internal||'/storage/emulated/0','movies'),
- usemv:d=>{S.mv.folder=d.p;S.pick=null;render()},
+ usemv:d=>{S.mv.folder=d.p;if(!S.subs.folder)S.subs.folder=d.p;S.pick=null;render()},
+ mvsubtab:d=>{S.subs.subtab=d.v==='subs'?'subs':'convert';if(S.subs.subtab==='subs'&&!S.subs.cfg)loadSubsConfig();if(S.subs.subtab==='subs'&&!S.subs.loaded)loadSubsList(S.subs.folder||S.mv.folder);render()},
+ subpick:()=>openPick(S.subs.folder||S.mv.folder||S.info.internal||'/storage/emulated/0','subs'),
+ usesubs:d=>{S.subs.folder=d.p;if(!S.mv.folder)S.mv.folder=d.p;S.pick=null;loadSubsList(d.p)},
+ subscan:()=>loadSubsList(S.subs.folder||S.mv.folder),
+ subcfg:()=>{S.subs.cfgOpen=!S.subs.cfgOpen;S.subs.cfgErr='';render()},
+ subcfgprov:d=>{S.subs.cfgForm.provider=d.v;render()},
+ subcfglang:d=>{const arr=S.subs.cfgForm.default_langs||[];const i=arr.indexOf(d.l);if(i>=0){if(arr.length>1)arr.splice(i,1)}else arr.push(d.l);S.subs.cfgForm.default_langs=arr;render()},
+ subclr:d=>{if(d.k==='subdl')S.subs.cfgForm.clear_subdl=!S.subs.cfgForm.clear_subdl;else if(d.k==='os')S.subs.cfgForm.clear_os=!S.subs.cfgForm.clear_os;else if(d.k==='os_login')S.subs.cfgForm.clear_os_login=!S.subs.cfgForm.clear_os_login;render()},
+ subsave:async()=>{const sb=S.subs;if(sb.cfgBusy)return;sb.cfgBusy=true;sb.cfgErr='';render();
+  try{const r=await api('/api/subs/config',sb.cfgForm);sb.cfg=r.config;Object.assign(sb.cfgForm,{subdl_key:'',os_key:'',os_pass:'',os_user:r.config.os_user||'',provider:r.config.provider||'both',default_langs:(r.config.default_langs||['ar','en']).slice(),overwrite:r.config.overwrite!==false,clear_subdl:false,clear_os:false,clear_os_login:false});sb.cfgOpen=false;toast('Subtitle settings saved')}
+  catch(x){sb.cfgErr=x.message;toast(x.message,true)}finally{sb.cfgBusy=false;render()}},
+ subflt:d=>{S.subs.flt=d.v;render()},
+ subopen:d=>{const it=S.subs.items.find(x=>x.path===d.v);if(!it)return;const qi=it.query_info||{};const defL=(S.subs.cfg&&S.subs.cfg.default_langs&&S.subs.cfg.default_langs.length)?S.subs.cfg.default_langs.slice():['ar','en'];
+  S.subs.search={video:it,query:qi.query||it.name,year:qi.year?String(qi.year):'',season:qi.season!=null?String(qi.season):'',episode:qi.episode!=null?String(qi.episode):'',provider:(S.subs.cfg&&S.subs.cfg.provider)||'both',langs:defL,customLang:'',use_hash:true,busy:false,searched:false,err:'',results:[],warnings:[],dlBusy:{},done:{}};render()},
+ subclose:()=>{S.subs.search=null;render()},
+ submlang:d=>{const sr=S.subs.search;if(!sr)return;const i=sr.langs.indexOf(d.l);if(i>=0){if(sr.langs.length>1)sr.langs.splice(i,1)}else sr.langs.push(d.l);render()},
+ submprov:d=>{if(!S.subs.search)return;S.subs.search.provider=d.v;render()},
+ subgo:async()=>{const sr=S.subs.search;if(!sr||sr.busy)return;sr.busy=true;sr.err='';sr.warnings=[];sr.results=[];sr.searched=false;sr.done={};
+  const langs=sr.langs.slice();const cl=String(sr.customLang||'').trim().toLowerCase();if(cl)cl.split(/[,\s]+/).forEach(x=>{if(x&&langs.indexOf(x)<0)langs.push(x)});render();
+  try{const r=await api('/api/subs/search',{video_path:sr.video.path,query:sr.query,year:sr.year,season:sr.season,episode:sr.episode,langs,provider:sr.provider,use_hash:sr.use_hash});sr.results=r.results||[];sr.warnings=r.warnings||[];sr.searched=true}
+  catch(x){sr.err=x.message;toast(x.message,true)}finally{sr.busy=false;render()}},
+ subdl:async d=>{const sr=S.subs.search;if(!sr)return;const r=sr.results[+d.i];if(!r)return;const dk=r.id||String(d.i);if(sr.dlBusy[dk])return;sr.dlBusy[dk]=true;render();
+  try{const res=await api('/api/subs/download',{video_path:sr.video.path,provider:r.provider,url_path:r.url_path,file_id:r.file_id,lang:r.lang,release:r.release||r.name,season:sr.season,episode:sr.episode});
+   sr.done[dk]=true;const it=S.subs.items.find(x=>x.path===sr.video.path);if(it){it.tracks=res.tracks||[];it.track_langs=[...new Set(it.tracks.map(t=>t.lang).filter(l=>l&&l!=='und'))];it.has_ar=it.track_langs.indexOf('ar')>=0;it.has_en=it.track_langs.indexOf('en')>=0}
+   toast('Saved '+res.saved.srt_name+' & .vtt ('+res.saved.encoding+' -> UTF-8)')}
+  catch(x){toast(x.message,true)}finally{delete sr.dlBusy[dk];render()}},
+ subdel:d=>{S.confirm={title:'Delete subtitle?',text:'Remove '+d.n+' from the movie folder?',label:'Delete',danger:true,fn:'subdel',arg:{path:d.p,video:d.v,name:d.n}};render()},
  mvqual:d=>{setPref('a30s_mv_quality',d.v==='balanced'?'balanced':'highest');render()},
  mvcheck:async()=>{if(S.mv.busy)return;S.mv.busy=true;render();try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}},
  mvtoggle:d=>{S.mv.sel[d.p]=!S.mv.sel[d.p];render()},
@@ -10889,8 +12065,9 @@ const acts={
  signoutall:async()=>{try{await api('/api/logout-all',{})}catch(e){}goLogin('',S.lg.u)}
 };
 document.addEventListener('click',e=>{
- if(S.confirm&&e.target.classList&&e.target.classList.contains('modal')&&!e.target.dataset.customBg){S.confirm=null;render();return}
+ if(S.confirm&&e.target.classList&&e.target.classList.contains('modal')&&!e.target.dataset.customBg&&!e.target.dataset.subBg){S.confirm=null;render();return}
  if(S.customOpen&&e.target.dataset&&e.target.dataset.customBg){S.customOpen=false;render();return}
+ if(S.subs.search&&e.target.dataset&&e.target.dataset.subBg){S.subs.search=null;render();return}
  const c=e.target.closest('[data-copy]');if(c){e.preventDefault();copy(c.dataset.copy,c);return}
  const b=e.target.closest('[data-act]');if(b&&acts[b.dataset.act]){if(b.tagName==='BUTTON'&&b.type==='submit')e.preventDefault();acts[b.dataset.act](b.dataset)}});
 document.addEventListener('submit',e=>{if(e.target&&e.target.dataset&&e.target.dataset.loginForm){e.preventDefault();acts.dologin()}});
@@ -10899,15 +12076,19 @@ document.addEventListener('input',e=>{const d=e.target.dataset||{};
  if(d.lg&&d.lg!=='r')S.lg[d.lg]=e.target.value;
  if(d.acct)S.acct[d.acct]=e.target.value;
  if(d.term)S.term[d.term]=e.target.value;
+ if(d.subcfg)S.subs.cfgForm[d.subcfg]=e.target.value;
+ if(d.subf&&S.subs.search)S.subs.search[d.subf]=e.target.value;
  if(d.scr){S.scr[d.scr]=e.target.value;if(d.scr==='text')document.querySelectorAll('[data-scr=text]').forEach(el=>{if(el!==e.target)el.value=e.target.value})}
  if('userq' in d){S.userQ=e.target.value;const ul=$('#userlist');if(ul)ul.innerHTML=usersListHtml()}
+ if('subq' in d){S.subs.q=e.target.value;const sl=$('#sublist');if(sl)sl.innerHTML=subsListHtml()}
  if('logq' in d){S.log.q=e.target.value;clearTimeout(S.log.qt);S.log.qt=setTimeout(()=>{S.log.limit=60;loadLog(true)},300)}});
-document.addEventListener('change',e=>{const d=e.target.dataset||{};if(d.lg==='r')S.lg.r=e.target.checked});
+document.addEventListener('change',e=>{const d=e.target.dataset||{};if(d.lg==='r')S.lg.r=e.target.checked;if('subcfgOw' in d)S.subs.cfgForm.overwrite=e.target.checked;if('subfHash' in d&&S.subs.search)S.subs.search.use_hash=e.target.checked});
 document.addEventListener('fullscreenchange',()=>{const isFs=!!document.fullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
 document.addEventListener('webkitfullscreenchange',()=>{const isFs=!!document.webkitFullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&S.confirm){e.preventDefault();S.confirm=null;render();return}
  if(e.key==='Escape'&&S.customOpen){e.preventDefault();S.customOpen=false;render();return}
+ if(e.key==='Escape'&&S.subs.search){e.preventDefault();S.subs.search=null;render();return}
  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&S.edit&&!S.pick&&!S.confirm){e.preventDefault();acts.save();return}
  const tag=e.target&&e.target.tagName;
  if(e.key==='Escape'&&!S.confirm&&tag!=='INPUT'&&tag!=='TEXTAREA'&&(S.pick||S.edit)){e.preventDefault();if(S.pick)acts.donepick();else acts.cancel();return}
@@ -10930,7 +12111,8 @@ document.addEventListener('keydown',e=>{
  else if(d.term==='pw'){e.preventDefault();acts.termunlock()}
  else if(d.term==='epw'){e.preventDefault();acts.termon()}
  else if(d.scr==='pw'){e.preventDefault();acts.scrunlock()}
- else if(d.scr==='text'){e.preventDefault();acts.scrsend()}});
+ else if(d.scr==='text'){e.preventDefault();acts.scrsend()}
+ else if(d.subf&&S.subs.search){e.preventDefault();acts.subgo()}});
 document.addEventListener('paste',e=>{
  const tag=e.target&&e.target.tagName;
  if(S.tab==='screen'&&S.scr.unlocked&&(S.scr.hover||S.scr.full||document.activeElement===$('#scrbox'))&&tag!=='INPUT'&&tag!=='TEXTAREA'&&!S.confirm){
@@ -11245,6 +12427,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(api_connected()))
             if u.path == "/api/movies":
                 return self.send(200, json.dumps(api_movies()))
+            if u.path == "/api/subs/config":
+                return self.send(200, json.dumps(api_subs_config_get()))
+            if u.path == "/api/subs/list":
+                q = parse_qs(u.query)
+                return self.send(200, json.dumps(api_subs_list((q.get("folder") or [""])[0])))
             if u.path == "/api/status":
                 return self.send(200, json.dumps(api_status()))
             if u.path == "/api/log":
@@ -11547,6 +12734,14 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(api_movies_convert(d.get("paths"), d.get("quality", "highest"))))
             if self.path == "/api/movies-stop":
                 return self.send(200, json.dumps(api_movies_stop()))
+            if self.path == "/api/subs/config":
+                return self.send(200, json.dumps(api_subs_config_save(d)))
+            if self.path == "/api/subs/search":
+                return self.send(200, json.dumps(api_subs_search(d)))
+            if self.path == "/api/subs/download":
+                return self.send(200, json.dumps(api_subs_download(d)))
+            if self.path == "/api/subs/delete":
+                return self.send(200, json.dumps(api_subs_delete(d)))
         except PermissionError as e:
             return self.err(403, str(e))
         except (ValueError, TypeError) as e:
@@ -11859,7 +13054,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v62 --rev 6200" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v63 --rev 6300" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -12289,7 +13484,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v62, rev 6200)."
+        echo "Installed: the  smb  command is now this version (v63, rev 6300)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -12894,7 +14089,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v62 / rev 6200)"
+    echo " RootSMB Doctor  (v63 / rev 6300)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -12918,7 +14113,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6200" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6300" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
         echo "  extra web      : $(as_root "test -f $(shq "$ADMIN_DIR/weboff")" 2>/dev/null && echo "PAUSED (run: smb web on)" || echo "ON")"
     else
         echo "  admin.json rev : missing"
@@ -13001,6 +14196,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v62" ;;
+    version|-v|--version) echo "smb v63" ;;
     *)              usage ;;
 esac
