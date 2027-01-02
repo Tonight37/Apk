@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# A30s file server manager (v63) -- Standalone Alpine + Termux
-# smb-rev: 6300
+# A30s file server manager (v64) -- Standalone Alpine + Termux
+# smb-rev: 6400
 # smb-patch: 0
 # SMB share + FileBrowser Quantum web page (classic File Browser / miniserve fallback) + admin page, one main login (admin / admin123)
 #
@@ -6218,6 +6218,30 @@ def qb_login(s, user, pw):
     return tok if st == 200 and tok else None
 
 
+def qb_ffmpeg_dir(prefix=""):
+    """Return directory containing both executable ffmpeg and ffprobe, or empty string."""
+    cands = []
+    if os.path.exists("/etc/alpine-release"):
+        cands += ["/usr/local/bin", "/usr/bin"]
+    if prefix:
+        cands.append(os.path.join(prefix, "bin"))
+    if not os.path.exists("/etc/alpine-release"):
+        cands += ["/usr/local/bin", "/usr/bin"]
+    w = shutil.which("ffmpeg")
+    if w:
+        cands.append(os.path.dirname(os.path.realpath(w)))
+    seen = set()
+    for d in cands:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        ff = os.path.join(d, "ffmpeg")
+        fp = os.path.join(d, "ffprobe")
+        if os.path.isfile(ff) and os.access(ff, os.X_OK) and os.path.isfile(fp) and os.access(fp, os.X_OK):
+            return d
+    return ""
+
+
 def qb_env(s):
     e = dict(os.environ)
     wdir = s.get("web_dir") or DIR
@@ -6230,6 +6254,9 @@ def qb_env(s):
         tmp = os.path.join(s["prefix"], "tmp")
         e["LD_LIBRARY_PATH"] = os.path.join(s["prefix"], "lib")
         path = os.path.join(s["prefix"], "bin") + os.pathsep + e.get("PATH", "")
+    ffdir = qb_ffmpeg_dir(s.get("prefix") or "")
+    if ffdir and ffdir not in path.split(os.pathsep):
+        path = ffdir + os.pathsep + path
     for d, mode in ((wdir, 0o755), (tmp, 0o1777)):
         try:
             os.makedirs(d, mode=mode, exist_ok=True)
@@ -6368,7 +6395,7 @@ def qb_defaults(users):
 
 
 def qb_config(s, sources, defaults, level):
-    """level 1 = with the extras (title, log levels, login settings), 0 = only what can't be left out."""
+    """level 2 = full + media subtitle extraction/ffmpegPath, 1 = full without integrations, 0 = bare minimal."""
     q = json.dumps
     c = ["http:", "  port: %d" % int(s["port"]), "server:", "  database:", "    path: %s" % q(s["db"])]
     if level >= 1:
@@ -6384,8 +6411,12 @@ def qb_config(s, sources, defaults, level):
         c += ["auth:", "  key: %s" % q(s["key"]), "  tokenExpirationHours: 168", "  methods:", "    password:",
               "      enabled: true", "      signup: false", "      minLength: 4",
               "      adminUsername: %s" % q(QB_API_USER), "      adminPassword: %s" % q(s["api_pass"]),
-              "frontend:", "  name: %s" % q(s.get("title") or "RootSMB"),
-              "integrations:", "  media:", "    extractEmbeddedSubtitles: true"]
+              "frontend:", "  name: %s" % q(s.get("title") or "RootSMB")]
+        if level >= 2:
+            c += ["integrations:", "  media:", "    extractEmbeddedSubtitles: true"]
+            ffdir = qb_ffmpeg_dir(s.get("prefix") or "")
+            if ffdir:
+                c += ["    ffmpegPath: %s" % q(ffdir)]
     else:
         c += ["auth:", "  adminUsername: %s" % q(QB_API_USER), "  adminPassword: %s" % q(s["api_pass"]), "  key: %s" % q(s["key"])]
     return "\n".join(c) + "\n"
@@ -6620,13 +6651,14 @@ def qb_run(s, sources, users, fresh=False):
             except OSError:
                 pass
         cfgfile = os.path.join(s.get("web_dir") or DIR, "quantum.yaml")
-        up, first, level = False, True, 1
-        for level in [l for l in (1, 0) if l <= int(s.get("level", 1))]:
+        up, first, level = False, True, 2
+        saved_level = int(s.get("level", 2))
+        for level in [l for l in (2, 1, 0) if l <= saved_level]:
             write_atomic(cfgfile, qb_config(s, sources, defaults, level), 0o600)
             up = qb_spawn(s, cfgfile, level, fresh and first)
             first = False
             if up:
-                if level != int(s.get("level", 1)):
+                if level != saved_level or "level" not in s:
                     s["level"] = level
                     write_atomic(QB_FILE, json.dumps(s, indent=1), 0o600)
                 break
@@ -6765,6 +6797,8 @@ def qb_reload(notes, force=False):
         return
     s = qb_settings()
     with QBLOCK, QbFileLock():
+        if force:
+            s["level"] = 2      # always retry full subtitle config on forced restart
         sources, users = qb_plan(notes)
         try:
             same = open(QB_FP).read() == qb_fingerprint(sources, users)
@@ -6784,7 +6818,7 @@ def qb_boot(a, pw):
          "web_dir": web_dir, "log": opt(a, "--log"), "title": opt(a, "--title", "RootSMB"), "bin": opt(a, "--bin"),
          "db": os.path.join(web_dir or DIR, "quantum.sqlite"),
          "key": old.get("key") or secrets.token_urlsafe(32), "api_pass": old.get("api_pass") or secrets.token_urlsafe(24),
-         "level": 1, "wait": int(old.get("wait", 90)),      # retried with the nicest config on every smb start
+         "level": 2, "wait": int(old.get("wait", 90)),      # retried with full subtitle config on every smb start
          "signout_at": int(old.get("signout_at") or 0)}
     if not s["user"] or not s["prefix"] or not s["bin"] or not pw:
         raise FBError("qb-start needs --user, --prefix, --bin and the password on stdin")
@@ -8494,9 +8528,10 @@ def web_info():
     return {"backend": fb_backend(), "off": os.path.exists(WEBOFF_FILE)}
 
 
-# ---------------------------------------------------------------- online subtitles (v63)
+# ---------------------------------------------------------------- online subtitles (v64)
 # Searches SubDL (API key only) and OpenSubtitles (API key + optional account login for downloads + moviehash).
-# Decodes Arabic Windows-1256 / UTF-16 / BOM / Latin-1 into clean UTF-8 and saves BOTH .srt (SMB players) and .vtt (browsers / Quantum).
+# Decodes Arabic Windows-1256 / UTF-16 / BOM / Latin-1 into clean UTF-8, keeps exact video basename (including .web),
+# saves .srt + .vtt + exact-match default auto-load pair, and supports lossless ffmpeg embedding into .sub.mp4/.sub.mkv.
 
 SUBS_CFG_FILE = os.path.join(DIR, "subs_config.json")
 SUBS_LOCK = threading.Lock()
@@ -8504,7 +8539,8 @@ SUBS_OS_JWT = {"token": "", "user": "", "exp": 0.0}
 SUBS_MAX_BYTES = 10 * 1024 * 1024
 SUBS_MAX_ZIP_FILES = 200
 SUBS_MAX_ZIP_TOTAL = 50 * 1024 * 1024
-SUBS_USER_AGENT = "RootSMB v63"
+SUBS_MAX_EMBED_TRACKS = 6
+SUBS_USER_AGENT = "RootSMB v64"
 SUBS_ALLOW_HOSTS = (
     "api.subdl.com", "dl.subdl.com", "subdl.com",
     "api.opensubtitles.com", "dl.opensubtitles.com", "www.opensubtitles.com", "opensubtitles.com",
@@ -8518,6 +8554,14 @@ SUBS_LANGS = {
     "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "fa": "Persian",
     "id": "Indonesian", "sv": "Swedish", "el": "Greek", "he": "Hebrew",
     "uk": "Ukrainian", "ro": "Romanian", "cs": "Czech", "ur": "Urdu",
+}
+SUBS_LANG_ISO3 = {
+    "ar": "ara", "en": "eng", "fr": "fra", "es": "spa",
+    "de": "deu", "tr": "tur", "it": "ita", "ru": "rus",
+    "pt": "por", "hi": "hin", "nl": "nld", "pl": "pol",
+    "zh": "zho", "ja": "jpn", "ko": "kor", "fa": "fas",
+    "id": "ind", "sv": "swe", "el": "ell", "he": "heb",
+    "uk": "ukr", "ro": "ron", "cs": "ces", "ur": "urd",
 }
 SUBS_LANG_ALIASES = {
     "ara": "ar", "arabic": "ar", "arb": "ar",
@@ -8613,6 +8657,7 @@ def subs_load_cfg():
         "default_langs": langs[:8],
         "provider": prov,
         "overwrite": bool(d.get("overwrite", True)),
+        "make_default": bool(d.get("make_default", True)),
     }
 
 
@@ -8654,8 +8699,44 @@ def subs_save_cfg(d):
             cur["default_langs"] = (langs or ["ar", "en"])[:8]
         if "overwrite" in d:
             cur["overwrite"] = bool(d.get("overwrite"))
+        if "make_default" in d:
+            cur["make_default"] = bool(d.get("make_default"))
         write_atomic(SUBS_CFG_FILE, json.dumps(cur, indent=2) + "\n", mode=0o600)
     return subs_public_cfg()
+
+
+def subs_quantum_status():
+    be = ""
+    try:
+        be = fb_backend()
+    except Exception:
+        be = ""
+    prefix = ""
+    try:
+        prefix = cfg().get("prefix") or ""
+    except Exception:
+        prefix = ""
+    ffdir = qb_ffmpeg_dir(prefix)
+    running = False
+    level = 0
+    if be == "quantum":
+        try:
+            qs = qb_settings()
+            level = int(qs.get("level", 0))
+            running = bool(qb_up(qs))
+            if not ffdir and qs.get("prefix"):
+                ffdir = qb_ffmpeg_dir(qs["prefix"])
+        except Exception:
+            running = False
+            level = 0
+    return {
+        "backend": be,
+        "running": running,
+        "level": level,
+        "embedded_enabled": bool(be == "quantum" and level >= 2),
+        "ffmpeg_dir": ffdir,
+        "has_ffmpeg": bool(ffdir),
+    }
 
 
 def subs_public_cfg():
@@ -8670,7 +8751,9 @@ def subs_public_cfg():
         "default_langs": c["default_langs"],
         "provider": c["provider"],
         "overwrite": c["overwrite"],
+        "make_default": c["make_default"],
         "langs": [[k, v] for k, v in SUBS_LANGS.items()],
+        "quantum": subs_quantum_status(),
     }
 
 
@@ -8766,7 +8849,13 @@ def subs_check_sub_path(p):
     return real
 
 
+def subs_exact_stem(video_path):
+    """Keep exact video basename (including .web on Movie.web.mp4) so Quantum & VLC auto-load sidecars."""
+    return os.path.splitext(os.path.basename(video_path))[0]
+
+
 def subs_video_stem(video_path):
+    """Legacy v63 stem that stripped .web.mp4; kept to discover old sidecars for upgrading."""
     base = os.path.basename(video_path)
     if base.lower().endswith(WEB_SUFFIX):
         return base[:-len(WEB_SUFFIX)]
@@ -8775,9 +8864,10 @@ def subs_video_stem(video_path):
 
 def subs_find_tracks(video_path):
     d = os.path.dirname(video_path)
-    stem = subs_video_stem(video_path)
-    full_stem = os.path.splitext(os.path.basename(video_path))[0]
-    stems = {stem.lower(), full_stem.lower()}
+    exact_stem = subs_exact_stem(video_path)
+    legacy_stem = subs_video_stem(video_path)
+    exact_low = exact_stem.lower()
+    legacy_low = legacy_stem.lower()
     tracks = []
     try:
         entries = sorted(os.listdir(d), key=str.lower)
@@ -8791,13 +8881,20 @@ def subs_find_tracks(video_path):
         no_ext = name[:-len(ext)]
         no_ext_low = no_ext.lower()
         matched_tail = None
-        for st in stems:
-            if no_ext_low == st:
-                matched_tail = ""
-                break
-            if no_ext_low.startswith(st + "."):
-                matched_tail = no_ext[len(st) + 1:]
-                break
+        is_default = False
+        needs_rename = False
+        # Match exact basename FIRST so Movie.web.ar.srt is never flagged as legacy Movie.ar.srt
+        if no_ext_low == exact_low:
+            matched_tail = ""
+            is_default = True
+        elif no_ext_low.startswith(exact_low + "."):
+            matched_tail = no_ext[len(exact_stem) + 1:]
+        elif legacy_low != exact_low and no_ext_low == legacy_low:
+            matched_tail = ""
+            needs_rename = True
+        elif legacy_low != exact_low and no_ext_low.startswith(legacy_low + "."):
+            matched_tail = no_ext[len(legacy_stem) + 1:]
+            needs_rename = True
         if matched_tail is None:
             continue
         parts = [p for p in matched_tail.split(".") if p]
@@ -8828,8 +8925,30 @@ def subs_find_tracks(video_path):
             "size": sz,
             "is_hi": is_hi,
             "is_forced": is_forced,
+            "is_default": is_default,
+            "needs_rename": needs_rename,
         })
+    tracks.sort(key=lambda t: (0 if t["is_default"] else 1, 1 if t["needs_rename"] else 0, t["lang"], 0 if t["ext"] == ".srt" else 1, t["name"].lower()))
     return tracks
+
+
+def subs_video_meta(fp):
+    tracks = subs_find_tracks(fp)
+    langs = []
+    for t in tracks:
+        if t["lang"] != "und" and t["lang"] not in langs:
+            langs.append(t["lang"])
+    has_default = any(t.get("is_default") for t in tracks)
+    needs_fix = any(t.get("needs_rename") for t in tracks) or (bool(tracks) and not has_default)
+    d = os.path.dirname(fp)
+    estem = subs_exact_stem(fp)
+    emb_name = ""
+    for suf in (".sub.mp4", ".sub.mkv"):
+        cand = os.path.join(d, estem + suf)
+        if os.path.isfile(cand):
+            emb_name = os.path.basename(cand)
+            break
+    return tracks, langs, has_default, needs_fix, emb_name
 
 
 def subs_list_folder(folder):
@@ -8859,15 +8978,12 @@ def subs_list_folder(folder):
             if sz < 512 * 1024 and ext == ".ts":
                 # Skip tiny HLS .ts segments
                 continue
-            tracks = subs_find_tracks(fp)
-            langs = []
-            for t in tracks:
-                if t["lang"] != "und" and t["lang"] not in langs:
-                    langs.append(t["lang"])
+            tracks, langs, has_default, needs_fix, emb_name = subs_video_meta(fp)
             rel = os.path.relpath(fp, real)
             q_info = subs_clean_query(fn)
             if os.path.splitext(fn)[0].lower() in GENERIC_HLS_STEMS:
                 q_info = subs_clean_query(os.path.basename(root))
+            fn_low = fn.lower()
             items.append({
                 "path": fp,
                 "rel": rel,
@@ -8875,7 +8991,12 @@ def subs_list_folder(folder):
                 "dir": root,
                 "size": sz,
                 "ext": ext,
-                "is_web_copy": fn.lower().endswith(WEB_SUFFIX),
+                "is_web_copy": fn_low.endswith(WEB_SUFFIX),
+                "is_embedded_copy": fn_low.endswith((".sub.mp4", ".sub.mkv")),
+                "has_embedded": bool(emb_name),
+                "embedded_name": emb_name,
+                "has_default": has_default,
+                "needs_fix": needs_fix,
                 "query_info": q_info,
                 "tracks": tracks,
                 "track_langs": langs,
@@ -9182,12 +9303,8 @@ def subs_http_json(url, method="GET", headers=None, body=None, timeout=18):
         raise RuntimeError("Subtitle service returned invalid JSON.")
 
 
-def subs_save_pair(video_path, lang, raw_bytes, src_name="", overwrite=True):
-    real_vid = subs_check_media_path(video_path)
-    norm_lang = subs_norm_lang(lang)
-    if norm_lang == "und":
-        norm_lang = "en"
-    txt, enc = subs_decode_bytes(raw_bytes, lang_hint=norm_lang)
+def subs_convert_text_pair(raw_bytes, src_name="", lang_hint=""):
+    txt, enc = subs_decode_bytes(raw_bytes, lang_hint=lang_hint)
     if not txt.strip():
         raise ValueError("Subtitle file is empty.")
     low_src = str(src_name or "").lower()
@@ -9200,8 +9317,17 @@ def subs_save_pair(video_path, lang, raw_bytes, src_name="", overwrite=True):
     else:
         srt_text = txt.rstrip() + "\n"
         vtt_text = subs_srt_to_vtt(srt_text)
+    return srt_text, vtt_text, enc
+
+
+def subs_save_pair(video_path, lang, raw_bytes, src_name="", overwrite=True, make_default=True):
+    real_vid = subs_check_media_path(video_path)
+    norm_lang = subs_norm_lang(lang)
+    if norm_lang == "und":
+        norm_lang = "en"
+    srt_text, vtt_text, enc = subs_convert_text_pair(raw_bytes, src_name=src_name, lang_hint=norm_lang)
     d = os.path.dirname(real_vid)
-    stem = subs_video_stem(real_vid)
+    stem = subs_exact_stem(real_vid)
     base_name = "%s.%s" % (stem, norm_lang)
     srt_path = os.path.join(d, base_name + ".srt")
     vtt_path = os.path.join(d, base_name + ".vtt")
@@ -9216,14 +9342,293 @@ def subs_save_pair(video_path, lang, raw_bytes, src_name="", overwrite=True):
             i += 1
     write_atomic(srt_path, srt_text, mode=0o644)
     write_atomic(vtt_path, vtt_text, mode=0o644)
+    def_srt_name = ""
+    def_vtt_name = ""
+    if make_default:
+        def_srt = os.path.join(d, stem + ".srt")
+        def_vtt = os.path.join(d, stem + ".vtt")
+        write_atomic(def_srt, srt_text, mode=0o644)
+        write_atomic(def_vtt, vtt_text, mode=0o644)
+        def_srt_name = os.path.basename(def_srt)
+        def_vtt_name = os.path.basename(def_vtt)
     return {
         "srt": srt_path,
         "vtt": vtt_path,
         "srt_name": os.path.basename(srt_path),
         "vtt_name": os.path.basename(vtt_path),
+        "default_srt_name": def_srt_name,
+        "default_vtt_name": def_vtt_name,
+        "is_default": bool(make_default),
         "lang": norm_lang,
         "label": subs_lang_label(norm_lang),
         "encoding": enc,
+    }
+
+
+def subs_read_track_lang(sub_path, video_path):
+    for tr in subs_find_tracks(video_path):
+        if os.path.realpath(tr["path"]) == os.path.realpath(sub_path):
+            return tr["lang"], bool(tr.get("needs_rename"))
+    return "und", False
+
+
+def subs_set_default(video_path, sub_path):
+    real_vid = subs_check_media_path(video_path)
+    real_sub = subs_check_sub_path(sub_path)
+    if os.path.dirname(real_sub) != os.path.dirname(real_vid):
+        raise ValueError("Subtitle file must be in the same folder as the movie.")
+    lang, needs_rename = subs_read_track_lang(real_sub, real_vid)
+    with open(real_sub, "rb") as f:
+        raw = f.read(SUBS_MAX_BYTES + 1)
+    if len(raw) > SUBS_MAX_BYTES:
+        raise ValueError("Subtitle file exceeds 10 MB limit.")
+    srt_text, vtt_text, enc = subs_convert_text_pair(raw, src_name=os.path.basename(real_sub), lang_hint="" if lang == "und" else lang)
+    d = os.path.dirname(real_vid)
+    stem = subs_exact_stem(real_vid)
+    if needs_rename and lang != "und":
+        write_atomic(os.path.join(d, "%s.%s.srt" % (stem, lang)), srt_text, mode=0o644)
+        write_atomic(os.path.join(d, "%s.%s.vtt" % (stem, lang)), vtt_text, mode=0o644)
+    def_srt = os.path.join(d, stem + ".srt")
+    def_vtt = os.path.join(d, stem + ".vtt")
+    write_atomic(def_srt, srt_text, mode=0o644)
+    write_atomic(def_vtt, vtt_text, mode=0o644)
+    tracks, langs, has_default, needs_fix, emb_name = subs_video_meta(real_vid)
+    return {
+        "ok": True,
+        "srt_name": os.path.basename(def_srt),
+        "vtt_name": os.path.basename(def_vtt),
+        "encoding": enc,
+        "lang": lang,
+        "tracks": tracks,
+        "track_langs": langs,
+        "has_default": has_default,
+        "needs_fix": needs_fix,
+        "has_embedded": bool(emb_name),
+        "embedded_name": emb_name,
+    }
+
+
+def _subs_file_is_clean_utf8(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(SUBS_MAX_BYTES + 1)
+        if len(data) > SUBS_MAX_BYTES or b"\x00" in data:
+            return False
+        if data.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+            return False
+        data.decode("utf-8")
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def subs_fix_names(folder):
+    c = subs_load_cfg()
+    pref_langs = list(c.get("default_langs") or ["ar", "en"])
+    for x in ("ar", "en"):
+        if x not in pref_langs:
+            pref_langs.append(x)
+    data = subs_list_folder(folder)
+    fixed_videos = 0
+    written_files = 0
+    converted_utf8 = 0
+    for it in data["items"]:
+        vid = it["path"]
+        d = os.path.dirname(vid)
+        stem = subs_exact_stem(vid)
+        tracks = it.get("tracks") or []
+        if not tracks:
+            continue
+        vid_touched = False
+        # 1. Upgrade legacy stripped-stem sidecars & non-UTF-8 exact sidecars
+        for tr in tracks:
+            tp = tr["path"]
+            lang = tr["lang"]
+            clean = _subs_file_is_clean_utf8(tp)
+            if not tr.get("needs_rename") and clean:
+                # Ensure exact-stem sibling .vtt/.srt exists if language-tagged
+                if lang != "und" and not tr.get("is_default"):
+                    sib = os.path.join(d, "%s.%s.%s" % (stem, lang, "vtt" if tr["ext"] == ".srt" else "srt"))
+                    if not os.path.exists(sib):
+                        with open(tp, "rb") as f:
+                            raw = f.read(SUBS_MAX_BYTES + 1)
+                        if len(raw) <= SUBS_MAX_BYTES:
+                            srt_text, vtt_text, _ = subs_convert_text_pair(raw, src_name=tr["name"], lang_hint=lang)
+                            write_atomic(sib, vtt_text if tr["ext"] == ".srt" else srt_text, mode=0o644)
+                            written_files += 1
+                            vid_touched = True
+                continue
+            with open(tp, "rb") as f:
+                raw = f.read(SUBS_MAX_BYTES + 1)
+            if len(raw) > SUBS_MAX_BYTES:
+                continue
+            srt_text, vtt_text, enc = subs_convert_text_pair(raw, src_name=tr["name"], lang_hint="" if lang == "und" else lang)
+            if not clean:
+                converted_utf8 += 1
+            if tr.get("needs_rename"):
+                if lang != "und":
+                    write_atomic(os.path.join(d, "%s.%s.srt" % (stem, lang)), srt_text, mode=0o644)
+                    write_atomic(os.path.join(d, "%s.%s.vtt" % (stem, lang)), vtt_text, mode=0o644)
+                    written_files += 2
+                else:
+                    write_atomic(os.path.join(d, stem + ".srt"), srt_text, mode=0o644)
+                    write_atomic(os.path.join(d, stem + ".vtt"), vtt_text, mode=0o644)
+                    written_files += 2
+                vid_touched = True
+            elif not clean:
+                write_atomic(tp, vtt_text if tr["ext"] == ".vtt" else srt_text, mode=0o644)
+                written_files += 1
+                vid_touched = True
+        # 2. Ensure exact-match default auto-load pair (<exact_stem>.srt + .vtt) exists
+        fresh_tracks = subs_find_tracks(vid)
+        has_def_srt = any(t["is_default"] and t["ext"] == ".srt" for t in fresh_tracks)
+        has_def_vtt = any(t["is_default"] and t["ext"] == ".vtt" for t in fresh_tracks)
+        if not (has_def_srt and has_def_vtt):
+            best = None
+            non_def = [t for t in fresh_tracks if not t.get("needs_rename")] or fresh_tracks
+            for pl in pref_langs:
+                hit = next((t for t in non_def if t["lang"] == pl and t["ext"] == ".srt"), None) or next((t for t in non_def if t["lang"] == pl), None)
+                if hit:
+                    best = hit
+                    break
+            if not best:
+                best = next((t for t in non_def if t["ext"] == ".srt"), None) or (non_def[0] if non_def else None)
+            if best:
+                with open(best["path"], "rb") as f:
+                    raw = f.read(SUBS_MAX_BYTES + 1)
+                if len(raw) <= SUBS_MAX_BYTES:
+                    srt_text, vtt_text, _ = subs_convert_text_pair(raw, src_name=best["name"], lang_hint="" if best["lang"] == "und" else best["lang"])
+                    if not has_def_srt:
+                        write_atomic(os.path.join(d, stem + ".srt"), srt_text, mode=0o644)
+                        written_files += 1
+                    if not has_def_vtt:
+                        write_atomic(os.path.join(d, stem + ".vtt"), vtt_text, mode=0o644)
+                        written_files += 1
+                    vid_touched = True
+        if vid_touched:
+            fixed_videos += 1
+    refreshed = subs_list_folder(folder)
+    return {
+        "ok": True,
+        "folder": refreshed["folder"],
+        "items": refreshed["items"],
+        "fixed_videos": fixed_videos,
+        "written_files": written_files,
+        "converted_utf8": converted_utf8,
+    }
+
+
+def subs_embed_to_video(video_path, default_lang=""):
+    """Losslessly mux subtitle sidecars into <exact_stem>.sub.mp4 (mov_text) or .sub.mkv (srt) with -c:v copy -c:a copy."""
+    real_vid = subs_check_media_path(video_path)
+    if real_vid.lower().endswith((".sub.mp4", ".sub.mkv")):
+        raise ValueError("This file already has embedded subtitles.")
+    prefix = ""
+    try:
+        prefix = cfg().get("prefix") or ""
+    except Exception:
+        prefix = ""
+    ffdir = qb_ffmpeg_dir(prefix)
+    if not ffdir:
+        raise RuntimeError("ffmpeg is not installed yet — run 'smb movies setup' first.")
+    ffbin = os.path.join(ffdir, "ffmpeg")
+    tracks = subs_find_tracks(real_vid)
+    if not tracks:
+        raise ValueError("No subtitle files found next to this movie yet.")
+    # Deduplicate by language: prefer exact-stem .srt over .vtt, non-legacy over legacy
+    by_lang = {}
+    for tr in tracks:
+        if tr.get("is_default"):
+            continue
+        lg = tr["lang"] or "und"
+        cur = by_lang.get(lg)
+        if not cur:
+            by_lang[lg] = tr
+        else:
+            def _rank(t):
+                return (0 if not t.get("needs_rename") else 1, 0 if t["ext"] == ".srt" else 1, 1 if t.get("is_hi") else 0)
+            if _rank(tr) < _rank(cur):
+                by_lang[lg] = tr
+    if not by_lang:
+        # Only exact-match default track exists
+        def_tr = next((t for t in tracks if t.get("is_default") and t["ext"] == ".srt"), None) or tracks[0]
+        by_lang[def_tr["lang"] or "und"] = def_tr
+    selected = sorted(by_lang.values(), key=lambda t: (0 if t["lang"] == "ar" else (1 if t["lang"] == "en" else 2), t["lang"]))
+    if len(selected) > SUBS_MAX_EMBED_TRACKS:
+        raise ValueError("Too many subtitle tracks (%d); maximum is %d embedded tracks." % (len(selected), SUBS_MAX_EMBED_TRACKS))
+    want_def = subs_norm_lang(default_lang) if default_lang else ""
+    def_idx = 0
+    if want_def and want_def != "und":
+        for i, tr in enumerate(selected):
+            if tr["lang"] == want_def:
+                def_idx = i
+                break
+    d = os.path.dirname(real_vid)
+    stem = subs_exact_stem(real_vid)
+    in_ext = os.path.splitext(real_vid)[1].lower()
+    if in_ext in (".mp4", ".m4v", ".mov"):
+        out_path = os.path.join(d, stem + ".sub.mp4")
+        sub_codec = "mov_text"
+        extra_flags = ["-movflags", "+faststart"]
+    else:
+        out_path = os.path.join(d, stem + ".sub.mkv")
+        sub_codec = "srt"
+        extra_flags = []
+    if not inside(out_path, STORAGE):
+        raise ValueError("Output path must stay inside phone storage.")
+    tmp_out = out_path + ".tmp"
+    tmp_dir = tempfile.mkdtemp(prefix="a30s_sub_")
+    try:
+        temp_srts = []
+        for idx, tr in enumerate(selected):
+            with open(tr["path"], "rb") as f:
+                raw = f.read(SUBS_MAX_BYTES + 1)
+            if len(raw) > SUBS_MAX_BYTES:
+                raise ValueError("Subtitle file %s exceeds 10 MB limit." % tr["name"])
+            srt_text, _, _ = subs_convert_text_pair(raw, src_name=tr["name"], lang_hint="" if tr["lang"] == "und" else tr["lang"])
+            sp = os.path.join(tmp_dir, "track_%d.srt" % idx)
+            with open(sp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(srt_text)
+            temp_srts.append(sp)
+        cmd = [ffbin, "-y", "-hide_banner", "-loglevel", "error", "-i", real_vid]
+        for sp in temp_srts:
+            cmd += ["-sub_charenc", "UTF-8", "-i", sp]
+        cmd += ["-map", "0:v:0", "-map", "0:a?"]
+        for idx in range(len(temp_srts)):
+            cmd += ["-map", "%d:0" % (idx + 1)]
+        cmd += ["-c:v", "copy", "-c:a", "copy", "-c:s", sub_codec]
+        for idx, tr in enumerate(selected):
+            iso3 = SUBS_LANG_ISO3.get(tr["lang"], "und")
+            title = tr["label"] + (" (HI)" if tr.get("is_hi") else "")
+            cmd += ["-metadata:s:s:%d" % idx, "language=%s" % iso3,
+                    "-metadata:s:s:%d" % idx, "title=%s" % title,
+                    "-disposition:s:%d" % idx, "default" if idx == def_idx else "0"]
+        cmd += extra_flags + [tmp_out]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=mv_env(prefix))
+        if res.returncode != 0:
+            err_txt = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError("ffmpeg failed to embed subtitles: %s" % (err_txt[-300:] or ("exit %d" % res.returncode)))
+        os.chmod(tmp_out, 0o644)
+        os.replace(tmp_out, out_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+    tracks, langs, has_default, needs_fix, emb_name = subs_video_meta(real_vid)
+    return {
+        "ok": True,
+        "output_path": out_path,
+        "embedded_name": os.path.basename(out_path),
+        "track_count": len(selected),
+        "langs": [t["lang"] for t in selected],
+        "has_embedded": bool(emb_name),
+        "tracks": tracks,
+        "track_langs": langs,
+        "has_default": has_default,
+        "needs_fix": needs_fix,
     }
 
 
@@ -9474,16 +9879,21 @@ def api_subs_download(d):
     episode = int(d["episode"]) if str(d.get("episode") or "").strip().isdigit() else None
     hint = str(d.get("release") or os.path.basename(real_vid))
     overwrite = bool(d["overwrite"]) if "overwrite" in d else c["overwrite"]
+    make_default = bool(d["make_default"]) if "make_default" in d else c["make_default"]
     if prov == "subdl":
         src_name, raw = subs_download_subdl(d.get("url_path"), c, match_hint=hint, season=season, episode=episode)
     elif prov == "opensubtitles":
         src_name, raw = subs_download_os(d.get("file_id"), c, match_hint=hint, season=season, episode=episode)
     else:
         raise ValueError("Unsupported subtitle provider.")
-    saved = subs_save_pair(real_vid, lang, raw, src_name=src_name, overwrite=overwrite)
-    tracks = subs_find_tracks(real_vid)
+    saved = subs_save_pair(real_vid, lang, raw, src_name=src_name, overwrite=overwrite, make_default=make_default)
+    tracks, langs, has_default, needs_fix, emb_name = subs_video_meta(real_vid)
     audit("downloaded %s subtitle (%s) for %s" % (saved["label"], prov, os.path.basename(real_vid)), "system")
-    return {"ok": True, "saved": saved, "tracks": tracks}
+    return {
+        "ok": True, "saved": saved, "tracks": tracks, "track_langs": langs,
+        "has_default": has_default, "needs_fix": needs_fix,
+        "has_embedded": bool(emb_name), "embedded_name": emb_name,
+    }
 
 
 def api_subs_delete(d):
@@ -9491,8 +9901,46 @@ def api_subs_delete(d):
     video_path = str(d.get("video_path") or "").strip()
     os.remove(sub_path)
     audit("deleted subtitle %s" % os.path.basename(sub_path), "system")
-    tracks = subs_find_tracks(subs_check_media_path(video_path)) if video_path else []
-    return {"ok": True, "tracks": tracks}
+    if video_path:
+        tracks, langs, has_default, needs_fix, emb_name = subs_video_meta(subs_check_media_path(video_path))
+        return {
+            "ok": True, "tracks": tracks, "track_langs": langs,
+            "has_default": has_default, "needs_fix": needs_fix,
+            "has_embedded": bool(emb_name), "embedded_name": emb_name,
+        }
+    return {"ok": True, "tracks": []}
+
+
+def api_subs_set_default(d):
+    res = subs_set_default(str(d.get("video_path") or "").strip(), str(d.get("path") or "").strip())
+    audit("set default subtitle %s" % res["srt_name"], "system")
+    return res
+
+
+def api_subs_fix_names(d):
+    folder = str(d.get("folder") or "").strip()
+    if not folder:
+        raise ValueError("Choose a movies folder first.")
+    res = subs_fix_names(folder)
+    audit("fixed subtitle names for %d movie(s) (%d file(s))" % (res["fixed_videos"], res["written_files"]), "system")
+    return res
+
+
+def api_subs_embed(d):
+    res = subs_embed_to_video(str(d.get("video_path") or "").strip(), str(d.get("default_lang") or "").strip())
+    audit("embedded %d subtitle track(s) into %s" % (res["track_count"], res["embedded_name"]), "system")
+    return res
+
+
+def api_subs_quantum_restart():
+    be = fb_backend()
+    if be != "quantum":
+        raise ValueError("FileBrowser Quantum is not the active web backend.")
+    notes = []
+    qb_reload(notes, force=True)
+    qs = subs_quantum_status()
+    audit("restarted FileBrowser Quantum for subtitles (level %d)" % qs["level"], "web")
+    return {"ok": True, "quantum": qs, "notes": notes}
 
 
 # ---------------------------------------------------------------- web page
@@ -9734,7 +10182,10 @@ ul{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:13.5px}li{margin:
 .subchip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--ln-hi);background:var(--chip);color:var(--tx);border-radius:999px;padding:3px 9px;font-size:12px;font-weight:650}
 .subchip.ok{background:var(--okbg);color:var(--ok);border-color:rgba(var(--okrgb),.32)}
 .subchip.ac{background:rgba(var(--acrgb),.15);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)}
-.subchip button{border:0;background:none;color:inherit;padding:0 2px;cursor:pointer;font-size:14px;line-height:1;opacity:.75}.subchip button:hover{opacity:1;color:var(--bad)}
+.subchip.warn{background:var(--warnbg);color:var(--warn);border-color:rgba(245,158,11,.35)}
+.subchip button{border:0;background:none;color:inherit;padding:0 2px;cursor:pointer;font-size:14px;line-height:1;opacity:.78}.subchip button:hover{opacity:1;color:var(--bad)}
+.subchip button.substar{font-size:12.5px;opacity:.72}.subchip button.substar:hover{opacity:1;color:var(--warn)}
+.subacts{display:flex;flex-wrap:wrap;gap:6px;flex:none;align-items:center}
 .subres{padding:11px 0;border-top:1px solid var(--ln);display:flex;align-items:flex-start;gap:10px}
 .subres:first-child{border-top:0}
 .subres .rtitle{font-weight:650;font-size:13.5px;word-break:break-word;line-height:1.35}
@@ -9793,7 +10244,7 @@ const ic=(n,c)=>`<svg class="i ${c||''}" viewBox="0 0 24 24" aria-hidden="true">
 const CATS=[['all','All','file'],['signin','Sign-ins','in'],['security','Security','shield'],['users','Users','users'],['account','Account','key'],['watchdog','Watchdog','activity'],['web','Web page','globe'],['terminal','Terminal','terminal'],['system','System','server']];
 const CATIC=Object.fromEntries(CATS.map(c=>[c[0],c[2]]));
 let S={tab:'users',_anim:true,_bootTab:false,customOpen:false,refreshing:false,users:[],userQ:'',info:{main:'',host:'',sd:[],shares:[]},conn:null,edit:null,pick:null,open:null,confirm:null,timer:null,tt:null,mv:{folder:'',data:null,sel:{},seen:0,err:'',busy:false},
- subs:{subtab:'convert',folder:'',items:[],loaded:false,loading:false,err:'',q:'',flt:'all',cfg:null,cfgOpen:false,cfgBusy:false,cfgErr:'',cfgForm:{subdl_key:'',os_key:'',os_user:'',os_pass:'',provider:'both',default_langs:['ar','en'],overwrite:true,clear_subdl:false,clear_os:false,clear_os_login:false},search:null},
+ subs:{subtab:'convert',folder:'',items:[],loaded:false,loading:false,err:'',q:'',flt:'all',fixBusy:false,qbBusy:false,embedBusy:{},defBusy:{},cfg:null,cfgOpen:false,cfgBusy:false,cfgErr:'',cfgForm:{subdl_key:'',os_key:'',os_user:'',os_pass:'',provider:'both',default_langs:['ar','en'],overwrite:true,make_default:true,clear_subdl:false,clear_os:false,clear_os_login:false},search:null},
  login:false,loginBusy:false,lg:{u:'',p:'',r:false,show:false},loginErr:'',loginNote:'',status:null,svcBusy:{},wkBusy:false,wdBusy:false,wsyncBusy:false,acctBusy:false,yesBusy:false,kickBusy:{},userBusy:{},
  _lastAll:'',_lastConn:'',_lastStatus:'',_lastMv:'',
  acct:{u:'',cur:'',nw:'',rep:'',show:false},log:{cat:'all',q:'',entries:[],total:0,limit:60,summary:null,loaded:false,qt:null}};
@@ -9830,8 +10281,8 @@ function applyTheme(){const t=theme(),de=document.documentElement.dataset;
  de.accent=accent();de.bg=bgMode();de.card=cardMode();de.radius=radMode();de.density=densMode();de.font=fontMode();de.motion=motionMode()}
 async function api(p,b,ms){
  const ac=typeof AbortController!=='undefined'?new AbortController():null;
- const isLong=/^\/api\/(save|delete|toggle|web-sync|web-signout|service|account|password|movies-|wakelock|term-run|subs\/(search|download))/.test(p);
- const wait=ms||(p.indexOf('/api/screen/')===0?8000:isLong?90000:22000);
+ const isLong=/^\/api\/(save|delete|toggle|web-sync|web-signout|service|account|password|movies-|wakelock|term-run|subs\/(search|download|fix-names|embed|quantum-restart))/.test(p);
+ const wait=ms||(p.indexOf('/api/screen/')===0?8000:p==='/api/subs/embed'?180000:isLong?90000:22000);
  let timedOut=false;
  const t=ac?setTimeout(()=>{timedOut=true;try{ac.abort()}catch(e){}},wait):null;
  let r;
@@ -9943,7 +10394,7 @@ function nav(){
  if(i.term&&i.term.enabled)T.push(['term','Terminal','terminal']);
  T.push(['about','About','info']);
  const cls=T.length>=8?'eight':T.length>6?'seven':T.length>5?'six':'';
- const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v63')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
+ const brand=`<div class=brand><div class=logo>${ini}</div><div class=bt><b>${E(i.server||'RootSMB')}<i class=vtag>${E(i.version||'v64')}</i></b><span><i class="dot ${i.smb_port?'ok':'bad'}" style="width:7px;height:7px"></i>${i.smb_port?'Online':'Stopped'}</span></div></div>`;
  return `<div class="nav ${cls}"><div class=in>`+brand+T.map(t=>`<button class="${S.tab===t[0]?'on':''}" data-act=tab data-t="${t[0]}">${ic(t[2])}<span>${t[1]}</span></button>`).join('')+'</div></div>'}
 const kv=(l,v)=>`<div class=kv><span>${E(l)}</span><code>${E(v)}</code><button class=mini data-copy="${E(v)}">Copy</button></div>`;
 
@@ -10145,6 +10596,7 @@ async function loadSubsConfig(quiet){
   sb.cfgForm.provider=c.provider||'both';
   sb.cfgForm.default_langs=(c.default_langs&&c.default_langs.length)?c.default_langs.slice():['ar','en'];
   sb.cfgForm.overwrite=c.overwrite!==false;
+  sb.cfgForm.make_default=c.make_default!==false;
   if(!c.has_subdl_key&&!c.has_os_key&&!quiet)sb.cfgOpen=true;
  }catch(e){if(e.message==='signin')return;sb.cfgErr=e.message}
  if(S.tab==='movies'&&sb.subtab==='subs'&&!S.edit&&!S.pick)render()}
@@ -10158,25 +10610,62 @@ async function loadSubsList(folder){
   if(r.folder&&!S.mv.folder)S.mv.folder=r.folder;
  }catch(e){if(e.message==='signin')return;sb.err=e.message}
  finally{sb.loading=false;if(S.tab==='movies'&&sb.subtab==='subs'&&!S.edit&&!S.pick)render()}}
+function subsApplyItem(it,res){
+ if(!it||!res)return;
+ it.tracks=res.tracks||[];
+ it.track_langs=res.track_langs||[...new Set(it.tracks.map(t=>t.lang).filter(l=>l&&l!=='und'))];
+ it.has_ar=it.track_langs.indexOf('ar')>=0;
+ it.has_en=it.track_langs.indexOf('en')>=0;
+ it.has_default=res.has_default!=null?!!res.has_default:it.tracks.some(t=>t.is_default);
+ it.needs_fix=res.needs_fix!=null?!!res.needs_fix:(it.tracks.some(t=>t.needs_rename)||(it.tracks.length>0&&!it.has_default));
+ if(res.has_embedded!=null)it.has_embedded=!!res.has_embedded;
+ if(res.embedded_name!=null)it.embedded_name=res.embedded_name;
+}
 function subsListHtml(){
- const sb=S.subs,q=String(sb.q||'').trim().toLowerCase(),flt=sb.flt||'all';
+ const sb=S.subs,q=String(sb.q||'').trim().toLowerCase(),flt=sb.flt||'all',hasFf=!!(sb.cfg&&sb.cfg.quantum&&sb.cfg.quantum.has_ffmpeg);
  const list=(sb.items||[]).filter(it=>{
   if(flt==='no_ar'&&it.has_ar)return false;
   if(flt==='no_en'&&it.has_en)return false;
   if(flt==='none'&&it.tracks&&it.tracks.length)return false;
+  if(flt==='fix'&&!it.needs_fix)return false;
   if(q&&it.rel.toLowerCase().indexOf(q)<0&&((it.query_info&&it.query_info.query)||'').toLowerCase().indexOf(q)<0)return false;
   return true;
  });
  if(!list.length)return `<div class=empty style="padding:18px 8px"><div class=big>${ic('cc','l')}</div><b>${sb.items.length?'No movies match that filter':'No videos found in this folder'}</b><div class=sub>${sb.items.length?'Try switching filters or clearing the search box.':'Choose another folder that holds your movie files.'}</div></div>`;
  return list.map(it=>{
-  const byLang={};
-  (it.tracks||[]).forEach(t=>{const k=t.lang||'und';if(!byLang[k])byLang[k]=[];byLang[k].push(t)});
-  const chips=(it.tracks||[]).map(t=>`<span class="subchip ${t.lang==='ar'||t.lang==='en'?'ok':'ac'}" title="${E(t.name)}">${E((t.lang||'??').toUpperCase())} ${E(t.ext)}${t.is_hi?' HI':''}<button type=button data-act=subdel data-p="${E(t.path)}" data-v="${E(it.path)}" data-n="${E(t.name)}" aria-label="Delete ${E(t.name)}">&times;</button></span>`).join('');
+  const eb=!!(sb.embedBusy&&sb.embedBusy[it.path]);
+  const chips=(it.tracks||[]).map(t=>{
+   const cls=t.needs_rename?'warn':(t.is_default?'ok':(t.lang==='ar'||t.lang==='en'?'ok':'ac'));
+   const lbl=t.is_default?('Default '+E(t.ext)):(E((t.lang||'??').toUpperCase())+' '+E(t.ext)+(t.is_hi?' HI':'')+(t.needs_rename?' · old name':''));
+   const db=!!(sb.defBusy&&sb.defBusy[t.path]);
+   const star=(!t.is_default&&!it.is_embedded_copy)?`<button type=button class=substar data-act=subdefault data-p="${E(t.path)}" data-v="${E(it.path)}" data-n="${E(t.name)}" title="Set as default auto-load (${E(t.name)})" aria-label="Set ${E(t.name)} as default" ${db?'disabled':''}>&#9733;</button>`:'';
+   return `<span class="subchip ${cls}" title="${E(t.name)}">${lbl}${star}<button type=button data-act=subdel data-p="${E(t.path)}" data-v="${E(it.path)}" data-n="${E(t.name)}" aria-label="Delete ${E(t.name)}">&times;</button></span>`;
+  }).join('');
+  const metaBadges=(it.is_embedded_copy?' &middot; <b style="color:var(--ok)">Embedded copy</b>':(it.has_embedded?` &middot; <span style="color:var(--ok)">Embedded: ${E(it.embedded_name)}</span>`:''))
+   +(it.is_web_copy?' &middot; Web copy':'')
+   +(it.needs_fix?' &middot; <span style="color:var(--warn)">Needs name fix</span>':'');
+  const embBtn=(!it.is_embedded_copy&&it.tracks&&it.tracks.length&&hasFf)
+   ?`<button class="btn g sm" data-act=subembed data-v="${E(it.path)}" ${eb?'disabled':''} title="Losslessly embed subtitles into a new copy (zero quality loss)">${eb?'Embedding...':'Embed'}</button>`:'';
   return `<div class=frow style="align-items:flex-start"><span class=fi style="margin-top:2px">${ic('film','s')}</span><div class=grow><div class=fname>${E(it.rel)}</div>
-   <div class=sub style="margin:2px 0 0">${fmtB(it.size)}${it.is_web_copy?' &middot; Web copy':''}</div>
+   <div class=sub style="margin:2px 0 0">${fmtB(it.size)}${metaBadges}</div>
    <div class=subchips>${chips||'<span class=sub style="margin:0">No subtitles yet</span>'}</div></div>
-   <button class="btn sm" data-act=subopen data-v="${E(it.path)}" style="flex:none">${ic('search','s')} Find</button></div>`;
+   <div class=subacts>${embBtn}<button class="btn sm" data-act=subopen data-v="${E(it.path)}">${ic('search','s')} Find</button></div></div>`;
  }).join('')}
+function subsQuantumCard(){
+ const sb=S.subs,q=sb.cfg&&sb.cfg.quantum;
+ if(!q)return '';
+ const isQ=q.backend==='quantum';
+ const badges=isQ
+  ?((q.running&&q.embedded_enabled)?'<span class="chip ok">Quantum subtitles active</span>':(q.running?`<span class="chip warn">Quantum on legacy level ${q.level}</span>`:'<span class="chip bad">Quantum stopped</span>'))
+   +(q.has_ffmpeg?' <span class="chip ok">ffmpeg ready</span>':' <span class="chip warn">ffmpeg missing</span>')
+  :`<span class=chip>Web backend: ${E(q.backend||'none')}</span>`+(q.has_ffmpeg?' <span class="chip ok">ffmpeg ready</span>':' <span class="chip warn">ffmpeg missing</span>');
+ const hint=isQ
+  ?((q.running&&q.embedded_enabled)
+    ?'Exact-match sidecars (<b>Movie.web.srt</b> / <b>.vtt</b>) and embedded tracks are enabled for Quantum &amp; VLC.'
+    :'Restart Quantum once to enable <code>extractEmbeddedSubtitles</code>'+(q.has_ffmpeg?' and <code>ffmpegPath</code>':'')+'.')
+  :'Exact-match <b>Movie.web.srt</b> &amp; <b>.vtt</b> auto-load in VLC and SMB apps; Embed creates a universal copy with zero quality loss.';
+ const btn=isQ?`<button class="btn ${q.embedded_enabled&&q.running?'g':'sm'} sm" data-act=subqbrestart ${sb.qbBusy?'disabled':''} style="flex:none">${sb.qbBusy?'Restarting...':'Restart Quantum'}</button>`:'';
+ return `<div class=card><div class=row><span class=fi>${ic('globe','s')}</span><div class=grow><b>Quantum &amp; VLC subtitle readiness</b><div style="margin-top:4px">${badges}</div><div class=sub style="margin:6px 0 0">${hint}</div></div>${btn}</div></div>`}
 function subsCfgCard(){
  const sb=S.subs,c=sb.cfg,f=sb.cfgForm;
  const hasAny=!!(c&&(c.has_subdl_key||c.has_os_key));
@@ -10201,12 +10690,14 @@ function subsCfgCard(){
   <label>Default languages</label>
   <div class=filters style="margin-top:5px;flex-wrap:wrap">${langBtns}</div>
   <label class=chk style="margin-top:8px"><input type=checkbox data-subcfg-ow ${f.overwrite?'checked':''}> Replace existing <code>.srt</code> / <code>.vtt</code> of the same language</label>
+  <label class=chk style="margin-top:4px"><input type=checkbox data-subcfg-def ${f.make_default?'checked':''}> Set as default auto-load (<code>Video.srt</code> + <code>Video.vtt</code> for Quantum &amp; VLC)</label>
   <div class=btns><button class="btn sm" data-act=subsave ${sb.cfgBusy?'disabled':''}>${sb.cfgBusy?'Saving...':'Save subtitle settings'}</button></div></div>`}
 function vSubtitles(){
  const sb=S.subs;
+ const fixN=(sb.items||[]).filter(x=>x.needs_fix).length;
  const folder=`<div class=card><div class=row><span class=fi>${ic('folder','s')}</span><div class=grow><div class=sub style="margin:0">Movies folder</div><div class=fname>${sb.folder?E(pretty(sb.folder)):'No folder chosen yet'}</div></div></div>
-  <div class=btns><button class="btn g sm" data-act=subpick ${sb.loading?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=subscan ${sb.loading?'disabled':''}>${ic('refresh','s')} ${sb.loading?'Scanning...':'Scan folder'}</button></div>
-  <div class=note>Downloads clean UTF-8 subtitles (Arabic Windows-1256 auto-fixed) and saves both <b>.srt</b> (for SMB apps like VLC/Nova/Kodi) and <b>.vtt</b> (for FileBrowser Quantum) right next to each movie.</div></div>`;
+  <div class=btns><button class="btn g sm" data-act=subpick ${sb.loading?'disabled':''}>${ic('folder','s')} Choose folder</button><button class="btn sm" data-act=subscan ${sb.loading?'disabled':''}>${ic('refresh','s')} ${sb.loading?'Scanning...':'Scan folder'}</button>${sb.loaded&&sb.items.length?`<button class="btn ${fixN?'':'g'} sm" data-act=subfix ${(sb.fixBusy||sb.loading)?'disabled':''}>${sb.fixBusy?'Fixing...':'Fix names for Quantum &amp; VLC'+(fixN?' ('+fixN+')':'')}</button>`:''}</div>
+  <div class=note>Saves clean UTF-8 subtitles using the exact video name (keeping <b>.web</b> on <b>Movie.web.mp4</b>) plus a default auto-load pair (<b>Movie.web.srt</b> / <b>.vtt</b>) so Quantum and VLC pick them up automatically. Tap <b>&#9733;</b> on any track to make it default, or <b>Embed</b> to copy it losslessly inside the video.</div></div>`;
  let body='';
  if(sb.err)body=`<div class=card><span class="chip bad">Couldn't scan folder</span><div class=sub style="margin-top:8px">${E(sb.err)}</div></div>`;
  else if(sb.loading&&!sb.loaded)body='<div class=empty>Scanning videos and subtitles...</div>';
@@ -10216,6 +10707,7 @@ function vSubtitles(){
   body=`<div class=card><div class=sec>Videos (${total})</div>
    <div class=filters style="margin-top:6px">
     <button class="fchip ${flt==='all'?'on':''}" data-act=subflt data-v=all>All (${total})</button>
+    ${fixN?`<button class="fchip ${flt==='fix'?'on':''}" data-act=subflt data-v=fix>Needs fix (${fixN})</button>`:''}
     <button class="fchip ${flt==='no_ar'?'on':''}" data-act=subflt data-v=no_ar>Missing Arabic (${noAr})</button>
     <button class="fchip ${flt==='no_en'?'on':''}" data-act=subflt data-v=no_en>Missing English (${noEn})</button>
     <button class="fchip ${flt==='none'?'on':''}" data-act=subflt data-v=none>No subs (${noAny})</button>
@@ -10225,7 +10717,7 @@ function vSubtitles(){
  }else{
   body=`<div class=empty><div class=big>${ic('cc','l')}</div><b>Ready to fetch subtitles</b><div class=sub>Choose your movies folder and tap Scan folder.</div></div>`;
  }
- return subsCfgCard()+folder+body}
+ return subsQuantumCard()+subsCfgCard()+folder+body}
 function subSearchModal(){
  const sr=S.subs.search;if(!sr)return '';
  const v=sr.video;
@@ -10238,7 +10730,7 @@ function subSearchModal(){
     +`<span class="chip ok">${E((r.lang||'??').toUpperCase())} &middot; ${E(r.lang_label||'')}</span>`
     +(r.hash_match?'<span class="chip ok">Hash match</span>':'')
     +(r.hi?'<span class=chip>HI</span>':'')
-    +(r.ai?'<span class="chip warn">AI</span>':'')
+    +(r.ai?'<span class=chip warn">AI</span>':'')
     +(r.downloads?`<span class=sub style="margin:0">${r.downloads} dl</span>`:'');
    return `<div class=subres><div class=grow><div class=rtitle>${E(r.release||r.name)}</div>${r.release&&r.name&&r.release!==r.name?`<div class=sub style="margin:2px 0 0">${E(r.name)}</div>`:''}<div class=rmeta>${badges}</div></div>
     <button class="btn sm ${done?'g':''}" data-act=subdl data-i="${idx}" ${(dlB||done)?'disabled':''} style="flex:none">${done?ic('check','s')+' Saved':(dlB?'Saving...':'Download')}</button></div>`;
@@ -10259,6 +10751,7 @@ function subSearchModal(){
   <label style="margin-top:10px">Source</label>
   <div class=seg style="display:flex;margin:4px 0 8px">${[['both','Both'],['subdl','SubDL'],['opensubtitles','OpenSubtitles']].map(([val,lbl])=>`<button type=button class="${sr.provider===val?'on':''}" data-act=submprov data-v="${val}">${lbl}</button>`).join('')}</div>
   <label class=chk><input type=checkbox data-subf-hash ${sr.use_hash?'checked':''}> Match file hash on OpenSubtitles (best sync)</label>
+  <label class=chk><input type=checkbox data-subf-def ${sr.make_default?'checked':''}> Set as default auto-load (<code>Video.srt</code> + <code>Video.vtt</code>)</label>
   <button class="btn big" data-act=subgo ${sr.busy?'disabled':''}>${ic('search','s')} ${sr.busy?'Searching...':'Search subtitles'}</button>
   ${sr.err?`<div class="msg bad" style="margin-top:10px">${E(sr.err)}</div>`:''}
   ${warns}
@@ -11622,7 +12115,7 @@ function customCardHtml(inModal){
  const seg=(k,cur,opts)=>`<div class=seg style="display:flex;margin-top:6px">${opts.map(o=>`<button class="${cur===o[0]?'on':''}" data-act=pref data-k="${k}" data-v="${o[0]}">${o[1]}</button>`).join('')}</div>`;
  const sw=[['green','linear-gradient(135deg,#10d98e,#2dd4f7)','Emerald'],['blue','linear-gradient(135deg,#3b82f6,#38bdf8)','Sapphire'],['purple','linear-gradient(135deg,#a855f7,#ec4899)','Amethyst'],['orange','linear-gradient(135deg,#f97316,#fbbf24)','Amber'],['pink','linear-gradient(135deg,#ec4899,#a855f7)','Rose'],['red','linear-gradient(135deg,#ef4444,#f97316)','Crimson']].map(c=>`<button class="${accent()===c[0]?'on':''}" style="background:${c[1]}" data-act=pref data-k=a30s_accent data-v="${c[0]}" title="${c[2]}" aria-label="${c[2]}">${accent()===c[0]?ic('check','s'):''}</button>`).join('');
  const headRow=`<div class=row style="margin-bottom:4px"><span class="ring ok" style="width:40px;height:40px;background:rgba(var(--acrgb),.14);color:var(--ac-tx);border-color:rgba(var(--acrgb),.32)">${ic('palette')}</span><div class=grow><h2 style="margin:0">Customization Studio</h2><div class=sub style="margin:0">Live preview &middot; saved in this browser</div></div>${inModal?`<button class=ibtn data-act=closecustom aria-label="Close">${ic('x')}</button>`:''}</div>`;
- const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v63')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
+ const prev=`<div class=cprev><div class=row style="gap:8px"><span class="dot ok"></span><b style="font-size:14px">RootSMB ${E(S.info.version||'v64')}</b><span class="chip ac">${E(theme())} &middot; ${E(accent())}</span></div><button type=button class="btn sm" style="pointer-events:none">Button</button></div>`;
  return `<div class=card>${headRow}${prev}
  <div class=sec>Theme mode</div>${seg('a30s_theme',theme(),[['auto','Auto'],['light','Light'],['dark','Dark'],['amoled','AMOLED']])}
  <div class=sec style="margin-top:14px">Accent colour</div><div class=sw>${sw}</div>
@@ -11673,7 +12166,7 @@ function vAbout(){
  <li>Changes apply right away and survive restarts and reboots.</li></ul></div>
  <div class=card><div class=sec>Signed in</div><div class=sub>This device stays signed in until you sign out (or 12 hours / 30 days pass).</div>
  <div class=btns><button class="btn g sm" data-act=signout>${ic('out','s')} Sign out</button><button class="btn danger sm" data-act=signoutall>Sign out on every device</button></div></div>
- <div class=sub style="text-align:center">smb ${E(i.version||'v63')} &middot; every change is in the Log tab</div>`}
+ <div class=sub style="text-align:center">smb ${E(i.version||'v64')} &middot; every change is in the Log tab</div>`}
 
 /* ---------- login ---------- */
 function vLogin(){
@@ -11933,7 +12426,8 @@ const acts={
    else if(c.fn==='wsignout'){render();toast('Signing everyone out of the web page - a few seconds...');try{const r=await api('/api/web-signout',{});toast(r.msg||'Signed out');setTimeout(loadConn,500)}catch(x){render();toast(x.message,true)}}
    else if(c.fn==='mvgo'){S.mv.busy=true;render();try{const paths=Object.keys(S.mv.sel).filter(p=>S.mv.sel[p]);const r=await api('/api/movies-convert',{paths,quality:mvQuality()});toast('Started: '+r.n+' movie'+(r.n===1?'':'s')+' ('+(r.quality||'highest')+')');S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}}
    else if(c.fn==='scrdel'){try{await api('/api/screen/delete-capture',{name:c.arg});toast('Deleted '+c.arg);await loadScreenRecordings()}catch(x){render();toast(x.message,true)}}
-   else if(c.fn==='subdel'){try{const r=await api('/api/subs/delete',{path:c.arg.path,video_path:c.arg.video});const it=S.subs.items.find(x=>x.path===c.arg.video);if(it){it.tracks=r.tracks||[];it.track_langs=[...new Set(it.tracks.map(t=>t.lang).filter(l=>l&&l!=='und'))];it.has_ar=it.track_langs.indexOf('ar')>=0;it.has_en=it.track_langs.indexOf('en')>=0}toast('Deleted '+c.arg.name);render()}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='subdel'){try{const r=await api('/api/subs/delete',{path:c.arg.path,video_path:c.arg.video});const it=S.subs.items.find(x=>x.path===c.arg.video);subsApplyItem(it,r);toast('Deleted '+c.arg.name);render()}catch(x){render();toast(x.message,true)}}
+   else if(c.fn==='subembedgo'){const vp=c.arg.video;S.subs.embedBusy[vp]=true;render();try{const dl=(S.subs.cfg&&S.subs.cfg.default_langs&&S.subs.cfg.default_langs[0])||'';const r=await api('/api/subs/embed',{video_path:vp,default_lang:dl});const it=S.subs.items.find(x=>x.path===vp);subsApplyItem(it,r);toast('Embedded '+r.track_count+' track(s) into '+r.embedded_name);await loadSubsList(S.subs.folder||S.mv.folder)}catch(x){toast(x.message,true)}finally{delete S.subs.embedBusy[vp];render()}}
    else if(c.fn==='restartall'){S.svcBusy.smb=true;S.svcBusy.web=true;render();try{await api('/api/service',{id:'smb',act:'restart'});await api('/api/service',{id:'web',act:'restart'});toast('SMB and web page restarted');S._lastStatus='';await Promise.all([loadInfo(),loadStatus()])}catch(x){toast(x.message,true)}finally{delete S.svcBusy.smb;delete S.svcBusy.web;render()}}
   }finally{S.yesBusy=false}},
  mvpick:()=>openPick(S.mv.folder||S.info.internal||'/storage/emulated/0','movies'),
@@ -11947,11 +12441,12 @@ const acts={
  subcfglang:d=>{const arr=S.subs.cfgForm.default_langs||[];const i=arr.indexOf(d.l);if(i>=0){if(arr.length>1)arr.splice(i,1)}else arr.push(d.l);S.subs.cfgForm.default_langs=arr;render()},
  subclr:d=>{if(d.k==='subdl')S.subs.cfgForm.clear_subdl=!S.subs.cfgForm.clear_subdl;else if(d.k==='os')S.subs.cfgForm.clear_os=!S.subs.cfgForm.clear_os;else if(d.k==='os_login')S.subs.cfgForm.clear_os_login=!S.subs.cfgForm.clear_os_login;render()},
  subsave:async()=>{const sb=S.subs;if(sb.cfgBusy)return;sb.cfgBusy=true;sb.cfgErr='';render();
-  try{const r=await api('/api/subs/config',sb.cfgForm);sb.cfg=r.config;Object.assign(sb.cfgForm,{subdl_key:'',os_key:'',os_pass:'',os_user:r.config.os_user||'',provider:r.config.provider||'both',default_langs:(r.config.default_langs||['ar','en']).slice(),overwrite:r.config.overwrite!==false,clear_subdl:false,clear_os:false,clear_os_login:false});sb.cfgOpen=false;toast('Subtitle settings saved')}
+  try{const r=await api('/api/subs/config',sb.cfgForm);sb.cfg=r.config;Object.assign(sb.cfgForm,{subdl_key:'',os_key:'',os_pass:'',os_user:r.config.os_user||'',provider:r.config.provider||'both',default_langs:(r.config.default_langs||['ar','en']).slice(),overwrite:r.config.overwrite!==false,make_default:r.config.make_default!==false,clear_subdl:false,clear_os:false,clear_os_login:false});sb.cfgOpen=false;toast('Subtitle settings saved')}
   catch(x){sb.cfgErr=x.message;toast(x.message,true)}finally{sb.cfgBusy=false;render()}},
  subflt:d=>{S.subs.flt=d.v;render()},
  subopen:d=>{const it=S.subs.items.find(x=>x.path===d.v);if(!it)return;const qi=it.query_info||{};const defL=(S.subs.cfg&&S.subs.cfg.default_langs&&S.subs.cfg.default_langs.length)?S.subs.cfg.default_langs.slice():['ar','en'];
-  S.subs.search={video:it,query:qi.query||it.name,year:qi.year?String(qi.year):'',season:qi.season!=null?String(qi.season):'',episode:qi.episode!=null?String(qi.episode):'',provider:(S.subs.cfg&&S.subs.cfg.provider)||'both',langs:defL,customLang:'',use_hash:true,busy:false,searched:false,err:'',results:[],warnings:[],dlBusy:{},done:{}};render()},
+  const mkDef=!(S.subs.cfg&&S.subs.cfg.make_default===false);
+  S.subs.search={video:it,query:qi.query||it.name,year:qi.year?String(qi.year):'',season:qi.season!=null?String(qi.season):'',episode:qi.episode!=null?String(qi.episode):'',provider:(S.subs.cfg&&S.subs.cfg.provider)||'both',langs:defL,customLang:'',use_hash:true,make_default:mkDef,busy:false,searched:false,err:'',results:[],warnings:[],dlBusy:{},done:{}};render()},
  subclose:()=>{S.subs.search=null;render()},
  submlang:d=>{const sr=S.subs.search;if(!sr)return;const i=sr.langs.indexOf(d.l);if(i>=0){if(sr.langs.length>1)sr.langs.splice(i,1)}else sr.langs.push(d.l);render()},
  submprov:d=>{if(!S.subs.search)return;S.subs.search.provider=d.v;render()},
@@ -11960,10 +12455,21 @@ const acts={
   try{const r=await api('/api/subs/search',{video_path:sr.video.path,query:sr.query,year:sr.year,season:sr.season,episode:sr.episode,langs,provider:sr.provider,use_hash:sr.use_hash});sr.results=r.results||[];sr.warnings=r.warnings||[];sr.searched=true}
   catch(x){sr.err=x.message;toast(x.message,true)}finally{sr.busy=false;render()}},
  subdl:async d=>{const sr=S.subs.search;if(!sr)return;const r=sr.results[+d.i];if(!r)return;const dk=r.id||String(d.i);if(sr.dlBusy[dk])return;sr.dlBusy[dk]=true;render();
-  try{const res=await api('/api/subs/download',{video_path:sr.video.path,provider:r.provider,url_path:r.url_path,file_id:r.file_id,lang:r.lang,release:r.release||r.name,season:sr.season,episode:sr.episode});
-   sr.done[dk]=true;const it=S.subs.items.find(x=>x.path===sr.video.path);if(it){it.tracks=res.tracks||[];it.track_langs=[...new Set(it.tracks.map(t=>t.lang).filter(l=>l&&l!=='und'))];it.has_ar=it.track_langs.indexOf('ar')>=0;it.has_en=it.track_langs.indexOf('en')>=0}
-   toast('Saved '+res.saved.srt_name+' & .vtt ('+res.saved.encoding+' -> UTF-8)')}
+  try{const res=await api('/api/subs/download',{video_path:sr.video.path,provider:r.provider,url_path:r.url_path,file_id:r.file_id,lang:r.lang,release:r.release||r.name,season:sr.season,episode:sr.episode,make_default:sr.make_default});
+   sr.done[dk]=true;const it=S.subs.items.find(x=>x.path===sr.video.path);subsApplyItem(it,res);
+   toast('Saved '+res.saved.srt_name+(res.saved.is_default?' + default auto-load':'')+' (UTF-8)')}
   catch(x){toast(x.message,true)}finally{delete sr.dlBusy[dk];render()}},
+ subdefault:async d=>{const sb=S.subs;if(sb.defBusy[d.p])return;sb.defBusy[d.p]=true;render();
+  try{const r=await api('/api/subs/set-default',{video_path:d.v,path:d.p});const it=sb.items.find(x=>x.path===d.v);subsApplyItem(it,r);toast('Default set: '+r.srt_name+' & '+r.vtt_name)}
+  catch(x){toast(x.message,true)}finally{delete sb.defBusy[d.p];render()}},
+ subfix:async()=>{const sb=S.subs;const f=sb.folder||S.mv.folder;if(!f||sb.fixBusy)return;sb.fixBusy=true;render();
+  try{const r=await api('/api/subs/fix-names',{folder:f});sb.items=r.items||sb.items;toast(r.fixed_videos?('Fixed '+r.fixed_videos+' movie(s), wrote '+r.written_files+' file(s)'):'All subtitle names already match Quantum & VLC')}
+  catch(x){toast(x.message,true)}finally{sb.fixBusy=false;render()}},
+ subembed:d=>{const it=S.subs.items.find(x=>x.path===d.v);if(!it)return;const ext=(it.ext==='.mp4'||it.ext==='.m4v'||it.ext==='.mov')?'.sub.mp4':'.sub.mkv';
+  S.confirm={title:'Embed subtitles into video?',text:'Creates a new copy ending in '+ext+' with zero quality loss (video and audio are copied without re-encoding). Your original movie is never changed.',label:'Embed now',fn:'subembedgo',arg:{video:d.v}};render()},
+ subqbrestart:async()=>{const sb=S.subs;if(sb.qbBusy)return;sb.qbBusy=true;render();
+  try{const r=await api('/api/subs/quantum-restart',{});if(sb.cfg)sb.cfg.quantum=r.quantum;toast(r.quantum&&r.quantum.embedded_enabled?'Quantum restarted with subtitle support':'Quantum restarted (level '+(r.quantum?r.quantum.level:'?')+')')}
+  catch(x){toast(x.message,true)}finally{sb.qbBusy=false;render()}},
  subdel:d=>{S.confirm={title:'Delete subtitle?',text:'Remove '+d.n+' from the movie folder?',label:'Delete',danger:true,fn:'subdel',arg:{path:d.p,video:d.v,name:d.n}};render()},
  mvqual:d=>{setPref('a30s_mv_quality',d.v==='balanced'?'balanced':'highest');render()},
  mvcheck:async()=>{if(S.mv.busy)return;S.mv.busy=true;render();try{await api('/api/movies-scan',{folder:S.mv.folder});S.mv.seen=0;S._lastMv='';await loadMovies()}catch(x){toast(x.message,true)}finally{S.mv.busy=false;render()}},
@@ -12082,7 +12588,7 @@ document.addEventListener('input',e=>{const d=e.target.dataset||{};
  if('userq' in d){S.userQ=e.target.value;const ul=$('#userlist');if(ul)ul.innerHTML=usersListHtml()}
  if('subq' in d){S.subs.q=e.target.value;const sl=$('#sublist');if(sl)sl.innerHTML=subsListHtml()}
  if('logq' in d){S.log.q=e.target.value;clearTimeout(S.log.qt);S.log.qt=setTimeout(()=>{S.log.limit=60;loadLog(true)},300)}});
-document.addEventListener('change',e=>{const d=e.target.dataset||{};if(d.lg==='r')S.lg.r=e.target.checked;if('subcfgOw' in d)S.subs.cfgForm.overwrite=e.target.checked;if('subfHash' in d&&S.subs.search)S.subs.search.use_hash=e.target.checked});
+document.addEventListener('change',e=>{const d=e.target.dataset||{};if(d.lg==='r')S.lg.r=e.target.checked;if('subcfgOw' in d)S.subs.cfgForm.overwrite=e.target.checked;if('subcfgDef' in d)S.subs.cfgForm.make_default=e.target.checked;if('subfHash' in d&&S.subs.search)S.subs.search.use_hash=e.target.checked;if('subfDef' in d&&S.subs.search)S.subs.search.make_default=e.target.checked});
 document.addEventListener('fullscreenchange',()=>{const isFs=!!document.fullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
 document.addEventListener('webkitfullscreenchange',()=>{const isFs=!!document.webkitFullscreenElement;if(!isFs&&S.scr.full){S.scr.full=false;const st=$('#scrstage');if(st)st.classList.remove('full')}});
 document.addEventListener('keydown',e=>{
@@ -12742,6 +13248,14 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(api_subs_download(d)))
             if self.path == "/api/subs/delete":
                 return self.send(200, json.dumps(api_subs_delete(d)))
+            if self.path == "/api/subs/set-default":
+                return self.send(200, json.dumps(api_subs_set_default(d)))
+            if self.path == "/api/subs/fix-names":
+                return self.send(200, json.dumps(api_subs_fix_names(d)))
+            if self.path == "/api/subs/embed":
+                return self.send(200, json.dumps(api_subs_embed(d)))
+            if self.path == "/api/subs/quantum-restart":
+                return self.send(200, json.dumps(api_subs_quantum_restart()))
         except PermissionError as e:
             return self.err(403, str(e))
         except (ValueError, TypeError) as e:
@@ -13054,7 +13568,7 @@ admin_ready() {
 admin_init() {
     local out pybin
     pybin=$(tool_bin python3)
-    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v63 --rev 6300" 2>&1)
+    out=$(as_root "printf '%s\n%s\n' $(shq "$SMB_PASS") $(shq "$FB_API_PASS") | $LDP $ADMIN_ENV $(shq "$pybin") $(shq "$ADMIN_PY") init --fb-user $(shq "$FB_API_USER") --web-root $(shq "$WEB_ROOT") --backend-file $(shq "$WEB_DIR/backend") --home $(shq "$HOME") --fb-bin $(shq "$PREFIX/bin/filebrowser") --fb-db $(shq "$FB_DB") --web-dir $(shq "$WEB_DIR") --web-log $(shq "$WEB_LOG") --user $(shq "$SMB_USER") --port $ADMIN_PORT --conf $(shq "$CONF") --usermap $(shq "$USERMAP") --prefix $(shq "$PREFIX") --server-name $(shq "$SERVER_NAME") --share $(shq "$SHARE_NAME") --sd-share $(shq "$SDCARD_SHARE") --fallback-port $FALLBACK_PORT --web-port $WEB_PORT --share-path $(shq "$SHARE_PATH") --version v64 --rev 6400" 2>&1)
     if [ $? -ne 0 ]; then
         log "ERROR: couldn't set up the admin page login:"
         echo "$out" | sed 's/^/     /'
@@ -13484,7 +13998,7 @@ cmd_install() {
     tmp="${dest}.new.$$"
     [ -f "$dest" ] && cp -f "$dest" "${dest}.bak" 2>/dev/null || true
     if cp "$self" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dest"; then
-        echo "Installed: the  smb  command is now this version (v63, rev 6300)."
+        echo "Installed: the  smb  command is now this version (v64, rev 6400)."
     else
         rm -f "$tmp" 2>/dev/null || true
         echo "ERROR: couldn't copy the script to $dest"
@@ -14089,7 +14603,7 @@ cmd_doctor() {
     local uid ip adm_rev adm_pid smb_pid nmb_pid web_pid adb_port wl_state sc_agent
     local int_free sd_path sd_free py_bin py_ver bash_ok tp_bin
     echo "============================================================"
-    echo " RootSMB Doctor  (v63 / rev 6300)"
+    echo " RootSMB Doctor  (v64 / rev 6400)"
     echo "============================================================"
     uid=$(as_root "id -u" 2>/dev/null | tr -dc '0-9')
     ip=$(get_ip 2>/dev/null || echo "unknown")
@@ -14113,7 +14627,7 @@ cmd_doctor() {
     echo "  Admin (:$ADMIN_PORT)  : $(port_listening "$ADMIN_PORT" && echo "LISTENING" || echo "DOWN")  pid=[${adm_pid:-none}]"
     if as_root "test -f $(shq "$ADMIN_DIR/admin.json")" 2>/dev/null; then
         adm_rev=$(as_root "sed -n 's/.*\"rev\"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p' $(shq "$ADMIN_DIR/admin.json") | head -n 1" 2>/dev/null || echo "?")
-        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6300" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
+        echo "  admin.json rev : ${adm_rev:-unknown}  $([ "$adm_rev" = "6400" ] && echo "[SYNCED]" || echo "[OUTDATED]")"
         echo "  extra web      : $(as_root "test -f $(shq "$ADMIN_DIR/weboff")" 2>/dev/null && echo "PAUSED (run: smb web on)" || echo "ON")"
     else
         echo "  admin.json rev : missing"
@@ -14196,6 +14710,6 @@ case "${1:-start}" in
     boot)           cmd_boot ;;
     install)        cmd_install ;;
     passwd)         cmd_passwd ;;
-    version|-v|--version) echo "smb v63" ;;
+    version|-v|--version) echo "smb v64" ;;
     *)              usage ;;
 esac
