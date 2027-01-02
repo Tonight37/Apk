@@ -9,8 +9,24 @@ It provides a native Jetpack Compose control panel and a standalone Alpine runti
 
 ## Screenshots
 
+The screenshots below are real captures from the RootSMB app and its browser-based admin dashboard.
+
 <p align="center">
-  <img src="public/assets/aistudio/Screenshot_20270101_233621_Cx_File_Explorer_af3b25a9.jpg" alt="RootSMB interface" width="900">
+  <img src="public/assets/screenshots/scrcpy_2027-01-02_04-00-39-430.png" alt="RootSMB Android control screen" width="430">
+  &nbsp;&nbsp;
+  <img src="public/assets/screenshots/Screenshot_20270102_041659_Edge.jpg" alt="RootSMB browser admin dashboard" width="430">
+</p>
+
+<p align="center">
+  <img src="public/assets/screenshots/Screenshot_20270102_041724_Edge.jpg" alt="RootSMB movie conversion tools" width="430">
+  &nbsp;&nbsp;
+  <img src="public/assets/screenshots/Screenshot_20270102_041807_Edge.jpg" alt="RootSMB wireless screen configuration" width="430">
+</p>
+
+<p align="center">
+  <img src="public/assets/screenshots/Screenshot_20270102_041820_Edge.jpg" alt="RootSMB admin terminal" width="430">
+  &nbsp;&nbsp;
+  <img src="public/assets/screenshots/Screenshot_20270102_041844_Edge.jpg" alt="RootSMB customization studio" width="430">
 </p>
 
 ## Main features
